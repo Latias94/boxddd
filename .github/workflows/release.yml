@@ -130,9 +130,9 @@ jobs:
               if ! published_commit=$(
                 curl --fail --silent --show-error --location --retry 3 "$archive" |
                   tar -xzO "$crate-$VERSION/.cargo_vcs_info.json" |
-                  jq -er '.git.sha1 | strings | select(length > 0)'
+                  jq -er 'select(.git.dirty != true) | .git.sha1 | strings | select(length > 0)'
               ); then
-                echo "::error::Cannot verify .cargo_vcs_info.json git.sha1 for $crate@$VERSION"
+                echo "::error::Cannot verify clean .cargo_vcs_info.json git.sha1 for $crate@$VERSION"
                 exit 1
               fi
               if [[ "$published_commit" != "$COMMIT" ]]; then

@@ -245,6 +245,16 @@ pub fn prepare_joint_c(original: &Path, source: &str) -> String {
 pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
     let patched = patch_c_source(original, source, &[], &[
         ("#include <stddef.h>", concat!("#include <stddef.h>\n", include_str!("height_field_range.inc"))),
+        (r#"	for ( int i = 0; i < heightCount; ++i )
+	{
+		decompressedHeights[i] = hf->minHeight + hf->heightScale * compressedHeights[i];
+	}"#,
+        r#"	for ( int i = 0; i < heightCount; ++i )
+	{
+		decompressedHeights[i] = hf->minHeight + hf->heightScale * compressedHeights[i];
+		lowerHeightBound = b3MinFloat( lowerHeightBound, decompressedHeights[i] );
+		upperHeightBound = b3MaxFloat( upperHeightBound, decompressedHeights[i] );
+	}"#),
         (r#"int columnStart = (int)floorf( clampedStart.x / scale.x );
 	int columnEnd = (int)floorf( clampedEnd.x / scale.x );
 	int rowStart = (int)floorf( clampedStart.z / scale.z );
@@ -262,7 +272,31 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
         (r#"int boxColumnTail = (int)floorf( ( clampedStart.x - 2.0f * signX * shapeExtents.x ) / scale.x );
 	int boxRowTail = (int)floorf( ( clampedStart.z - 2.0f * signZ * shapeExtents.z ) / scale.z );"#,
         r#"int boxColumnTail = b3HeightFieldCastCell( clampedStart.x - 2.0 * signX * shapeExtents.x, scale.x, columns );
-	int boxRowTail = b3HeightFieldCastCell( clampedStart.z - 2.0 * signZ * shapeExtents.z, scale.z, rows );"#),
+	int boxRowTail = b3HeightFieldCastCell( clampedStart.z - 2.0 * signZ * shapeExtents.z, scale.z, rows );
+	if ( deltaColumn == 0 )
+	{
+		int minCol, maxCol;
+		float loX = b3MinFloat( centerStart.x, centerEnd.x ) - shapeExtents.x;
+		float hiX = b3MaxFloat( centerStart.x, centerEnd.x ) + shapeExtents.x;
+		if ( !b3ClampHeightFieldRange( loX, hiX, scale.x, columns, &minCol, &maxCol ) )
+		{
+			return result;
+		}
+		boxColumnTail = minCol;
+		boxColumnHead = maxCol;
+	}
+	if ( deltaRow == 0 )
+	{
+		int minRow, maxRow;
+		float loZ = b3MinFloat( centerStart.z, centerEnd.z ) - shapeExtents.z;
+		float hiZ = b3MaxFloat( centerStart.z, centerEnd.z ) + shapeExtents.z;
+		if ( !b3ClampHeightFieldRange( loZ, hiZ, scale.z, rows, &minRow, &maxRow ) )
+		{
+			return result;
+		}
+		boxRowTail = minRow;
+		boxRowHead = maxRow;
+	}"#),
         ("boxRowTail = (int)floorf( ( rowIntercept - 2.0f * signZ * shapeExtents.z ) / scale.z );",
          "boxRowTail = b3HeightFieldCastCell( rowIntercept - 2.0 * signZ * shapeExtents.z, scale.z, rows );"),
         ("boxColumnTail = (int)floorf( ( columnIntercept - 2.0f * signX * shapeExtents.x ) / scale.x );",

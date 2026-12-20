@@ -16,7 +16,18 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
-        Some("bindgen") => refresh_bindings(args.any(|arg| arg == "--check")),
+        Some("bindgen") => match args.next().as_deref() {
+            None => refresh_bindings(false),
+            Some("--check") if args.next().is_none() => refresh_bindings(true),
+            Some("-h" | "--help") if args.next().is_none() => {
+                eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
+                Ok(())
+            }
+            Some(other) => Err(format!(
+                "unknown or unexpected bindgen argument: {other}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+            )
+            .into()),
+        },
         Some("help" | "-h" | "--help") | None => {
             eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
             Ok(())
