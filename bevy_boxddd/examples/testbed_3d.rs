@@ -58,7 +58,10 @@ fn main() {
         .add_plugins(support::teaching_default_plugins("boxddd Bevy Testbed"))
         .add_plugins(EguiPlugin::default())
         .add_plugins(BoxdddPhysicsPlugin::new(boxddd::FoundationConfig::default()))
-        .add_systems(First, prepare_time_control)
+        .add_systems(
+            First,
+            control::prepare_time_control.before(bevy::time::TimeSystems),
+        )
         .add_systems(Startup, (setup_view, spawn_initial_scene).chain())
         .add_systems(EguiPrimaryContextPass, ui::draw_testbed_ui)
         .add_systems(
@@ -75,7 +78,6 @@ fn main() {
                 picking::draw_physics_pick,
             ),
         )
-        .add_systems(PostUpdate, finish_single_step)
         .run();
 }
 
@@ -318,30 +320,6 @@ fn log_scene_selection(scene: TestbedScene) {
         metadata.description,
         source
     );
-}
-
-fn prepare_time_control(mut state: ResMut<TestbedState>, mut time: ResMut<Time<Virtual>>) {
-    state.clamp_controls();
-    if !state.paused {
-        state.cancel_single_step();
-        time.unpause();
-        return;
-    }
-
-    if state.single_step_pending {
-        state.single_step_pending = false;
-        state.single_step_active = true;
-        time.unpause();
-    } else {
-        time.pause();
-    }
-}
-
-fn finish_single_step(mut state: ResMut<TestbedState>, mut time: ResMut<Time<Virtual>>) {
-    if state.single_step_active {
-        state.single_step_active = false;
-        time.pause();
-    }
 }
 
 fn apply_testbed_settings(

@@ -274,6 +274,8 @@ view! {
         prismatic_translation() -> f32 = prismatic_joint_translation;
         prismatic_speed() -> f32 = prismatic_joint_speed;
         revolute_spring_enabled() -> bool = revolute_joint_spring_enabled;
+        revolute_joint_max_spring_torque() -> f32 = revolute_joint_max_spring_torque;
+        revolute_max_spring_torque() -> f32 = revolute_joint_max_spring_torque;
         revolute_spring_hertz() -> f32 = revolute_joint_spring_hertz;
         revolute_spring_damping_ratio() -> f32 = revolute_joint_spring_damping_ratio;
         revolute_target_angle() -> f32 = revolute_joint_target_angle;
@@ -351,16 +353,16 @@ view! {
         set_distance_motor_speed(speed: f32) -> () = set_distance_joint_motor_speed;
         set_distance_max_motor_force(force: f32) -> () = set_distance_joint_max_motor_force;
         enable_motion_lock_linear_lock(axis: Axis, enabled: bool) -> () = enable_motion_lock_joint_linear_lock;
-        set_tire_contact(local_point_a: Vec3, normal: Vec3) -> () = set_tire_joint_contact;
+        set_tire_contact(local_point_a: impl Into<Vec3>, normal: impl Into<Vec3>) -> () = set_tire_joint_contact;
         enable_motion_lock_angular_lock(value: bool) -> () = enable_motion_lock_joint_angular_lock;
-        set_mover_linear_velocity(value: Vec3) -> () = set_mover_joint_linear_velocity;
+        set_mover_linear_velocity(value: impl Into<Vec3>) -> () = set_mover_joint_linear_velocity;
         set_mover_max_velocity_force(value: f32) -> () = set_mover_joint_max_velocity_force;
         set_pogo_rest_length(value: f32) -> () = set_pogo_joint_rest_length;
         set_pogo_spring_hertz(value: f32) -> () = set_pogo_joint_spring_hertz;
         set_pogo_spring_damping_ratio(value: f32) -> () = set_pogo_joint_spring_damping_ratio;
         set_pogo_max_tension_force(value: f32) -> () = set_pogo_joint_max_tension_force;
         set_pogo_max_compression_force(value: f32) -> () = set_pogo_joint_max_compression_force;
-        set_pogo_normal(value: Vec3) -> () = set_pogo_joint_normal;
+        set_pogo_normal(value: impl Into<Vec3>) -> () = set_pogo_joint_normal;
         set_tire_brake_force(value: f32) -> () = set_tire_joint_brake_force;
         set_motor_linear_velocity(velocity: impl Into<Vec3>) -> () = set_motor_joint_linear_velocity;
         set_motor_angular_velocity(velocity: impl Into<Vec3>) -> () = set_motor_joint_angular_velocity;
@@ -385,6 +387,8 @@ view! {
         set_prismatic_motor_speed(speed: f32) -> () = set_prismatic_joint_motor_speed;
         set_prismatic_max_motor_force(force: f32) -> () = set_prismatic_joint_max_motor_force;
         enable_revolute_spring(enabled: bool) -> () = enable_revolute_joint_spring;
+        set_revolute_joint_max_spring_torque(torque: f32) -> () = set_revolute_joint_max_spring_torque;
+        set_revolute_max_spring_torque(torque: f32) -> () = set_revolute_joint_max_spring_torque;
         set_revolute_spring_hertz(hertz: f32) -> () = set_revolute_joint_spring_hertz;
         set_revolute_spring_damping_ratio(damping_ratio: f32) -> () = set_revolute_joint_spring_damping_ratio;
         set_revolute_target_angle(target: f32) -> () = set_revolute_joint_target_angle;

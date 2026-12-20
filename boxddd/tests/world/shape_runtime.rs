@@ -24,6 +24,10 @@ fn shape_runtime_properties_and_geometry_can_be_updated() {
                 .shape_def_builder()
                 .density(1.0)
                 .friction(0.3)
+                .filter(Filter {
+                    category_bits: 1,
+                    ..Default::default()
+                })
                 .build(),
             &Sphere::new([0.0, 0.0, 0.0], 0.5),
         )
@@ -66,7 +70,27 @@ fn shape_runtime_properties_and_geometry_can_be_updated() {
         mask_bits: 4,
         group_index: -1,
     };
-    world.set_shape_filter(shape, filter, false).unwrap();
+    let mask_only = Filter {
+        mask_bits: 4,
+        ..world.shape_filter(shape).unwrap()
+    };
+    world.set_shape_filter(shape, mask_only, false).unwrap();
+    assert_eq!(
+        world.set_shape_filter(shape, filter, false),
+        Err(Error::InvalidValue {
+            context: "shape.filter.category_bits",
+            reason: InvalidValueReason::InvalidCombination,
+        })
+    );
+    assert_eq!(world.shape_filter(shape).unwrap(), mask_only);
+    let query = boxddd::QueryFilter::new().category_bits(4).mask_bits(2);
+    let bounds = world.shape_aabb(shape).unwrap();
+    assert!(world.overlap_aabb(bounds, query).unwrap().is_empty());
+    world.set_shape_filter(shape, filter, true).unwrap();
+    assert_eq!(
+        world.overlap_aabb(bounds, query).unwrap()[0].shape_id,
+        shape
+    );
     assert_eq!(world.shape_filter(shape).unwrap(), filter);
     world.enable_shape_sensor_events(shape, true).unwrap();
     assert!(world.shape_sensor_events_enabled(shape).unwrap());
@@ -216,4 +240,150 @@ fn apply_shape_wind_changes_dynamic_body_velocity_and_validates_inputs() {
             reason: InvalidValueReason::OutOfRange,
         }
     );
+}
+
+#[test]
+fn unsupported_shape_operations_fail_before_native_access() -> boxddd::Result<()> {
+    use boxddd::{Compound, Vec3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let sphere = Sphere::new(Vec3::ZERO, 0.5);
+    let capsule = Capsule::new(Vec3::ZERO, [0., 1., 0.], 0.3);
+    let material = SurfaceMaterial::default();
+    let compound = Compound::single_sphere(sphere, material)?;
+    let id = world.create_compound_shape(body, &f.shape_def(), compound)?;
+    let invalid = Error::InvalidValue {
+        context: "shape.type",
+        reason: InvalidValueReason::InvalidCombination,
+    };
+    assert_eq!(world.shape_sphere(id).unwrap_err(), invalid);
+    assert_eq!(world.shape_capsule(id).unwrap_err(), invalid);
+    assert_eq!(
+        world.shape_closest_point(id, Vec3::ZERO).unwrap_err(),
+        invalid
+    );
+    for result in [
+        world.set_shape_friction(id, 0.1),
+        world.set_shape_restitution(id, 0.1),
+        world.set_shape_surface_material(id, material),
+        world.set_shape_mesh_material(id, 0, material),
+        world.set_shape_sphere(id, &sphere),
+        world.set_shape_capsule(id, &capsule),
+        world.set_shape_hull(id, &Hull::rock(0.5)?),
+        world.set_shape_mesh(id, MeshData::box_mesh(Vec3::ZERO, [1.; 3], true)?, [1.; 3]),
+    ] {
+        assert_eq!(result.unwrap_err(), invalid);
+    }
+    world.shape_compound(id)?;
+    assert!(world.set_shape_name(id, vec![b'a'; 65537]).is_err());
+    assert!(world.set_body_name(body, vec![b'a'; 65537]).is_err());
+    Ok(())
+}
+
+#[cfg(not(feature = "double-precision"))]
+#[test]
+fn oversized_proxies_are_rejected_on_creation_replacement_and_rotation() -> boxddd::Result<()> {
+    use boxddd::{BoxHull, Quat, Vec3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let huge = Sphere::new(Vec3::ZERO, 60000.);
+    let invalid = Error::InvalidValue {
+        context: "shape.aabb",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(
+        world
+            .create_sphere_shape(body, &f.shape_def(), &huge)
+            .unwrap_err(),
+        invalid
+    );
+    let shape =
+        world.create_hull_shape(body, &f.shape_def(), &BoxHull::new(40000., 40000., 1.)?)?;
+    assert_eq!(world.set_shape_sphere(shape, &huge).unwrap_err(), invalid);
+    let (sin, cos) = std::f32::consts::FRAC_PI_8.sin_cos();
+    let rotation = Quat::new([0., 0., sin].into(), cos);
+    assert_eq!(
+        world
+            .set_body_transform(body, [1., 0., 0.], rotation)
+            .unwrap_err(),
+        invalid
+    );
+    world.set_body_transform(body, [1., 0., 0.], Quat::IDENTITY)?;
+    Ok(())
+}
+
+#[test]
+fn world_query_stops_across_trees_and_rejects_unsupported_cast_options() -> boxddd::Result<()> {
+    use boxddd::{QueryFilter, ShapeCastInput, ShapeProxy, Vec3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let filter = QueryFilter::default();
+    let mut shapes = Vec::new();
+    for kind in [BodyType::Static, BodyType::Kinematic, BodyType::Dynamic] {
+        let body = world.create_body(f.body_def_builder().body_type(kind).build())?;
+        shapes.push(world.create_sphere_shape(
+            body,
+            &f.shape_def(),
+            &Sphere::new(Vec3::ZERO, 1.),
+        )?);
+    }
+    let bounds = world.shape_aabb(shapes[0])?;
+    assert_eq!(world.overlap_aabb(bounds, filter)?.len(), 3);
+    let mut visits = 0;
+    world.visit_overlap_aabb(bounds, filter, |_| {
+        visits += 1;
+        false
+    })?;
+    assert_eq!(visits, 1);
+    let mover = Capsule::new([1.25, -1., 0.], [1.25, 1., 0.], 0.5);
+    assert_eq!(world.collide_mover([0.; 3], &mover, filter)?.len(), 3);
+    let mut plane_visits = 0;
+    world.visit_collide_mover([0.; 3], &mover, filter, |_| {
+        plane_visits += 1;
+        false
+    })?;
+    assert_eq!(plane_visits, 1);
+    for (fraction, encroach) in [(0.5, false), (1., true)] {
+        let input = ShapeCastInput::with_options(
+            ShapeProxy::sphere(0.2)?,
+            [1., 0., 0.],
+            fraction,
+            encroach,
+        )?;
+        let error = Error::InvalidValue {
+            context: "world.cast_shape",
+            reason: InvalidValueReason::InvalidCombination,
+        };
+        assert_eq!(
+            world
+                .cast_shape([0.; 3], input.clone(), filter)
+                .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            world.cast_shape_static([0.; 3], input, filter).unwrap_err(),
+            error
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn body_mover_returns_more_than_one_batch_of_planes() -> boxddd::Result<()> {
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    for _ in 0..70 {
+        world.create_sphere_shape(body, &f.shape_def(), &Sphere::new([0.75, 0., 0.], 0.5))?;
+    }
+    let capsule = Capsule::new([0., -1., 0.], [0., 1., 0.], 0.5);
+    assert_eq!(
+        world
+            .body_collide_mover(body, [0.; 3], &capsule, Default::default())?
+            .len(),
+        70
+    );
+    Ok(())
 }

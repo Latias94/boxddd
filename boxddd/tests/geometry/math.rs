@@ -270,3 +270,22 @@ fn assert_close(actual: f32, expected: f32) {
         "expected {actual} to be close to {expected}"
     );
 }
+
+#[test]
+fn bounds_follow_native_precision_and_position_keeps_world_precision() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
+    let limit = boxddd_sys::native_abi().huge;
+    let mut aabb = Aabb {
+        lower_bound: Vec3::ZERO,
+        upper_bound: Vec3::new(limit, 0.0, 0.0),
+    };
+    assert!(aabb.is_bounded()?);
+    aabb.upper_bound.x = limit * 2.0;
+    assert!(!aabb.is_bounded()?);
+    #[cfg(feature = "double-precision")]
+    {
+        let pos = Pos::new(1e100, 1.0, -1e100);
+        assert_eq!(Pos::from_raw(pos.into_raw()).validate()?, pos);
+    }
+    Ok(())
+}

@@ -323,6 +323,13 @@ impl World {
         }
         let _call = self.enter_body_call(body_id)?;
         let update_body_mass = prepared.update_body_mass();
+        if !update_body_mass {
+            self.state_mut()
+                .storage
+                .dirty_mass_bodies
+                .try_reserve(1)
+                .map_err(|_| Error::AllocationFailed)?;
+        }
         let target_world = self.raw();
         let WorldState {
             poisoned,
@@ -332,20 +339,62 @@ impl World {
         } = self.state_mut();
         let mut backing = ShapeBackingGuard::new(backing, poisoned, backing_quarantine);
         let raw_body = body_id.into_raw();
+        let body_transform = unsafe { ffi::b3Body_GetTransform(raw_body) };
         let raw = match creation {
-            ShapeCreation::Sphere(sphere) => prepared.create_sphere(raw_body, sphere),
-            ShapeCreation::BoxHull(hull) => prepared.create_box_hull(raw_body, hull),
-            ShapeCreation::Capsule(capsule) => prepared.create_capsule(raw_body, capsule),
-            ShapeCreation::Hull(hull) => prepared.create_hull(raw_body, hull),
+            ShapeCreation::Sphere(sphere) => {
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeSphereAABB(sphere.raw(), xf)
+                })?;
+                prepared.create_sphere(raw_body, sphere)
+            }
+            ShapeCreation::BoxHull(hull) => {
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeHullAABB(hull.hull_data(), xf)
+                })?;
+                prepared.create_box_hull(raw_body, hull)
+            }
+            ShapeCreation::Capsule(capsule) => {
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeCapsuleAABB(capsule.raw(), xf)
+                })?;
+                prepared.create_capsule(raw_body, capsule)
+            }
+            ShapeCreation::Hull(hull) => {
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeHullAABB(hull.as_ptr(), xf)
+                })?;
+                prepared.create_hull(raw_body, hull)
+            }
             ShapeCreation::TransformedHull {
                 hull,
                 transform,
                 scale,
-            } => prepared.create_transformed_hull(raw_body, hull, transform, scale),
+            } => {
+                // Use Box3D's exact baked bounds, including safe scale and reflection.
+                let baked = unsafe {
+                    ffi::b3CloneAndTransformHull(
+                        hull.as_ptr(),
+                        transform.into_raw(),
+                        scale.into_raw(),
+                    )
+                };
+                if baked.is_null() {
+                    return Err(Error::NativeFailure);
+                }
+                let valid = shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeHullAABB(baked, xf)
+                });
+                unsafe { ffi::b3DestroyHull(baked) };
+                valid?;
+                prepared.create_transformed_hull(raw_body, hull, transform, scale)
+            }
             ShapeCreation::Mesh { scale } => {
                 let Some(ShapeResource::Mesh { _data: mesh }) = backing.resource() else {
                     unreachable!("mesh creation requires mesh backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeMeshAABB(mesh.as_ptr(), xf, scale.into_raw())
+                })?;
                 prepared.create_mesh(raw_body, mesh, scale)
             }
             ShapeCreation::HeightField => {
@@ -355,12 +404,18 @@ impl World {
                 else {
                     unreachable!("height-field creation requires height-field backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeHeightFieldAABB(height_field.as_ptr(), xf)
+                })?;
                 prepared.create_height_field(raw_body, height_field)
             }
             ShapeCreation::Compound => {
                 let Some(ShapeResource::Compound { _data: compound }) = backing.resource() else {
                     unreachable!("compound creation requires compound backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeCompoundAABB(compound.as_ptr(), xf)
+                })?;
                 prepared.create_compound(raw_body, compound)
             }
         };
@@ -422,9 +477,15 @@ fn finish_shape_creation(
         backing,
     } = context;
     let identity = storage.classify_shape(raw);
+    let body = pending.body;
+    let compensation = creation_transaction::ShapeCompensation {
+        update_mass: update_body_mass,
+        had_custom_mass: storage.explicit_mass_bodies.contains(&body)
+            || storage.dirty_mass_bodies.contains(&body),
+    };
     let mut context = (storage, backing);
     finish_native_creation::<ShapeNative, _, _, _>(
-        NativeCreationInput::new(raw, update_body_mass, target_world, poisoned, identity),
+        NativeCreationInput::new(raw, compensation, target_world, poisoned, identity),
         &mut context,
         |context, raw, available| {
             let (storage, _) = context;
@@ -440,7 +501,13 @@ fn finish_shape_creation(
         },
         |context, _, bound| {
             let (storage, backing) = context;
-            storage.publish_shape(bound, backing.slot())
+            let shape = storage.publish_shape(bound, backing.slot());
+            if update_body_mass {
+                storage.mass_from_shapes(body);
+            } else {
+                storage.dirty_mass_bodies.insert(body);
+            }
+            shape
         },
     )
 }

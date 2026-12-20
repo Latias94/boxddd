@@ -35,12 +35,12 @@ impl WorldDef {
 }
 impl PreparedWorldDef {
     fn create_native(self, owner: &WorldOwner) -> ffi::b3WorldId {
-        let mut raw = self.0;
-        raw.createDebugShape = Some(create_debug_shape);
-        raw.destroyDebugShape = Some(destroy_debug_shape);
-        raw.userDebugShapeContext =
+        let mut raw_def = self.0;
+        raw_def.createDebugShape = Some(create_debug_shape);
+        raw_def.destroyDebugShape = Some(destroy_debug_shape);
+        raw_def.userDebugShapeContext =
             (&*owner.state.debug_shapes) as *const DebugShapeRegistry as *mut std::ffi::c_void;
-        unsafe { create_world_raw(&raw) }
+        unsafe { boxddd_sys::create_world(&raw_def) }
     }
 }
 
@@ -244,18 +244,6 @@ impl World {
             owner: bootstrap.value.owner.take(),
         })
     }
-}
-
-#[cfg(not(feature = "double-precision"))]
-#[inline]
-unsafe fn create_world_raw(def: *const ffi::b3WorldDef) -> ffi::b3WorldId {
-    unsafe { ffi::b3CreateWorld(def) }
-}
-
-#[cfg(feature = "double-precision")]
-#[inline]
-unsafe fn create_world_raw(def: *const ffi::b3WorldDef) -> ffi::b3WorldId {
-    unsafe { ffi::b3CreateWorldDoublePrecision(def) }
 }
 
 fn native_world_count_allows_teardown(count: i32) -> bool {

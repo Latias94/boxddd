@@ -167,6 +167,15 @@ impl World {
     /// Returns the angular separation, in radians, of a joint.
     pub fn joint_angular_separation(&self, joint_id: JointId) -> Result<f32> {
         let _call = self.enter_joint_call(joint_id)?;
+        if JointType::from_raw(unsafe { ffi::b3Joint_GetType(joint_id.into_raw()) })
+            .ok_or(Error::NativeFailure)?
+            == JointType::Wheel
+        {
+            return Err(validation::invalid(
+                "joint.angular_separation",
+                InvalidValueReason::InvalidCombination,
+            ));
+        }
         Ok(unsafe { ffi::b3Joint_GetAngularSeparation(joint_id.into_raw()) })
     }
 

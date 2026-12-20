@@ -324,8 +324,10 @@ impl World {
 
     /// Registers a pre-solve callback.
     ///
-    /// Box3D calls this after contact update and before solving when a dynamic
-    /// non-sensor shape has pre-solve events enabled. Return `true` to keep the
+    /// Discrete pre-solve runs on convex-convex contacts. Box3D captures the
+    /// shape event flags when creating a contact. Changing those flags leaves
+    /// existing contacts unchanged. CCD also calls pre-solve for bullet impacts.
+    /// Return `true` to keep the
     /// contact enabled for the current step, or `false` to disable it for that
     /// step. The point and normal are the limited CCD-compatible contact data
     /// Box3D exposes here, not a full manifold.
@@ -369,8 +371,8 @@ impl World {
     /// The default behavior is `sqrt(friction_a * friction_b)`. The callback
     /// receives only material inputs and must not mutate Box3D or application
     /// state. A panic is contained at the FFI boundary and reported by
-    /// [`World::step`] as [`Error::CallbackPanicked`]. A non-finite result falls
-    /// back to Box3D's default mix.
+    /// [`World::step`] as [`Error::CallbackPanicked`]. Negative or non-finite results use the
+    /// default mix and report [`Error::NativeFailure`] through the step outcome.
     ///
     pub fn set_friction_callback<F>(&mut self, callback: F) -> Result<()>
     where
@@ -424,8 +426,8 @@ impl World {
     /// The default behavior is `max(restitution_a, restitution_b)`. The callback
     /// receives only material inputs and must not mutate Box3D or application
     /// state. A panic is contained at the FFI boundary and reported by
-    /// [`World::step`] as [`Error::CallbackPanicked`]. A non-finite result falls
-    /// back to Box3D's default mix.
+    /// [`World::step`] as [`Error::CallbackPanicked`]. Negative or non-finite results use the
+    /// default mix and report [`Error::NativeFailure`] through the step outcome.
     ///
     pub fn set_restitution_callback<F>(&mut self, callback: F) -> Result<()>
     where

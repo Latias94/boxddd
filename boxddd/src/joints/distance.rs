@@ -9,7 +9,7 @@ impl World {
     /// [`Error::ForeignHandle`], respectively.
     pub fn set_distance_joint_length(&mut self, joint_id: JointId, length: f32) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::nonnegative("distance_joint.length", length)?;
+        validation::positive("distance_joint.length", length)?;
         family_method!(self, joint_id, JointType::Distance, {
             unsafe { ffi::b3DistanceJoint_SetLength(joint_id.into_raw(), length) };
         })
@@ -45,8 +45,7 @@ impl World {
         upper: f32,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::finite("distance_joint.spring_force_range", lower)?;
-        validation::finite("distance_joint.spring_force_range", upper)?;
+        validation::ordered("distance_joint.spring_force_range", lower, upper)?;
         family_method!(self, joint_id, JointType::Distance, {
             unsafe { ffi::b3DistanceJoint_SetSpringForceRange(joint_id.into_raw(), lower, upper) };
         })
@@ -129,7 +128,7 @@ impl World {
         max: f32,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validate_length_range("distance_joint.length_range", min, max)?;
+        validate_distance_range(min, max)?;
         family_method!(self, joint_id, JointType::Distance, {
             unsafe { ffi::b3DistanceJoint_SetLengthRange(joint_id.into_raw(), min, max) };
         })

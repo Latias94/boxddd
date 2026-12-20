@@ -48,8 +48,14 @@ to keep your app's existing fixed clock.
 
 - Author bodies with `RigidBody`, `Collider` and `PhysicsMaterial`. Use `Joint` and `JointTarget`
   to connect bodies. The plugin maintains the mapping between entities and physics IDs.
+  Read native IDs with `id()`. After replacing the physics context or destroying native
+  objects directly, read the rebuilt handles after `BoxdddPhysicsSet::Reconcile`.
+- Use `clone_physics_hierarchy(world, root)` to clone jointed hierarchies. It remaps all
+  endpoints inside the subtree and preserves links to external entities.
 - Static and kinematic bodies read `Transform` before stepping. Dynamic bodies write it after
-  stepping. Override the direction per entity with `TransformSyncMode`.
+  stepping. Override the direction per entity with `TransformSyncMode`. Ancestors of a
+  rigid body need finite, uniform, positive scale. The plugin composes their local poses
+  and preserves the body's own scale on write-back.
 - Use `ExternalForce` for sustained input and `ExternalImpulse` for a single push.
 - Read `BoxdddContactBeginMessage`, `BoxdddSensorBeginMessage` and `BoxdddBodyMoveMessage` for
   simulation results. Handle `BoxdddErrorMessage` for setup and runtime failures.
@@ -68,6 +74,7 @@ cargo run --locked -p bevy_boxddd --features debug-gizmos --example debug_draw_o
 cargo run --locked -p bevy_boxddd --features debug-gizmos --example testbed_3d
 ```
 
-`debug-gizmos` is the only optional feature and is off by default. To draw the overlay, enable
-`BoxdddDebugDrawSettings` and add `draw_debug_gizmos` to `Update`. The [overlay example](examples/debug_draw_overlay_3d.rs)
+The optional `validate` and `double-precision` features forward to `boxddd`.
+To draw the overlay, enable `debug-gizmos`, set `BoxdddDebugDrawSettings::enabled` to
+`true`, and add `draw_debug_gizmos` to `Update`. The [overlay example](examples/debug_draw_overlay_3d.rs)
 shows how to select bounds and joints. A custom renderer can consume `BoxdddDebugDrawFrame` directly.

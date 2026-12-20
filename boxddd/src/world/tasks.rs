@@ -126,7 +126,13 @@ impl World {
                 // B3_STEP_TASK_CAPACITY. Track completion outside the closure so even
                 // mem::forget(task) cannot strand a locked world.
                 let mut completed = [false; ffi::B3_MAX_WORKERS as usize + 2];
-                let done = &mut completed[..tasks.len()];
+                let mut overflow;
+                let done = if tasks.len() <= completed.len() {
+                    &mut completed[..tasks.len()]
+                } else {
+                    overflow = vec![false; tasks.len()];
+                    &mut overflow[..]
+                };
                 if !dispatch_panicked
                     && callback_state::contain_panic(|| {
                         let _guard = callback_state::CallbackGuard::enter();

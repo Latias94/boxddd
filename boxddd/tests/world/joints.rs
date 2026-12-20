@@ -295,6 +295,10 @@ fn new_joint_families_validate_and_round_trip_controls() -> boxddd::Result<()> {
     assert!(world.create_joint(pogo).is_err());
     pogo.normal = Vec3::new(0.0, 1.0, 0.0);
     let joint = world.create_joint(pogo)?;
+    let normal = [0.0, 1.0 + 20.0 * f32::EPSILON, 0.0];
+    world.set_pogo_joint_normal(joint, normal)?;
+    let round_trip = world.pogo_joint_normal(joint)?;
+    world.joint_mut(joint)?.set_pogo_normal(round_trip)?;
     world.joint_mut(joint)?.set_pogo_rest_length(0.8)?;
     assert_eq!(world.joint(joint)?.pogo_rest_length()?, 0.8);
     world.destroy_joint(joint, true)?;
@@ -304,6 +308,11 @@ fn new_joint_families_validate_and_round_trip_controls() -> boxddd::Result<()> {
     assert!(world.create_joint(tire).is_err());
     tire.half_width = 0.1;
     let joint = world.create_joint(tire)?;
+    world.set_tire_joint_contact(joint, [0.; 3], normal)?;
+    let round_trip = world.tire_joint_normal(joint)?;
+    world
+        .joint_mut(joint)?
+        .set_tire_contact([0.; 3], round_trip)?;
     world.joint_mut(joint)?.set_tire_brake_force(20.0)?;
     assert_eq!(world.joint(joint)?.tire_brake_force()?, 20.0);
     world.destroy_body(a)?;

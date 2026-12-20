@@ -736,3 +736,76 @@ fn contact_turnover_mutations_retire_old_contact_ids() {
     world.set_joint_collide_connected(joint, false).unwrap();
     assert_contact_stale(&world, contact_id);
 }
+
+#[test]
+fn sensor_snapshot_skips_destroyed_visitors_before_next_step() -> boxddd::Result<()> {
+    let (mut world, _, body, sensor, retired) = world_with_live_sensor_touch();
+    let live = world.create_sphere_shape(
+        body,
+        &foundation()
+            .shape_def_builder()
+            .enable_sensor_events(true)
+            .build(),
+        &Sphere::new([1., 0., 0.], 0.25),
+    )?;
+    world.step(0.01, 2)?.into_result()?;
+    let mut visitors = world.shape_sensor_data(sensor)?;
+    assert_eq!(visitors.len(), 2);
+    world.destroy_shape(retired, true)?;
+    world.shape_sensor_data_into(sensor, &mut visitors)?;
+    assert_eq!(visitors, [live]);
+    Ok(())
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn distant_sensor_distinguishes_sub_float_ulp_motion() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let at = |dx| Pos::new(1.0e8 + dx, 0., 0.);
+    let fixed = world.create_body(f.body_def_builder().position(at(0.)).build())?;
+    let moving = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .position(at(1.25))
+            .build(),
+    )?;
+    let sphere = Sphere::new(Vec3::ZERO, 0.5);
+    let sensor = world.create_sphere_shape(
+        fixed,
+        &f.shape_def_builder()
+            .sensor(true)
+            .enable_sensor_events(true)
+            .build(),
+        &sphere,
+    )?;
+    let visitor = world.create_sphere_shape(
+        moving,
+        &f.shape_def_builder().enable_sensor_events(true).build(),
+        &sphere,
+    )?;
+    world.step(0.01, 2)?.into_result()?;
+    assert!(world.shape_sensor_data(sensor)?.is_empty());
+    world.set_body_transform(moving, at(0.75), Quat::IDENTITY)?;
+    world.step(0.01, 2)?.into_result()?;
+    assert_eq!(world.shape_sensor_data(sensor)?, [visitor]);
+    assert!(
+        world
+            .sensor_events()?
+            .begin
+            .iter()
+            .any(|e| e.sensor_shape == sensor && e.visitor_shape == visitor)
+    );
+    world.set_body_transform(moving, at(1.25), Quat::IDENTITY)?;
+    world.step(0.01, 2)?.into_result()?;
+    assert!(world.shape_sensor_data(sensor)?.is_empty());
+    assert!(
+        world
+            .sensor_events()?
+            .end
+            .iter()
+            .any(|e| e.sensor_shape == sensor && e.visitor_shape == visitor)
+    );
+    Ok(())
+}

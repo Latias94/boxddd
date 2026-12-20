@@ -18,7 +18,7 @@ pub(crate) trait NativeResource {
     type Key: Copy;
     type Compensation: Copy;
 
-    const COMPENSATION_PROOF: CompensationProof;
+    fn compensation_proof(compensation: Self::Compensation) -> CompensationProof;
 
     fn is_empty(raw: Self::Raw) -> bool;
     fn world_slot(raw: Self::Raw) -> u16;
@@ -32,7 +32,9 @@ impl NativeResource for BodyNative {
     type Key = BodyKey;
     type Compensation = ();
 
-    const COMPENSATION_PROOF: CompensationProof = CompensationProof::RestoresFullSemantics;
+    fn compensation_proof((): ()) -> CompensationProof {
+        CompensationProof::RestoresFullSemantics
+    }
 
     fn is_empty(raw: Self::Raw) -> bool {
         raw.index1 == 0
@@ -55,12 +57,24 @@ impl NativeResource for BodyNative {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeCompensation {
+    pub update_mass: bool,
+    pub had_custom_mass: bool,
+}
+
 impl NativeResource for ShapeNative {
     type Raw = ffi::b3ShapeId;
     type Key = ShapeKey;
-    type Compensation = bool;
+    type Compensation = ShapeCompensation;
 
-    const COMPENSATION_PROOF: CompensationProof = CompensationProof::RestoresFullSemantics;
+    fn compensation_proof(c: Self::Compensation) -> CompensationProof {
+        if c.update_mass && !c.had_custom_mass {
+            CompensationProof::RestoresFullSemantics
+        } else {
+            CompensationProof::CannotVerifyFullRestoration
+        }
+    }
 
     fn is_empty(raw: Self::Raw) -> bool {
         raw.index1 == 0
@@ -78,8 +92,8 @@ impl NativeResource for ShapeNative {
         unsafe { ffi::b3Shape_GetWorld(raw) }
     }
 
-    unsafe fn destroy(raw: Self::Raw, update_body_mass: Self::Compensation) {
-        unsafe { ffi::b3DestroyShape(raw, update_body_mass) };
+    unsafe fn destroy(raw: Self::Raw, compensation: Self::Compensation) {
+        unsafe { ffi::b3DestroyShape(raw, compensation.update_mass) };
         #[cfg(test)]
         crate::shapes::record_shape_drop(crate::shapes::ShapeDropEvent::NativeShape);
     }
@@ -90,7 +104,9 @@ impl NativeResource for JointNative {
     type Key = JointKey;
     type Compensation = ();
 
-    const COMPENSATION_PROOF: CompensationProof = CompensationProof::CannotVerifyFullRestoration;
+    fn compensation_proof((): ()) -> CompensationProof {
+        CompensationProof::CannotVerifyFullRestoration
+    }
 
     fn is_empty(raw: Self::Raw) -> bool {
         raw.index1 == 0
@@ -235,7 +251,7 @@ impl<'a, K: NativeResource> NativeCandidate<'a, K> {
         if phase == CreationPhase::Publishing
             || unsafe { K::is_valid(self.raw) }
             || matches!(
-                K::COMPENSATION_PROOF,
+                K::compensation_proof(self.compensation),
                 CompensationProof::CannotVerifyFullRestoration
             )
         {

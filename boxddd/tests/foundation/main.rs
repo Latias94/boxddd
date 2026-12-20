@@ -37,6 +37,7 @@ fn run_case(case: &str) {
 #[test]
 fn foundation_process_contract() {
     for case in [
+        "tls_world_exit",
         "uninitialized",
         "custom_config",
         "invalid_config",
@@ -57,6 +58,21 @@ fn foundation_subprocess_case() {
     };
 
     match case.as_str() {
+        "tls_world_exit" => {
+            let foundation = Foundation::initialize_default().unwrap();
+            std::thread::spawn(move || {
+                thread_local! {
+                    static OWNER: std::cell::RefCell<Option<boxddd::World>> = const { std::cell::RefCell::new(None) };
+                }
+                // Register the user destructor before World initializes its owner frames.
+                OWNER.with(|owner| {
+                    let mut world = foundation.create_world(foundation.world_def()).unwrap();
+                    world.step(0.01, 1).unwrap().into_result().unwrap();
+                    owner.replace(Some(world));
+                });
+            }).join().unwrap();
+            assert_eq!(foundation.activity(), FoundationActivity::default());
+        }
         "uninitialized" => {
             let native_length_before = unsafe { ffi::b3GetLengthUnitsPerMeter() };
 
@@ -293,7 +309,8 @@ fn foundation_subprocess_case() {
             let foundation = Foundation::initialize_default().unwrap();
             let recording = record_one_frame(foundation);
             let mut replay_bytes = recording.to_vec().unwrap();
-            replay_bytes[12..16].copy_from_slice(&2.0_f32.to_le_bytes());
+            let offset = boxddd_sys::native_abi().recording_length_scale_offset;
+            replay_bytes[offset..offset + 4].copy_from_slice(&2.0_f32.to_le_bytes());
             let detached_storage = Recording::new().unwrap();
 
             let player = foundation.create_replay_player(&replay_bytes, 1).unwrap();
@@ -348,7 +365,7 @@ fn foundation_subprocess_case() {
             );
         }
         "replay_failure_restores" => {
-            const RECORDING_HEADER_BYTES: usize = 48;
+            let header_size = boxddd_sys::native_abi().recording_header_size;
 
             let foundation = Foundation::initialize(FoundationConfig {
                 length_units_per_meter: 100.0,
@@ -356,8 +373,9 @@ fn foundation_subprocess_case() {
             .unwrap();
             let recording = record_one_frame(foundation);
             let mut corrupt = recording.to_vec().unwrap();
-            corrupt[12..16].copy_from_slice(&2.0_f32.to_le_bytes());
-            corrupt[RECORDING_HEADER_BYTES..RECORDING_HEADER_BYTES + 16].fill(0);
+            let offset = boxddd_sys::native_abi().recording_length_scale_offset;
+            corrupt[offset..offset + 4].copy_from_slice(&2.0_f32.to_le_bytes());
+            corrupt[header_size..header_size + 16].fill(0);
 
             assert_eq!(
                 foundation.create_replay_player(&corrupt, 1).unwrap_err(),
@@ -380,3 +398,57 @@ fn foundation_subprocess_case() {
 }
 
 mod foundation_concurrency;
+
+#[test]
+fn replay_rejects_bad_step_and_broken_framing() -> boxddd::Result<()> {
+    let foundation = Foundation::initialize_default()?;
+    let original = record_one_frame(foundation).to_vec()?;
+    let abi = boxddd_sys::native_abi();
+    let size = abi.recording_header_size;
+    let snapshot = u64::from_le_bytes(original[size - 24..size - 16].try_into().unwrap()) as usize;
+    let mut step = size + snapshot;
+    while original[step] != abi.rec_op_step {
+        let [a, b, c] = original[step + 1..step + 4].try_into().unwrap();
+        step += 4 + u32::from_le_bytes([a, b, c, 0]) as usize;
+    }
+    let reject = |bytes: &[u8]| {
+        let error = Error::InvalidValue {
+            context: "recording.replay_bytes",
+            reason: InvalidValueReason::Malformed,
+        };
+        assert_eq!(
+            foundation.create_replay_player(bytes, 1).unwrap_err(),
+            error
+        );
+        assert_eq!(foundation.validate_replay(bytes, 1).unwrap_err(), error);
+    };
+    let mut bad = original.clone();
+    bad[step + 12..step + 16].copy_from_slice(&5000_i32.to_le_bytes());
+    reject(&bad);
+    bad.clone_from(&original);
+    bad[step + 8..step + 12].copy_from_slice(&f32::NAN.to_le_bytes());
+    reject(&bad);
+    bad.clone_from(&original);
+    bad[step + 1..step + 4].fill(0xff);
+    reject(&bad);
+    reject(&original[..step + 10]);
+    // Keep both header bounds valid while cutting off the last payload word.
+    bad.clone_from(&original);
+    bad[size - 16..size - 8].copy_from_slice(&((step + 10) as u64).to_le_bytes());
+    reject(&bad);
+    bad.clone_from(&original);
+    let end = u64::from_le_bytes(bad[size - 16..size - 8].try_into().unwrap()) as usize;
+    assert_eq!(bad[end - 8], abi.rec_op_destroy_world);
+    bad[end - 8] ^= 0xff;
+    reject(&bad);
+    for index in [0, 4, 8, 9, size - 1, size - 9, size - 17] {
+        bad.clone_from(&original);
+        bad[index] ^= 0xff;
+        reject(&bad);
+    }
+    assert!(matches!(
+        Recording::with_capacity(i32::MAX as usize / 2 + 1),
+        Err(Error::InvalidValue { .. })
+    ));
+    Ok(())
+}

@@ -389,3 +389,52 @@ fn invalid_dynamic_tree_inputs_return_errors() -> boxddd::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn identical_proxies_preserve_every_closest_candidate_across_rebuilds() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
+    let mut tree = DynamicTree::new()?;
+    let bounds = aabb(-1.0, 1.0);
+    let mut ids = Vec::new();
+    for i in 0..600 {
+        ids.push(tree.create_proxy(bounds, i)?);
+    }
+    let check_closest = |tree: &DynamicTree| -> boxddd::Result<()> {
+        assert!(tree.height()? < boxddd_sys::native_abi().tree_stack_size as i32 - 2);
+        let mut seen = [false; 600];
+        let mut best = None;
+        let result =
+            tree.visit_query_closest(Vec3::ZERO, DynamicTreeFilter::default(), f32::MAX, |hit| {
+                seen[hit.user_data as usize] = true;
+                let distance = (hit.user_data.abs_diff(123) + 1) as f32 / 600.0;
+                if distance < hit.min_distance_squared {
+                    best = Some(hit.proxy_id);
+                }
+                distance
+            })?;
+        assert!(seen.into_iter().all(|v| v));
+        assert_eq!(best, Some(ids[123]));
+        assert_eq!(result.min_distance_squared, 1.0 / 600.0);
+        tree.validate()?;
+        Ok(())
+    };
+    check_closest(&tree)?;
+    for id in &ids {
+        tree.move_proxy(*id, bounds)?;
+    }
+    check_closest(&tree)?;
+    Ok(())
+}
+
+#[test]
+fn initial_tree_budget_checks_native_node_bytes() {
+    Foundation::initialize_default().unwrap();
+    let capacity = i32::MAX as usize / (2 * boxddd_sys::native_abi().tree_node_size) + 1;
+    assert!(matches!(
+        DynamicTree::with_capacity(capacity),
+        Err(Error::InvalidValue {
+            reason: InvalidValueReason::OutOfRange,
+            ..
+        })
+    ));
+}

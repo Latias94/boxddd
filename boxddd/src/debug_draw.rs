@@ -541,6 +541,7 @@ struct DebugAssetData {
     slots: Vec<DebugShapeSlot>,
     free: Vec<usize>,
     history: std::collections::VecDeque<DebugShapeEvent>,
+    history_geometry_bytes: usize,
     diagnostics: Vec<DebugDrawDiagnostic>,
     cleared: bool,
 }
@@ -689,6 +690,7 @@ impl DebugShapeRegistry {
         store.free.clear();
         store.free.extend(0..slot_len);
         store.history.clear();
+        store.history_geometry_bytes = 0;
         store.diagnostics.clear();
         store.record(DebugShapeEvent::ClearAll);
         store.cleared = true;
@@ -733,6 +735,43 @@ impl DebugAssetStore<'_> {
     }
 }
 
+const MAX_HISTORY_GEOMETRY_BYTES: usize = 64 * 1024 * 1024;
+
+impl DebugShapeGeometry {
+    fn heap_bytes(&self) -> usize {
+        fn bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * size_of::<T>()
+        }
+        match self {
+            Self::Sphere { .. } | Self::Capsule { .. } => 0,
+            Self::Hull { points, faces, .. } => {
+                bytes(points)
+                    + bytes(faces)
+                    + faces.iter().map(|face| bytes(&face.indices)).sum::<usize>()
+            }
+            Self::Mesh { mesh, .. } | Self::HeightField { mesh } => {
+                bytes(&mesh.vertices) + bytes(&mesh.triangles)
+            }
+            Self::Compound { children } => {
+                bytes(children)
+                    + children
+                        .iter()
+                        .map(|child| bytes(&child.material_indices) + child.geometry.heap_bytes())
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
+impl DebugShapeEvent {
+    fn geometry_bytes(&self) -> usize {
+        match self {
+            Self::Created(asset) => size_of::<DebugGeometry>() + asset.geometry.heap_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 impl DebugAssetData {
     fn append_changes(&self, revision: u64, out: &mut Vec<DebugShapeEvent>) {
         if let Some(count) = self
@@ -760,10 +799,19 @@ impl DebugAssetData {
             .revision
             .checked_add(1)
             .expect("debug revision exhausted");
-        if self.history.len() == 1024 {
-            self.history.pop_front();
+        if self.history.len() == 1024
+            && let Some(old) = self.history.pop_front()
+        {
+            self.history_geometry_bytes -= old.geometry_bytes();
         }
-        self.history.push_back(event);
+        self.history_geometry_bytes += event.geometry_bytes();
+        if self.history_geometry_bytes > MAX_HISTORY_GEOMETRY_BYTES {
+            // The revision gap makes append_changes send ClearAll and live assets.
+            self.history.clear();
+            self.history_geometry_bytes = 0;
+        } else {
+            self.history.push_back(event);
+        }
     }
 
     fn alloc_handle(&mut self) -> DebugShapeHandle {
@@ -1717,6 +1765,33 @@ impl World {
 mod tests {
     use super::*;
     use crate::{Error, Foundation, Sphere};
+
+    #[test]
+    fn history_budget_gap_resyncs_all_live_assets() -> Result<()> {
+        let f = Foundation::initialize_default()?;
+        let mut world = f.create_world(f.world_def())?;
+        let body = world.create_body(f.body_def())?;
+        let sphere = Sphere::new(Vec3::ZERO, 0.5);
+        world.create_sphere_shape(body, &f.shape_def(), &sphere)?;
+        world.debug_draw_frame(Default::default())?;
+        let revision = world.debug_assets().revision();
+        // Simulate a full history without allocating 64 MiB in this test.
+        world
+            .state()
+            .debug_shapes
+            .inner
+            .borrow_mut()
+            .history_geometry_bytes = MAX_HISTORY_GEOMETRY_BYTES;
+        world.create_sphere_shape(body, &f.shape_def(), &sphere)?;
+        world.debug_draw_frame(Default::default())?;
+        let assets = world.debug_assets();
+        let mut expected = vec![DebugShapeEvent::ClearAll];
+        expected.extend(assets.snapshot().into_iter().map(DebugShapeEvent::Created));
+        assert_eq!(expected.len(), 3);
+        assert_eq!(assets.changes_since(revision), expected);
+        assert!(assets.changes_since(assets.revision()).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn low_level_draw_reports_internal_shape_callback_failure() -> Result<()> {

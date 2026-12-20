@@ -1,6 +1,23 @@
 //! Runtime capacity, profiling, counter, and version snapshots.
 
 use super::*;
+use crate::core::validation;
+
+impl MassData {
+    pub(crate) fn validate(self) -> Result<()> {
+        validation::nonnegative("body.mass", self.mass)?;
+        validation::vec3("body.mass_center", self.center)?;
+        let Matrix3 { cx, cy, cz } = self.inertia;
+        for column in [cx, cy, cz] {
+            validation::vec3("body.inertia", column)?;
+        }
+        // Match b3Det's dot(cx, cross(cy, cz)) in native precision.
+        let det = cx.x * (cy.y * cz.z - cy.z * cz.y)
+            + cx.y * (cy.z * cz.x - cy.x * cz.z)
+            + cx.z * (cy.x * cz.y - cy.y * cz.x);
+        validation::nonnegative("body.inertia", det)
+    }
+}
 
 /// Native world capacity snapshot.
 #[repr(C)]

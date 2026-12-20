@@ -263,3 +263,196 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
             .is_empty()
     );
 }
+
+#[test]
+fn parented_body_follows_ancestor_edits_without_transform_propagation() {
+    use bevy_ecs::hierarchy::ChildOf;
+    use bevy_math::Quat;
+    let mut app = physics_app(Default::default());
+    let mut root_pose = Transform::from_xyz(4.0, 5.0, 6.0)
+        .with_rotation(Quat::from_rotation_y(1.1))
+        .with_scale(Vec3::splat(2.0));
+    let parent_pose = Transform::from_xyz(1.0, 0.0, 0.0).with_rotation(Quat::from_rotation_z(0.6));
+    let local = Transform::from_xyz(0.0, 2.0, 1.0).with_rotation(Quat::from_rotation_x(0.25));
+    let root = app.world_mut().spawn(root_pose).id();
+    let parent = app.world_mut().spawn((ChildOf(root), parent_pose)).id();
+    let child = app
+        .world_mut()
+        .spawn((ChildOf(parent), RigidBody::Static, local))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(child).unwrap().id();
+    for _ in 0..2 {
+        let pose = bevy_boxddd::to_bevy_transform(physics_world(&app).body_transform(id).unwrap());
+        let expected = root_pose * parent_pose * local;
+        assert!(pose.translation.abs_diff_eq(expected.translation, 1e-5));
+        assert!(pose.rotation.abs_diff_eq(expected.rotation, 1e-5));
+        assert_eq!(app.world().get::<Transform>(child), Some(&local));
+        root_pose.translation += Vec3::X;
+        root_pose.rotate_z(0.25);
+        app.world_mut().entity_mut(root).insert(root_pose);
+        app.update();
+    }
+}
+
+#[test]
+fn simulated_child_writes_local_pose_relative_to_current_simulated_parent() {
+    use bevy_ecs::hierarchy::ChildOf;
+    use bevy_math::Quat;
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let parent_pose = Transform::from_xyz(-2.0, 4.0, 1.0)
+        .with_scale(Vec3::splat(2.0))
+        .with_rotation(Quat::from_rotation_z(1.1));
+    let local = Transform::from_xyz(1.0, 0.0, 0.0)
+        .with_rotation(Quat::from_rotation_x(0.25))
+        .with_scale(Vec3::new(1.0, 2.0, 3.0));
+    let parent = app
+        .world_mut()
+        .spawn((parent_pose, RigidBody::Dynamic, LinearVelocity(Vec3::X)))
+        .id();
+    let child = app
+        .world_mut()
+        .spawn((ChildOf(parent), RigidBody::Dynamic, local))
+        .id();
+    run_fixed_frames(&mut app, 3);
+    let id = app.world().get::<BoxdddBody>(child).unwrap().id();
+    let pose = bevy_boxddd::to_bevy_transform(physics_world(&app).body_transform(id).unwrap());
+    let expected = parent_pose * local;
+    assert!(pose.translation.abs_diff_eq(expected.translation, 1e-5));
+    assert!(pose.rotation.abs_diff_eq(expected.rotation, 1e-5));
+    let parent_now = *app.world().get::<Transform>(parent).unwrap();
+    let child_now = *app.world().get::<Transform>(child).unwrap();
+    assert!(parent_now.translation.x > parent_pose.translation.x);
+    assert_ne!(child_now.translation, local.translation);
+    assert_eq!(child_now.scale, local.scale);
+    let actual = parent_now * child_now;
+    assert!(actual.translation.abs_diff_eq(pose.translation, 1e-5));
+    assert!(actual.rotation.abs_diff_eq(pose.rotation, 1e-5));
+}
+
+#[test]
+fn invalid_parent_scale_is_rejected_and_recoverable() {
+    use bevy_ecs::{hierarchy::ChildOf, message::Messages};
+    let mut app = physics_app(Default::default());
+    let parent = app.world_mut().spawn_empty().id();
+    let body = app
+        .world_mut()
+        .spawn((ChildOf(parent), RigidBody::Static, Transform::IDENTITY))
+        .id();
+    app.update();
+    for scale in [
+        Vec3::ZERO,
+        Vec3::NEG_ONE,
+        Vec3::new(1.0, 2.0, 1.0),
+        Vec3::NAN,
+        Vec3::INFINITY,
+    ] {
+        app.world_mut()
+            .entity_mut(parent)
+            .insert(Transform::from_scale(scale));
+        app.update();
+        assert!(app.world().get::<BoxdddBody>(body).is_none());
+        let message = app
+            .world_mut()
+            .resource_mut::<Messages<BoxdddErrorMessage>>()
+            .drain()
+            .next()
+            .unwrap();
+        assert_eq!(message.entity, Some(body));
+        assert!(matches!(
+            message.error,
+            boxddd::Error::InvalidValue {
+                reason: boxddd::error::InvalidValueReason::InvalidCombination,
+                ..
+            }
+        ));
+    }
+    app.world_mut()
+        .entity_mut(parent)
+        .insert(Transform::IDENTITY);
+    app.update();
+    assert!(app.world().get::<BoxdddBody>(body).is_some());
+}
+
+#[test]
+fn stationary_writeback_and_unchanged_kinematic_input_are_suppressed() {
+    use bevy_ecs::prelude::DetectChanges;
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let still = app
+        .world_mut()
+        .spawn((RigidBody::Dynamic, Transform::IDENTITY))
+        .id();
+    let moving = app
+        .world_mut()
+        .spawn((
+            RigidBody::Kinematic,
+            Transform::IDENTITY,
+            LinearVelocity(Vec3::X),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let changed = app
+        .world()
+        .entity(still)
+        .get_ref::<Transform>()
+        .unwrap()
+        .last_changed();
+    let id = app.world().get::<BoxdddBody>(moving).unwrap().id();
+    let position = physics_world(&app).body_position(id).unwrap();
+    app.update();
+    assert_eq!(
+        changed,
+        app.world()
+            .entity(still)
+            .get_ref::<Transform>()
+            .unwrap()
+            .last_changed()
+    );
+    assert!(physics_world(&app).body_position(id).unwrap().x > position.x);
+}
+
+#[test]
+fn rejected_steps_do_not_accumulate_force_or_consume_impulses() {
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        sub_step_count: 1025,
+        ..Default::default()
+    });
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::cube(0.5),
+            ExternalForce::at_center(Vec3::X * 60.0),
+            ExternalImpulse::at_center(Vec3::Y),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 4);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    assert!(app.world().get::<ExternalImpulse>(entity).is_some());
+    assert_eq!(
+        physics_world(&app).body_linear_velocity(id).unwrap(),
+        boxddd::Vec3::ZERO
+    );
+    app.world_mut()
+        .resource_mut::<BoxdddPhysicsSettings>()
+        .sub_step_count = 4;
+    app.update();
+    assert!(app.world().get::<ExternalImpulse>(entity).is_none());
+    let velocity = bevy_boxddd::to_bevy_vec3(physics_world(&app).body_linear_velocity(id).unwrap());
+    assert!(
+        velocity.abs_diff_eq(Vec3::X + Vec3::Y, 1e-4),
+        "{velocity:?}"
+    );
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ExternalImpulse::at_center(Vec3::NAN));
+    app.update();
+    assert!(app.world().get::<ExternalImpulse>(entity).is_some());
+}

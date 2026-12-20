@@ -1,6 +1,7 @@
 //! Bevy ECS components used to author and observe Box3D physics objects.
 
-use bevy_ecs::prelude::{Component, Entity};
+use bevy_ecs::entity::{EntityCloner, EntityHashMap};
+use bevy_ecs::prelude::{Children, Component, Entity, World};
 use bevy_math::Vec3;
 use boxddd::{BodyId, BodyType, Filter, Foundation, JointId, ShapeDef, ShapeId, SurfaceMaterial};
 
@@ -130,7 +131,7 @@ pub enum Collider {
         center: Vec3,
         /// Positive mesh extents before scaling.
         extent: Vec3,
-        /// Positive scale along the local mesh axes.
+        /// Positive scale along the local mesh axes, clamped to at least 0.01.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
@@ -145,7 +146,7 @@ pub enum Collider {
         cell_width: f32,
         /// Number of surface-material slots in the generated mesh.
         material_count: i32,
-        /// Positive scale along the local mesh axes.
+        /// Positive scale along the local mesh axes, clamped to at least 0.01.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
@@ -426,7 +427,9 @@ impl Collider {
             } => {
                 validate_vec3("collider.mesh_box.center", center)?;
                 validate_positive_vec3("collider.mesh_box.extent", extent)?;
-                validate_positive_vec3("collider.mesh_box.scale", scale)
+                validate_positive_vec3("collider.mesh_box.scale", scale)?;
+                boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z))
+                    .map(|_| ())
             }
             Self::MeshGrid {
                 x_count,
@@ -434,23 +437,13 @@ impl Collider {
                 cell_width,
                 material_count,
                 scale,
-                ..
+                identify_edges,
             } => {
-                if x_count < 2 {
-                    return Err(out_of_range("collider.mesh_grid.x_count"));
-                }
-                if z_count < 2 {
-                    return Err(out_of_range("collider.mesh_grid.z_count"));
-                }
-                // Box3D uses signed 32-bit index counts and byte material slots.
-                if i64::from(x_count) * i64::from(z_count) > i64::from(i32::MAX / 6) {
-                    return Err(out_of_range("collider.mesh_grid.cell_count"));
-                }
-                if !(1..=i32::from(u8::MAX)).contains(&material_count) {
-                    return Err(out_of_range("collider.mesh_grid.material_count"));
-                }
+                mesh_grid_counts(x_count, z_count, material_count, identify_edges)?;
                 validate_positive_scalar("collider.mesh_grid.cell_width", cell_width)?;
-                validate_positive_vec3("collider.mesh_grid.scale", scale)
+                validate_positive_vec3("collider.mesh_grid.scale", scale)?;
+                boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z))
+                    .map(|_| ())
             }
             Self::HeightFieldGrid {
                 row_count,
@@ -464,6 +457,7 @@ impl Collider {
                 if column_count < 2 {
                     return Err(out_of_range("collider.height_field_grid.column_count"));
                 }
+                boxddd::shapes::validate_height_field_layout(row_count, column_count)?;
                 validate_positive_vec3("collider.height_field_grid.scale", scale)
             }
             Self::CompoundSphere {
@@ -492,6 +486,26 @@ impl Collider {
             }
         }
     }
+}
+
+pub(crate) fn mesh_grid_counts(
+    x: i32,
+    z: i32,
+    material_count: i32,
+    identify_edges: bool,
+) -> boxddd::Result<(usize, usize)> {
+    if x < 2 {
+        return Err(out_of_range("collider.mesh_grid.x_count"));
+    }
+    if z < 2 {
+        return Err(out_of_range("collider.mesh_grid.z_count"));
+    }
+    if !(1..=i32::from(u8::MAX)).contains(&material_count) {
+        return Err(out_of_range("collider.mesh_grid.material_count"));
+    }
+    boxddd::shapes::validate_grid_mesh_layout_with_options(x, z, material_count, identify_edges)?;
+    let (x, z) = (x as usize, z as usize);
+    Ok(((x + 1) * (z + 1), 6 * x * z))
 }
 
 /// Shape material and event flags used when creating a collider shape.
@@ -549,8 +563,8 @@ impl Default for PhysicsMaterial {
 
 /// Native Box3D body id inserted after the plugin creates a body.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-#[component(clone_behavior = Ignore)]
-pub struct BoxdddBody(pub BodyId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddBody(pub(crate) BodyId);
 
 impl BoxdddBody {
     /// Returns the native Box3D body id.
@@ -561,8 +575,8 @@ impl BoxdddBody {
 
 /// Native Box3D shape id inserted after the plugin creates a shape.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-#[component(clone_behavior = Ignore)]
-pub struct BoxdddShape(pub ShapeId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddShape(pub(crate) ShapeId);
 
 impl BoxdddShape {
     /// Returns the native Box3D shape id.
@@ -587,6 +601,35 @@ impl JointTarget {
     pub const fn new(body_a: Entity, body_b: Entity) -> Self {
         Self { body_a, body_b }
     }
+}
+
+/// Clones `root` and its descendants, preserving child order and remapping
+/// [`JointTarget`] endpoints anywhere in the subtree. References outside the
+/// subtree stay external. Native handles are rebuilt on the next fixed tick.
+/// Returns `None` if the root no longer exists.
+pub fn clone_physics_hierarchy(world: &mut World, root: Entity) -> Option<Entity> {
+    world.get_entity(root).ok()?;
+    let mut stack = vec![root];
+    let mut sources = Vec::new();
+    let mut targets = EntityHashMap::default();
+    while let Some(source) = stack.pop() {
+        if targets.contains_key(&source) {
+            continue;
+        }
+        targets.insert(source, world.spawn_empty().id());
+        sources.push(source);
+        if let Some(children) = world.get::<Children>(source) {
+            stack.extend(children.iter().rev());
+        }
+    }
+
+    // Non-recursive cloning lets ChildOf hooks rebuild Children from the
+    // complete map, even when a joint precedes both of its endpoints.
+    let mut cloner = EntityCloner::default();
+    for source in sources {
+        cloner.clone_entity_mapped(world, source, &mut targets);
+    }
+    Some(targets[&root])
 }
 
 /// Declarative joint descriptor created between the entities in [`JointTarget`].
@@ -681,9 +724,7 @@ impl Joint {
     /// Validates descriptor parameters before creating the native joint.
     pub fn validate(self) -> boxddd::Result<()> {
         match self {
-            Self::Distance { length } => {
-                validate_nonnegative_scalar("joint.distance.length", length)
-            }
+            Self::Distance { length } => validate_positive_scalar("joint.distance.length", length),
             _ => Ok(()),
         }
     }
@@ -697,8 +738,8 @@ impl Default for Joint {
 
 /// Native Box3D joint id inserted after the plugin creates a joint.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-#[component(clone_behavior = Ignore)]
-pub struct BoxdddJoint(pub JointId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddJoint(pub(crate) JointId);
 
 impl BoxdddJoint {
     /// Returns the native Box3D joint id.

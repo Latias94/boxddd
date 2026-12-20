@@ -12,9 +12,10 @@ use crate::resources::{BoxdddErrorPolicy, BoxdddPhysicsContext, BoxdddPhysicsSet
 use crate::systems::{
     PendingRemovals, apply_body_controls, apply_body_settings, apply_body_types,
     cleanup_removed_bodies, cleanup_removed_colliders, cleanup_removed_joints,
-    create_missing_bodies, create_missing_joints, create_missing_shapes, publish_physics_messages,
-    queue_body, queue_joint, queue_shape, report_step_error, step_world,
-    sync_bevy_transforms_to_boxddd, sync_boxddd_transforms_to_bevy,
+    create_missing_bodies, create_missing_joints, create_missing_shapes, discard_body,
+    discard_joint, discard_shape, publish_physics_messages, queue_body, queue_joint, queue_shape,
+    reconcile_stale_handles, report_step_error, step_world, sync_bevy_transforms_to_boxddd,
+    sync_boxddd_transforms_to_bevy,
 };
 use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::schedule::{IntoScheduleConfigs, SystemSet};
@@ -149,6 +150,9 @@ impl Plugin for BoxdddPhysicsPlugin {
         use BoxdddPhysicsSet::*;
         app.insert_non_send(context)
             .init_resource::<PendingRemovals>()
+            .add_observer(discard_body)
+            .add_observer(discard_shape)
+            .add_observer(discard_joint)
             .add_observer(queue_body)
             .add_observer(queue_shape)
             .add_observer(queue_joint)
@@ -169,10 +173,10 @@ impl Plugin for BoxdddPhysicsPlugin {
                 FixedUpdate,
                 (
                     (
+                        reconcile_stale_handles,
                         cleanup_removed_bodies,
-                        // New bodies get all settings from their definition.
-                        apply_body_settings,
                         create_missing_bodies,
+                        apply_body_settings,
                         cleanup_removed_colliders,
                         cleanup_removed_joints,
                         // Detach static-only shapes before new or retried type changes.

@@ -962,3 +962,36 @@ fn switching_testbed_scenes_releases_old_ids_and_creates_new_scene() {
             .any(|joint_id| physics_world(&app).contains_joint(*joint_id).unwrap())
     );
 }
+
+#[test]
+fn paused_single_step_runs_exactly_once_for_any_render_delta() {
+    use std::time::Duration;
+    let mut app = App::new();
+    app.add_plugins(TimePlugin)
+        .insert_resource(TestbedState {
+            paused: true,
+            ..Default::default()
+        })
+        .add_systems(
+            First,
+            control::prepare_time_control.before(bevy_time::TimeSystems),
+        );
+    app.update();
+    for millis in [0, 1, 10, 120, 500] {
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            millis,
+        )));
+        let fixed = app.world().resource::<Time<Fixed>>();
+        let expected = fixed.elapsed() + fixed.timestep();
+        app.world_mut()
+            .resource_mut::<TestbedState>()
+            .request_single_step();
+        for _ in 0..2 {
+            app.update();
+            assert_eq!(app.world().resource::<Time<Fixed>>().elapsed(), expected);
+            let time = app.world().resource::<Time<Virtual>>();
+            assert!(time.is_paused());
+            assert_eq!(time.delta(), Duration::ZERO);
+        }
+    }
+}

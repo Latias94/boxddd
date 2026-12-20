@@ -314,6 +314,7 @@ impl World {
         let result = (move || {
             aabb.validate()?;
             let mut ctx = OverlapContext {
+                stopped: false,
                 world: self,
                 visitor,
                 state: LocalCallbackState::new(),
@@ -430,6 +431,7 @@ impl World {
             let origin = origin.into().validate()?;
             let raw_proxy = proxy.raw();
             let mut ctx = OverlapContext {
+                stopped: false,
                 world: self,
                 visitor,
                 state: LocalCallbackState::new(),
@@ -625,6 +627,7 @@ impl World {
     /// The input proxy is relative to the world-space `origin`; reported hit points are world
     /// positions. Results have unspecified traversal order. See [`Self::visit_cast_shape`] for
     /// callback and platform semantics.
+    /// World casts require `max_fraction == 1.0` and `can_encroach == false`.
     pub fn cast_shape(
         &self,
         origin: impl Into<Pos>,
@@ -636,6 +639,7 @@ impl World {
         Ok(out)
     }
     /// Searches only the static broad-phase tree.
+    /// World casts require `max_fraction == 1.0` and `can_encroach == false`.
     pub fn cast_shape_static(
         &self,
         origin: impl Into<Pos>,
@@ -657,6 +661,7 @@ impl World {
     }
 
     /// Replaces `out` on success, preserving its previous contents on failure.
+    /// World casts require `max_fraction == 1.0` and `can_encroach == false`.
     pub fn cast_shape_into(
         &self,
         origin: impl Into<Pos>,
@@ -684,6 +689,8 @@ impl World {
     /// and is returned as [`Error::CallbackPanicked`]. `panic=abort` targets cannot contain a
     /// panic.
     ///
+    /// World casts require `max_fraction == 1.0` and `can_encroach == false`.
+    /// Use [`Self::body_cast_shape`] or standalone `shape_cast_*` functions for other settings.
     pub fn visit_cast_shape<F>(
         &self,
         origin: impl Into<Pos>,
@@ -708,6 +715,12 @@ impl World {
         F: FnMut(RayHit) -> f32,
     {
         callback_state::check_not_in_callback()?;
+        if input.can_encroach || input.max_fraction != 1.0 {
+            return Err(Error::InvalidValue {
+                context: "world.cast_shape",
+                reason: crate::error::InvalidValueReason::InvalidCombination,
+            });
+        }
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let result = (move || {
             let origin = origin.into().validate()?;
@@ -830,6 +843,7 @@ impl World {
             let origin = origin.into().validate()?;
             mover.validate()?;
             let mut ctx = MoverPlaneContext {
+                stopped: false,
                 world: self,
                 visitor,
                 state: LocalCallbackState::new(),
@@ -853,6 +867,7 @@ impl World {
 }
 
 struct OverlapContext<'a, F> {
+    stopped: bool,
     world: &'a World,
     visitor: F,
     state: LocalCallbackState,
@@ -866,7 +881,11 @@ where
     F: FnMut(ShapeId) -> bool,
 {
     let ctx = unsafe { &mut *context.cast::<OverlapContext<'_, F>>() };
+    if ctx.stopped {
+        return false;
+    }
     let OverlapContext {
+        stopped,
         world,
         visitor,
         state,
@@ -882,6 +901,7 @@ where
         };
         visitor(shape_id)
     });
+    *stopped = !keep_going;
     match pending_error {
         Some(error) => state.fail(error, false),
         None => keep_going,
@@ -945,6 +965,7 @@ where
 }
 
 struct MoverPlaneContext<'a, F> {
+    stopped: bool,
     world: &'a World,
     visitor: F,
     state: LocalCallbackState,
@@ -962,7 +983,11 @@ where
     F: FnMut(MoverPlane) -> bool,
 {
     let ctx = unsafe { &mut *context.cast::<MoverPlaneContext<'_, F>>() };
+    if ctx.stopped {
+        return false;
+    }
     let MoverPlaneContext {
+        stopped,
         world,
         visitor,
         state,
@@ -994,6 +1019,7 @@ where
 
         true
     });
+    *stopped = !keep_going;
     match pending_error {
         Some(error) => state.fail(error, false),
         None => keep_going,

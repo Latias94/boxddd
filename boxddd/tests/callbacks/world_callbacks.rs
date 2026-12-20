@@ -509,38 +509,23 @@ fn material_mix_callback_panic_is_reported_after_step() {
 }
 
 #[test]
-fn non_finite_material_mix_returns_fallback_without_panic() {
-    let (mut world, _, _) = contact_world();
-    let friction_calls = Arc::new(AtomicUsize::new(0));
-    let restitution_calls = Arc::new(AtomicUsize::new(0));
-
-    world
-        .set_friction_callback({
-            let friction_calls = Arc::clone(&friction_calls);
-            move |_, _| {
-                friction_calls.fetch_add(1, Ordering::Relaxed);
-                f32::NAN
+fn invalid_material_mix_reports_failure_without_panic() {
+    for friction in [true, false] {
+        for value in [-1.0, f32::NAN, f32::INFINITY] {
+            let (mut world, _, _) = contact_world();
+            if friction {
+                world.set_friction_callback(move |_, _| value).unwrap();
+            } else {
+                world.set_restitution_callback(move |_, _| value).unwrap();
             }
-        })
-        .unwrap();
-    world
-        .set_restitution_callback({
-            let restitution_calls = Arc::clone(&restitution_calls);
-            move |_, _| {
-                restitution_calls.fetch_add(1, Ordering::Relaxed);
-                f32::INFINITY
-            }
-        })
-        .unwrap();
-
-    for _ in 0..90 {
-        world.step(1.0 / 60.0, 4).unwrap().into_result().unwrap();
+            let failure =
+                (0..90).find_map(|_| world.step(1.0 / 60.0, 4).unwrap().into_result().err());
+            assert_eq!(failure, Some(Error::NativeFailure));
+            world.clear_friction_callback().unwrap();
+            world.clear_restitution_callback().unwrap();
+            world.step(1.0 / 60.0, 4).unwrap().into_result().unwrap();
+        }
     }
-
-    assert!(friction_calls.load(Ordering::Relaxed) > 0);
-    assert!(restitution_calls.load(Ordering::Relaxed) > 0);
-    world.clear_friction_callback().unwrap();
-    world.clear_restitution_callback().unwrap();
 }
 
 #[test]
@@ -668,4 +653,17 @@ fn cleared_material_callbacks_release_their_registry_slot() {
         world.set_friction_callback(|a, _| a.coefficient).unwrap();
         world.clear_friction_callback().unwrap();
     }
+}
+
+#[test]
+fn simultaneous_material_mix_callbacks_exceed_the_old_slot_limit() -> boxddd::Result<()> {
+    let f = foundation();
+    let mut worlds = Vec::new();
+    for _ in 0..32 {
+        let mut world = f.create_world(f.world_def())?;
+        world.set_friction_callback(|a, _| a.coefficient)?;
+        world.set_restitution_callback(|_, b| b.coefficient)?;
+        worlds.push(world);
+    }
+    Ok(())
 }

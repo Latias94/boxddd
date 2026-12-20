@@ -70,6 +70,7 @@ impl DynamicTree {
             };
             let stats = {
                 let _call = self.enter_call()?;
+                super::check_traversal(&inner.raw)?;
                 unsafe {
                     ffi::b3DynamicTree_Query(
                         &inner.raw,
@@ -126,6 +127,7 @@ impl DynamicTree {
             let mut min_distance_squared = min_distance_squared;
             let stats = {
                 let _call = self.enter_call()?;
+                super::check_traversal(&inner.raw)?;
                 unsafe {
                     ffi::b3DynamicTree_QueryClosest(
                         &inner.raw,
@@ -182,6 +184,7 @@ impl DynamicTree {
             };
             let stats = {
                 let _call = self.enter_call()?;
+                super::check_traversal(&inner.raw)?;
                 if !unsafe { ffi::b3IsValidRay(&raw_input) } {
                     None
                 } else {
@@ -240,6 +243,7 @@ impl DynamicTree {
             };
             let stats = {
                 let _call = self.enter_call()?;
+                super::check_traversal(&inner.raw)?;
                 unsafe {
                     ffi::b3DynamicTree_BoxCast(
                         &inner.raw,

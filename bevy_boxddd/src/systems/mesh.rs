@@ -1,8 +1,14 @@
 //! Bake a child pose into mesh vertices while retaining native mesh shapes.
 
 use super::{ShapeLocalTransform, to_boxddd_vec3, transform_local_point};
+use crate::components::mesh_grid_counts;
 use bevy_math::Vec3;
 use boxddd::{MeshData, MeshDataOptions};
+
+fn validated_mesh_scale(scale: Vec3) -> boxddd::Result<Vec3> {
+    boxddd::shapes::validate_mesh_scale(to_boxddd_vec3(scale))?;
+    Ok(scale)
+}
 
 // Box3D scales along the body axes. For a rotated child the descriptor's
 // scale must be applied in child space first, then the rigid transform.
@@ -13,6 +19,7 @@ pub(super) fn box_mesh(
     identify_edges: bool,
     local: ShapeLocalTransform,
 ) -> boxddd::Result<(MeshData, Vec3)> {
+    let scale = validated_mesh_scale(scale)?;
     if local == ShapeLocalTransform::IDENTITY {
         let mesh = MeshData::box_mesh(
             to_boxddd_vec3(center),
@@ -62,15 +69,18 @@ pub(super) fn grid_mesh(
     identify_edges: bool,
     local: ShapeLocalTransform,
 ) -> boxddd::Result<(MeshData, Vec3)> {
+    let (vertex_count, index_count) =
+        mesh_grid_counts(x_count, z_count, material_count, identify_edges)?;
+    let scale = validated_mesh_scale(scale)?;
     if local == ShapeLocalTransform::IDENTITY {
         let mesh =
             MeshData::grid_mesh(x_count, z_count, cell_width, material_count, identify_edges)?;
         return Ok((mesh, scale));
     }
     // Match Box3D's centered grid, shared vertices, winding and per-cell materials.
-    let mut vertices = Vec::with_capacity(((x_count + 1) * (z_count + 1)) as usize);
-    let mut indices = Vec::with_capacity((6 * x_count * z_count) as usize);
-    let mut materials = Vec::with_capacity((2 * x_count * z_count) as usize);
+    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut indices = Vec::with_capacity(index_count);
+    let mut materials = Vec::with_capacity(index_count / 3);
     for x in 0..=x_count {
         for z in 0..=z_count {
             let point = Vec3::new(

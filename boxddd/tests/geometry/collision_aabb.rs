@@ -24,3 +24,91 @@ fn overlap_helpers_cover_value_and_resource_shapes() {
         Compound::single_sphere(Sphere::new(Vec3::ZERO, 0.5), SurfaceMaterial::default()).unwrap();
     assert!(overlap_compound(&compound, Transform::IDENTITY, &proxy).unwrap());
 }
+
+#[test]
+fn height_field_queries_reject_unsafe_grid_coordinates_and_skip_distant_bounds()
+-> boxddd::Result<()> {
+    use boxddd::error::InvalidValueReason;
+    use boxddd::{
+        Error, Quat, RayCastInput, ShapeCastInput, ray_cast_height_field, shape_cast_height_field,
+    };
+    Foundation::initialize_default()?;
+    let tiny = HeightField::grid(3, 3, [1e-20, 1.0, 1e-20], false)?;
+    let distant = Transform::new(Vec3::new(1e30, 0.0, 0.0), Quat::IDENTITY);
+    assert!(!overlap_height_field(
+        &tiny,
+        distant,
+        &ShapeProxy::sphere(1.0)?
+    )?);
+    let far = Vec3::new(1e30, 1.0, 0.0);
+    assert!(!ray_cast_height_field(&tiny, RayCastInput::new(far, Vec3::Y)?)?.hit);
+    let proxy = ShapeProxy::new(vec![far], 0.5)?;
+    assert!(!shape_cast_height_field(&tiny, ShapeCastInput::new(proxy, Vec3::Y)?)?.hit);
+    let huge = ShapeProxy::sphere(1e30)?;
+    let expected = Error::InvalidValue {
+        context: "height_field.query_bounds",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(
+        overlap_height_field(&tiny, Transform::IDENTITY, &huge).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        shape_cast_height_field(&tiny, ShapeCastInput::new(huge, Vec3::Y)?).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        ray_cast_height_field(&tiny, RayCastInput::new([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0])?)
+            .unwrap_err(),
+        expected
+    );
+    let regular = HeightField::grid(3, 3, [1.0; 3], false)?;
+    assert_eq!(
+        overlap_height_field(&regular, Transform::IDENTITY, &ShapeProxy::sphere(1e8)?).unwrap_err(),
+        expected
+    );
+    assert!(HeightField::grid(3, 3, [f32::MAX, 1.0, 1.0], false).is_err());
+    Ok(())
+}
+
+#[test]
+fn height_field_queries_use_local_coordinates_and_quantized_triangles() -> boxddd::Result<()> {
+    use boxddd::{
+        Aabb, Quat, RayCastInput, ShapeCastInput, compute_height_field_aabb, ray_cast_height_field,
+        shape_cast_height_field,
+    };
+    Foundation::initialize_default()?;
+    let field = HeightField::grid(3, 3, [1.0; 3], false)?;
+    let transform = Transform::new(Vec3::new(10.0, 0.0, 3.0), Quat::new(Vec3::Y, 0.0));
+    let point = Vec3::new(9.5, 0.0, 2.5);
+    assert!(overlap_height_field(
+        &field,
+        transform,
+        &ShapeProxy::new(vec![point], 0.1)?
+    )?);
+    let origin = Vec3::new(0.5, 1.0, 0.5);
+    let translation = Vec3::new(0.0, -2.0, 0.0);
+    let ray = ray_cast_height_field(&field, RayCastInput::new(origin, translation)?)?;
+    assert!(ray.hit);
+    assert!(
+        shape_cast_height_field(
+            &field,
+            ShapeCastInput::new(ShapeProxy::new(vec![origin], 0.1)?, translation)?
+        )?
+        .hit
+    );
+    let bounds = compute_height_field_aabb(&field, Transform::IDENTITY)?;
+    assert_eq!(bounds.lower_bound.y, 0.0);
+    let narrow = Aabb {
+        lower_bound: Vec3::new(0.0, -512.0 / 65535.0, 0.0),
+        upper_bound: Vec3::new(2.0, -0.001, 2.0),
+    };
+    let triangles = field.query_triangles(narrow)?;
+    assert_eq!(triangles.len(), 8);
+    assert!(
+        triangles
+            .iter()
+            .all(|t| t.a.y < bounds.lower_bound.y && t.a.y >= narrow.lower_bound.y)
+    );
+    Ok(())
+}

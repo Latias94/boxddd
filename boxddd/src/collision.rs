@@ -6,7 +6,6 @@ use crate::error::{InvalidValueReason, Result};
 use crate::shapes::{Capsule, Compound, HeightField, Hull, MeshData, Sphere, validate_mesh_scale};
 use crate::types::{Aabb, MassData, Plane, Quat, Transform, Vec3};
 use boxddd_sys::ffi;
-use std::mem::MaybeUninit;
 
 /// Maximum point count accepted by a shape proxy.
 pub const MAX_SHAPE_PROXY_POINTS: usize = ffi::B3_MAX_SHAPE_CAST_POINTS as usize;
@@ -704,7 +703,7 @@ pub struct LocalManifoldPoint {
     pub point: Vec3,
     /// Contact separation.
     pub separation: f32,
-    /// Triangle index associated with the point, when applicable.
+    /// Triangle index associated with the point, or -1 for convex contacts.
     pub triangle_index: i32,
 }
 
@@ -720,7 +719,7 @@ pub struct LocalManifold {
 }
 
 impl LocalManifold {
-    unsafe fn from_raw(raw: ffi::b3LocalManifold, points: &[ffi::b3LocalManifoldPoint]) -> Self {
+    fn from_raw(raw: ffi::b3LocalManifold, points: &[ffi::b3LocalManifoldPoint]) -> Self {
         Self {
             normal: Vec3::from_raw(raw.normal),
             triangle_normal: Vec3::from_raw(raw.triangleNormal),
@@ -729,7 +728,10 @@ impl LocalManifold {
                 .map(|point| LocalManifoldPoint {
                     point: Vec3::from_raw(point.point),
                     separation: point.separation,
-                    triangle_index: point.triangleIndex,
+                    // Hull clipping can overwrite the whole point with a
+                    // zero-initialized temporary. No standalone convex or
+                    // single-triangle input has a mesh triangle index.
+                    triangle_index: -1,
                 })
                 .collect(),
         }
@@ -815,7 +817,12 @@ pub fn compute_mesh_aabb(
     }))
 }
 
-/// Computes the world-space AABB for a transformed height field.
+/// Computes the transformed bounds of the original clamped samples.
+///
+/// Box3D does not pad these bounds for 16-bit height quantization. Local
+/// triangle heights may fall below the samples by one quantization step
+/// (`scale.y * max(max_height - min_height, linear_slop) / 65535`) plus
+/// floating-point rounding. Generated grids and waves use the range [-256, 256].
 pub fn compute_height_field_aabb(height_field: &HeightField, transform: Transform) -> Result<Aabb> {
     callback_state::check_not_in_callback()?;
     transform.validate()?;
@@ -1008,14 +1015,34 @@ pub fn overlap_mesh(
 }
 
 /// Tests whether a transformed height field overlaps a shape proxy.
+///
+/// Standalone height-field overlaps and casts return a miss for disjoint
+/// local XZ bounds. Intersecting bounds must fit native grid indices and
+/// require at most 2^20 out-of-grid iterations over the swept bounds.
 pub fn overlap_height_field(
     height_field: &HeightField,
     transform: Transform,
     proxy: &ShapeProxy,
 ) -> Result<bool> {
     callback_state::check_not_in_callback()?;
-    overlap(proxy, transform, |proxy, transform| unsafe {
-        ffi::b3OverlapHeightField(height_field.as_ptr(), transform, proxy)
+    transform.validate()?;
+    // Pass the checked points in local space. Computing them again in C with
+    // a different operation order could move a cell index across the limit.
+    let mut buffer = [Vec3::ZERO; MAX_SHAPE_PROXY_POINTS];
+    let points = &mut buffer[..proxy.points.len()];
+    for (local, point) in points.iter_mut().zip(&proxy.points) {
+        *local = transform.inverse_point(*point);
+    }
+    if !height_field.check_query(points, proxy.radius, Vec3::ZERO, 0.0)? {
+        return Ok(false);
+    }
+    let raw = ffi::b3ShapeProxy {
+        points: points.as_ptr().cast(),
+        ..proxy.raw()
+    };
+    let _call = Foundation::enter_transient_call()?;
+    Ok(unsafe {
+        ffi::b3OverlapHeightField(height_field.as_ptr(), Transform::IDENTITY.into_raw(), &raw)
     })
 }
 
@@ -1044,9 +1071,27 @@ pub fn ray_cast_sphere(sphere: &Sphere, input: RayCastInput) -> Result<CastOutpu
 pub fn ray_cast_hollow_sphere(sphere: &Sphere, input: RayCastInput) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
     sphere.validate()?;
-    ray_cast(input, |input| unsafe {
-        ffi::b3RayCastHollowSphere(sphere.raw(), input)
-    })
+    let _call = Foundation::enter_transient_call()?;
+    let mut raw = validated_ray(input)?;
+    // This native routine normalizes the direction and measures both its
+    // cutoff and its result in distance units. Preserve the original ray's
+    // validity check, which applies to max_fraction, not the distance.
+    let d = input.translation;
+    let length = f64::from(d.x).hypot(d.y.into()).hypot(d.z.into());
+    if length == 0.0 {
+        return Ok(CastOutput::default());
+    }
+    let unit = |v: f32| (f64::from(v) / length) as f32;
+    raw.translation = Vec3::new(unit(d.x), unit(d.y), unit(d.z)).into_raw();
+    raw.maxFraction = (length * f64::from(input.max_fraction)).min(f64::from(f32::MAX)) as f32;
+    let mut hit = CastOutput::from_raw(unsafe { ffi::b3RayCastHollowSphere(sphere.raw(), &raw) });
+    if hit.hit {
+        hit.fraction = (f64::from(hit.fraction) / length) as f32;
+        if hit.fraction > input.max_fraction {
+            return Ok(CastOutput::default());
+        }
+    }
+    Ok(hit)
 }
 
 /// Casts a ray against a capsule.
@@ -1082,15 +1127,20 @@ pub fn ray_cast_mesh(
     })
 }
 
-/// Casts a ray against a height field.
+/// Casts a ray against a height field with the grid limits of [`overlap_height_field`].
 pub fn ray_cast_height_field(
     height_field: &HeightField,
     input: RayCastInput,
 ) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
-    ray_cast(input, |input| unsafe {
-        ffi::b3RayCastHeightField(height_field.as_ptr(), input)
-    })
+    let _call = Foundation::enter_transient_call()?;
+    let raw = validated_ray(input)?;
+    if !height_field.check_query(&[input.origin], 0.0, input.translation, input.max_fraction)? {
+        return Ok(CastOutput::default());
+    }
+    Ok(CastOutput::from_raw(unsafe {
+        ffi::b3RayCastHeightField(height_field.as_ptr(), &raw)
+    }))
 }
 
 /// Casts a ray against a compound.
@@ -1143,15 +1193,25 @@ pub fn shape_cast_mesh(
     })
 }
 
-/// Sweeps a proxy against a height field.
+/// Sweeps a proxy against a height field with the grid limits of [`overlap_height_field`].
 pub fn shape_cast_height_field(
     height_field: &HeightField,
     input: ShapeCastInput,
 ) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
-    shape_cast(input, |input| unsafe {
-        ffi::b3ShapeCastHeightField(height_field.as_ptr(), input)
-    })
+    let input = input.validate()?;
+    if !height_field.check_query(
+        &input.proxy.points,
+        input.proxy.radius,
+        input.translation,
+        input.max_fraction,
+    )? {
+        return Ok(CastOutput::default());
+    }
+    let _call = Foundation::enter_transient_call()?;
+    Ok(CastOutput::from_raw(unsafe {
+        ffi::b3ShapeCastHeightField(height_field.as_ptr(), &input.raw())
+    }))
 }
 
 /// Sweeps a proxy against a compound.
@@ -1363,16 +1423,20 @@ fn ray_cast(
     input: RayCastInput,
     f: impl FnOnce(*const ffi::b3RayCastInput) -> ffi::b3CastOutput,
 ) -> Result<CastOutput> {
-    let input = input.validate()?;
-    let raw = input.raw();
     let _call = Foundation::enter_transient_call()?;
+    let raw = validated_ray(input)?;
+    Ok(CastOutput::from_raw(f(&raw)))
+}
+
+fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> {
+    let raw = input.validate()?.raw();
     if !unsafe { ffi::b3IsValidRay(&raw) } {
         return Err(validation::invalid(
             "ray_cast.max_fraction",
             InvalidValueReason::OutOfRange,
         ));
     }
-    Ok(CastOutput::from_raw(f(&raw)))
+    Ok(raw)
 }
 
 fn shape_cast(
@@ -1391,14 +1455,17 @@ fn collide(
 ) -> Result<LocalManifold> {
     transform_b_to_a.validate()?;
     let _call = Foundation::enter_transient_call()?;
-    let mut points: [MaybeUninit<ffi::b3LocalManifoldPoint>; MAX_LOCAL_MANIFOLD_POINTS] =
-        [MaybeUninit::uninit(); MAX_LOCAL_MANIFOLD_POINTS];
+    // Convex contacts do not write the optional triangle index.
+    let mut points: [ffi::b3LocalManifoldPoint; MAX_LOCAL_MANIFOLD_POINTS] =
+        unsafe { std::mem::zeroed() };
+    for point in &mut points {
+        point.triangleIndex = -1;
+    }
     let mut raw: ffi::b3LocalManifold = unsafe { std::mem::zeroed() };
-    raw.points = points.as_mut_ptr().cast();
+    raw.points = points.as_mut_ptr();
     f(&mut raw, ffi::B3_MAX_MANIFOLD_POINTS as i32);
     let count = raw.pointCount.clamp(0, ffi::B3_MAX_MANIFOLD_POINTS as i32) as usize;
-    let initialized = unsafe { std::slice::from_raw_parts(points.as_ptr().cast(), count) };
-    Ok(unsafe { LocalManifold::from_raw(raw, initialized) })
+    Ok(LocalManifold::from_raw(raw, &points[..count]))
 }
 
 fn validate_density(context: &'static str, density: f32) -> Result<()> {

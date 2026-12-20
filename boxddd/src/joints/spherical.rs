@@ -89,7 +89,7 @@ impl World {
         upper: f32,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::ordered("spherical_joint.twist_range", lower, upper)?;
+        validate_joint_angle_range("spherical_joint.twist_range", lower, upper)?;
         family_method!(self, joint_id, JointType::Spherical, {
             unsafe { ffi::b3SphericalJoint_SetTwistLimits(joint_id.into_raw(), lower, upper) };
         })

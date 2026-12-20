@@ -365,13 +365,20 @@ fn malformed_recordings_fail_without_panicking() {
     foundation();
     let mut malformed = [0_u8; 64];
     malformed[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+    let expected_malformed = Error::InvalidValue {
+        context: "recording.replay_bytes",
+        reason: InvalidValueReason::Malformed,
+    };
     assert_eq!(
         foundation()
             .create_replay_player(&malformed, 1)
             .unwrap_err(),
-        Error::NativeFailure
+        expected_malformed
     );
-    assert!(!foundation().validate_replay(&malformed, 1).unwrap());
+    assert_eq!(
+        foundation().validate_replay(&malformed, 1).unwrap_err(),
+        expected_malformed
+    );
     assert_eq!(
         foundation().validate_replay(&[], 1).unwrap_err(),
         Error::InvalidValue {

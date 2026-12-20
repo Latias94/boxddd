@@ -613,3 +613,141 @@ fn runtime_joint_angles_share_definition_bounds_and_preserve_state() -> boxddd::
     }
     Ok(())
 }
+
+#[test]
+fn world_rejects_unrepresentable_native_allocations() {
+    let mut def = foundation().world_def();
+    def.capacity.static_body_count = 1 << 30;
+    assert_invalid(
+        def.validate(),
+        "world.capacity.body_count",
+        InvalidValueReason::OutOfRange,
+    );
+    def.capacity.static_body_count = 0;
+    def.capacity.contact_count = (1 << 29) + 1;
+    assert_invalid(
+        def.validate(),
+        "world.capacity.contact_count",
+        InvalidValueReason::OutOfRange,
+    );
+}
+
+#[test]
+fn mass_data_and_deferred_mass_are_checked_before_native_calls() -> boxddd::Result<()> {
+    let (mut world, body, _) = body_pair();
+    let def = foundation()
+        .shape_def_builder()
+        .update_body_mass(false)
+        .build();
+    let sphere = Sphere::new(Vec3::ZERO, 0.5);
+    world.create_sphere_shape(body, &def, &sphere)?;
+    assert_invalid(
+        world.step(0.01, 2),
+        "world.step.dirty_mass",
+        InvalidValueReason::InvalidCombination,
+    );
+    assert_invalid(
+        world.step_with_tasks(0.01, 2, |_| panic!()),
+        "world.step.dirty_mass",
+        InvalidValueReason::InvalidCombination,
+    );
+    world.apply_mass_from_shapes(body)?;
+    world.step(0.01, 2)?.into_result()?;
+    let mass = world.body_mass_data(body)?;
+    let mut bad = mass;
+    bad.center.x = f32::NAN;
+    assert_invalid(
+        world.set_body_mass_data(body, bad),
+        "body.mass_center",
+        InvalidValueReason::NonFinite,
+    );
+    bad = mass;
+    bad.inertia.cy.z = f32::NAN;
+    assert_invalid(
+        world.set_body_mass_data(body, bad),
+        "body.inertia",
+        InvalidValueReason::NonFinite,
+    );
+    bad.inertia = boxddd::Matrix3 {
+        cx: [-1., 0., 0.].into(),
+        cy: [0., 1., 0.].into(),
+        cz: [0., 0., 1.].into(),
+    };
+    assert_invalid(
+        world.set_body_mass_data(body, bad),
+        "body.inertia",
+        InvalidValueReason::OutOfRange,
+    );
+    let shape = world.create_sphere_shape(body, &def, &sphere)?;
+    world.set_shape_density(shape, def.density, true)?;
+    world.step(0.01, 2)?.into_result()?;
+    world.create_sphere_shape(body, &def, &sphere)?;
+    world.set_body_mass_data(body, mass)?;
+    world.step(0.01, 2)?.into_result()?;
+    Ok(())
+}
+
+#[test]
+fn joint_ranges_and_spring_torque_match_runtime_contracts() -> boxddd::Result<()> {
+    let (mut world, a, b) = body_pair();
+    let distance = world.create_joint(DistanceJointDef::new(a, b))?;
+    assert_invalid(
+        world.set_distance_joint_spring_force_range(distance, 1., -1.),
+        "distance_joint.spring_force_range",
+        InvalidValueReason::InvalidCombination,
+    );
+    assert_invalid(
+        world.set_distance_joint_length(distance, 0.),
+        "distance_joint.length",
+        InvalidValueReason::OutOfRange,
+    );
+    assert!(
+        world
+            .create_joint(DistanceJointDef::new(a, b).limit(true, 0., 0.))
+            .is_err()
+    );
+    assert!(
+        world
+            .set_distance_joint_length_range(distance, 0., 0.)
+            .is_err()
+    );
+    let wheel = world.create_joint(WheelJointDef::new(a, b))?;
+    assert_invalid(
+        world.joint_angular_separation(wheel),
+        "joint.angular_separation",
+        InvalidValueReason::InvalidCombination,
+    );
+    let rev = world.create_joint(RevoluteJointDef::new(a, b).max_spring_torque(6.0))?;
+    assert_eq!(world.joint(rev)?.revolute_max_spring_torque()?, 6.0);
+    world.joint_mut(rev)?.set_revolute_max_spring_torque(7.0)?;
+    assert_eq!(world.revolute_joint_max_spring_torque(rev)?, 7.0);
+    assert!(
+        world
+            .set_revolute_joint_max_spring_torque(rev, -1.)
+            .is_err()
+    );
+    let spherical = world.create_joint(SphericalJointDef::new(a, b))?;
+    for (low, high) in [
+        (-std::f32::consts::PI, 0.),
+        (0., std::f32::consts::PI),
+        (1., 0.),
+    ] {
+        assert!(
+            world
+                .create_joint(RevoluteJointDef::new(a, b).limit(true, low, high))
+                .is_err()
+        );
+        assert!(
+            world
+                .create_joint(SphericalJointDef::new(a, b).twist_limit(true, low, high))
+                .is_err()
+        );
+        assert!(world.set_revolute_joint_limits(rev, low, high).is_err());
+        assert!(
+            world
+                .set_spherical_joint_twist_limits(spherical, low, high)
+                .is_err()
+        );
+    }
+    Ok(())
+}

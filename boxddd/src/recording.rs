@@ -43,6 +43,7 @@ enum RecordingState {
 pub(crate) struct RecordingActivity {
     world: ffi::b3WorldId,
     state: Cell<RecordingState>,
+    buffer: NonNull<ffi::b3Recording>,
 }
 
 impl RecordingActivity {
@@ -50,10 +51,17 @@ impl RecordingActivity {
         self.state.get() != RecordingState::Detached
     }
 
-    pub(crate) fn begin_step(&self) {
+    pub(crate) fn begin_step(&self) -> Result<()> {
         if self.is_active() {
+            // An attached activity keeps the native buffer alive. Leave room for
+            // a full u24 payload before the signed capacity doubling limit.
+            let size = unsafe { ffi::b3Recording_GetSize(self.buffer.as_ptr()) };
+            if !(0..=i32::MAX / 2 - (1 << 24)).contains(&size) {
+                return Err(Error::AllocationFailed);
+            }
             self.state.set(RecordingState::Stepping);
         }
+        Ok(())
     }
 
     pub(crate) fn end_step(&self) {
@@ -87,6 +95,12 @@ impl Recording {
     /// Creates a recording buffer with an optional initial byte capacity.
     pub fn with_capacity(byte_capacity: usize) -> Result<Self> {
         callback_state::check_not_in_callback()?;
+        if byte_capacity > i32::MAX as usize / 2 {
+            return Err(validation::invalid(
+                "recording.byte_capacity",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
         let byte_capacity = validation::count_i32("recording.byte_capacity", byte_capacity)?;
         let _call = Foundation::enter_transient_call()?;
         let raw = unsafe { ffi::b3CreateRecording(byte_capacity) };
@@ -307,6 +321,7 @@ impl World {
         recording.check_inactive()?;
         let activity = Rc::new(RecordingActivity {
             world: raw,
+            buffer: recording.owner().raw,
             state: Cell::new(RecordingState::Attached),
         });
         recording.owner.as_mut().expect("live recording").activity = Some(Rc::clone(&activity));
@@ -327,13 +342,30 @@ pub(crate) fn stop_recording_owner(state: &mut crate::world::WorldState) {
 }
 
 fn path_to_cstring(path: impl AsRef<Path>) -> Result<CString> {
-    CString::new(path.as_ref().as_os_str().to_string_lossy().as_bytes())
+    let path = path.as_ref().as_os_str();
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path);
+    #[cfg(not(unix))]
+    let bytes = path
+        .to_str()
+        .ok_or_else(|| validation::invalid("recording.path", InvalidValueReason::Malformed))?
+        .as_bytes();
+    CString::new(bytes)
         .map_err(|_| validation::invalid("recording.path", InvalidValueReason::InteriorNul))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_paths_preserve_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = b"recording-\xff.bin";
+        let path = std::ffi::OsStr::from_bytes(bytes);
+        assert_eq!(path_to_cstring(path).unwrap().as_bytes(), bytes);
+    }
 
     #[test]
     fn recording_paths_preserve_context() {

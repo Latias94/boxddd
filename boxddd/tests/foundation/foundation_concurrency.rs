@@ -1,8 +1,8 @@
 use boxddd::{BodyType, BoxHull, Error, Foundation, Recording, Sphere, Vec3, World};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -93,7 +93,8 @@ fn replay_fixture() -> Vec<u8> {
 }
 
 struct NativeStepOverlap {
-    entered: AtomicUsize,
+    entered: Mutex<usize>,
+    ready: Condvar,
     overlapped: AtomicBool,
     timed_out: AtomicBool,
 }
@@ -101,25 +102,27 @@ struct NativeStepOverlap {
 impl NativeStepOverlap {
     fn new() -> Self {
         Self {
-            entered: AtomicUsize::new(0),
+            entered: Mutex::new(0),
+            ready: Condvar::new(),
             overlapped: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
         }
     }
 
     fn wait_for_peer(&self) {
-        let arrival = self.entered.fetch_add(1, Ordering::SeqCst) + 1;
-        if arrival > 2 {
+        let mut entered = self.entered.lock().unwrap();
+        *entered += 1;
+        if *entered > 2 {
             return;
         }
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.entered.load(Ordering::SeqCst) < 2 {
-            if Instant::now() >= deadline {
-                self.timed_out.store(true, Ordering::SeqCst);
-                return;
-            }
-            thread::sleep(Duration::from_millis(1));
+        self.ready.notify_all();
+        let (entered, _) = self
+            .ready
+            .wait_timeout_while(entered, Duration::from_secs(3), |n| *n < 2)
+            .unwrap();
+        if *entered < 2 {
+            self.timed_out.store(true, Ordering::SeqCst);
+            return;
         }
         self.overlapped.store(true, Ordering::SeqCst);
     }

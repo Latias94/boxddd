@@ -1119,3 +1119,72 @@ fn cloning_entities_creates_independent_native_handles() {
     assert_eq!(context.shape_entity(original_shape), Some(body));
     assert_eq!(context.joint_entity(original_joint), Some(joint));
 }
+
+#[test]
+fn observer_can_change_type_during_body_creation() {
+    use bevy_ecs::prelude::{Add, On, Query};
+    let mut app = physics_app(Default::default());
+    app.add_observer(
+        |event: On<Add<BoxdddBody>>, mut bodies: Query<&mut RigidBody>| {
+            *bodies.get_mut(event.entity).unwrap() = RigidBody::Kinematic;
+        },
+    );
+    let entity = app.world_mut().spawn(RigidBody::Static).id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    assert_eq!(
+        physics_world(&app).body_type(id),
+        Ok(boxddd::BodyType::Kinematic)
+    );
+}
+
+#[test]
+fn removing_body_settings_restores_defaults_without_recreating_the_body() {
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            BodySettings {
+                gravity_scale: 0.2,
+                linear_damping: 0.3,
+                angular_damping: 0.4,
+                sleep_enabled: false,
+                bullet: true,
+            },
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    app.world_mut().entity_mut(entity).remove::<BodySettings>();
+    app.update();
+    let world = physics_world(&app);
+    let defaults = BodySettings::default();
+    assert_eq!(world.body_gravity_scale(id), Ok(defaults.gravity_scale));
+    assert_eq!(world.body_linear_damping(id), Ok(defaults.linear_damping));
+    assert_eq!(world.body_angular_damping(id), Ok(defaults.angular_damping));
+    assert_eq!(world.body_sleep_enabled(id), Ok(defaults.sleep_enabled));
+    assert_eq!(world.body_bullet(id), Ok(defaults.bullet));
+}
+
+#[test]
+fn descriptors_reject_over_budget_grids_and_nonpositive_distances() {
+    for size in [4000, 10_000, i32::MAX] {
+        assert!(
+            Collider::mesh_grid(size, size, 1.0, 1, Vec3::ONE, false)
+                .validate()
+                .is_err()
+        );
+    }
+    for size in [21_000, 32_769, i32::MAX] {
+        assert!(
+            Collider::height_field_grid(size, size, Vec3::ONE, false)
+                .validate()
+                .is_err()
+        );
+    }
+    for length in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(Joint::distance(length).validate().is_err());
+    }
+    assert!(Joint::distance(0.1).validate().is_ok());
+}

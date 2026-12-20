@@ -201,6 +201,27 @@ macro_rules! impl_joint_common_api {
     };
 }
 
+pub(super) fn validate_joint_angle_range(
+    context: &'static str,
+    lower: f32,
+    upper: f32,
+) -> Result<()> {
+    const LIMIT: f32 = 0.99 * std::f32::consts::PI;
+    validation::ordered(context, lower, upper)?;
+    bounded(context, lower, -LIMIT, LIMIT)?;
+    bounded(context, upper, -LIMIT, LIMIT)
+}
+
+pub(super) fn validate_distance_range(min: f32, max: f32) -> Result<()> {
+    let context = "distance_joint.length_range";
+    super::validate_length_range(context, min, max)?;
+    // Creation clamps only the minimum to linear slop, so reject an inverted result.
+    if max < validation::native_abi()?.linear_slop {
+        return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_revolute_target_angle(angle: f32) -> Result<()> {
     use std::f32::consts::PI;
     bounded("revolute_joint.target_angle", angle, -PI, PI)
@@ -365,7 +386,7 @@ impl DistanceJointDef {
         validation::nonnegative("distance_joint.min_length", self.min_length)?;
         if let Some(max_length) = self.max_length {
             validation::nonnegative("distance_joint.max_length", max_length)?;
-            validation::ordered("distance_joint.length_range", self.min_length, max_length)?;
+            validate_distance_range(self.min_length, max_length)?;
         }
         validation::nonnegative("distance_joint.max_motor_force", self.max_motor_force)?;
         validation::finite("distance_joint.motor_speed", self.motor_speed)
@@ -647,6 +668,8 @@ pub struct RevoluteJointDef {
     pub enable_spring: bool,
     pub hertz: f32,
     pub damping_ratio: f32,
+    /// Maximum torque the spring may apply, in newton-meters.
+    pub max_spring_torque: f32,
     pub enable_limit: bool,
     pub lower_angle: f32,
     pub upper_angle: f32,
@@ -664,6 +687,7 @@ impl RevoluteJointDef {
             enable_spring: false,
             hertz: 0.0,
             damping_ratio: 0.0,
+            max_spring_torque: f32::MAX,
             enable_limit: false,
             lower_angle: 0.0,
             upper_angle: 0.0,
@@ -679,6 +703,12 @@ impl RevoluteJointDef {
         self.enable_spring = enabled;
         self.hertz = hertz;
         self.damping_ratio = damping_ratio;
+        self
+    }
+
+    /// Caps the spring torque in newton-meters.
+    pub fn max_spring_torque(mut self, torque: f32) -> Self {
+        self.max_spring_torque = torque;
         self
     }
 
@@ -708,27 +738,15 @@ impl RevoluteJointDef {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        const LIMIT: f32 = 0.99 * std::f32::consts::PI;
         self.common.validate()?;
+        validation::nonnegative("revolute_joint.max_spring_torque", self.max_spring_torque)?;
         validate_revolute_target_angle(self.target_angle)?;
         validation::nonnegative("revolute_joint.hertz", self.hertz)?;
         validation::nonnegative("revolute_joint.damping_ratio", self.damping_ratio)?;
-        validation::ordered(
+        validate_joint_angle_range(
             "revolute_joint.angle_range",
             self.lower_angle,
             self.upper_angle,
-        )?;
-        bounded(
-            "revolute_joint.lower_angle",
-            self.lower_angle,
-            -LIMIT,
-            LIMIT,
-        )?;
-        bounded(
-            "revolute_joint.upper_angle",
-            self.upper_angle,
-            -LIMIT,
-            LIMIT,
         )?;
         validation::nonnegative("revolute_joint.max_motor_torque", self.max_motor_torque)?;
         validation::finite("revolute_joint.motor_speed", self.motor_speed)
@@ -742,6 +760,7 @@ impl RevoluteJointDef {
         raw.hertz = self.hertz;
         raw.dampingRatio = self.damping_ratio;
         raw.enableLimit = self.enable_limit;
+        raw.maxSpringTorque = self.max_spring_torque;
         raw.lowerAngle = self.lower_angle;
         raw.upperAngle = self.upper_angle;
         raw.enableMotor = self.enable_motor;
@@ -833,28 +852,15 @@ impl SphericalJointDef {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        const TWIST_LIMIT: f32 = 0.99 * std::f32::consts::PI;
         self.common.validate()?;
         validation::nonnegative("spherical_joint.hertz", self.hertz)?;
         validation::nonnegative("spherical_joint.damping_ratio", self.damping_ratio)?;
         validation::quaternion("spherical_joint.target_rotation", self.target_rotation)?;
         validate_spherical_cone_angle(self.cone_angle)?;
-        validation::ordered(
+        validate_joint_angle_range(
             "spherical_joint.twist_range",
             self.lower_twist_angle,
             self.upper_twist_angle,
-        )?;
-        bounded(
-            "spherical_joint.lower_twist_angle",
-            self.lower_twist_angle,
-            -TWIST_LIMIT,
-            TWIST_LIMIT,
-        )?;
-        bounded(
-            "spherical_joint.upper_twist_angle",
-            self.upper_twist_angle,
-            -TWIST_LIMIT,
-            TWIST_LIMIT,
         )?;
         validation::nonnegative("spherical_joint.max_motor_torque", self.max_motor_torque)?;
         validation::vec3("spherical_joint.motor_velocity", self.motor_velocity)

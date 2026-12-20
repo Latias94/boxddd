@@ -107,17 +107,19 @@ pub(crate) struct OwnerCallFrame {
 
 impl OwnerCallFrame {
     pub(crate) fn enter() -> Self {
-        let index = OWNER_CALL_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            let index = frames.active;
-            if index == frames.frames.len() {
-                frames.frames.push(LocalCleanupQueue::default());
-            } else {
-                debug_assert!(frames.frames[index].pending.is_empty());
-            }
-            frames.active += 1;
-            index
-        });
+        let index = OWNER_CALL_FRAMES
+            .try_with(|frames| {
+                let mut frames = frames.borrow_mut();
+                let index = frames.active;
+                if index == frames.frames.len() {
+                    frames.frames.push(LocalCleanupQueue::default());
+                } else {
+                    debug_assert!(frames.frames[index].pending.is_empty());
+                }
+                frames.active += 1;
+                index
+            })
+            .unwrap_or(usize::MAX);
         Self {
             index,
             _not_send: PhantomData,
@@ -127,30 +129,38 @@ impl OwnerCallFrame {
 
 impl Drop for OwnerCallFrame {
     fn drop(&mut self) {
-        let merged_into_parent = OWNER_CALL_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            debug_assert_eq!(frames.active, self.index + 1);
-            if self.index == 0 {
-                return false;
-            }
-            let (parents, current) = frames.frames.split_at_mut(self.index);
-            parents[self.index - 1]
-                .pending
-                .append(&mut current[0].pending);
-            frames.active -= 1;
-            true
-        });
+        if self.index == usize::MAX {
+            return;
+        }
+        let merged_into_parent = OWNER_CALL_FRAMES
+            .try_with(|frames| {
+                let mut frames = frames.borrow_mut();
+                debug_assert_eq!(frames.active, self.index + 1);
+                if self.index == 0 {
+                    return false;
+                }
+                let (parents, current) = frames.frames.split_at_mut(self.index);
+                parents[self.index - 1]
+                    .pending
+                    .append(&mut current[0].pending);
+                frames.active -= 1;
+                true
+            })
+            .unwrap_or(true);
 
         if merged_into_parent {
             return;
         }
 
         loop {
-            let cleanup = OWNER_CALL_FRAMES.with(|frames| {
-                let mut frames = frames.borrow_mut();
-                debug_assert_eq!(frames.active, 1);
-                frames.frames[0].pending.pop_front()
-            });
+            let cleanup = OWNER_CALL_FRAMES
+                .try_with(|frames| {
+                    let mut frames = frames.borrow_mut();
+                    debug_assert_eq!(frames.active, 1);
+                    frames.frames[0].pending.pop_front()
+                })
+                .ok()
+                .flatten();
             let Some(cleanup) = cleanup else {
                 break;
             };
@@ -161,7 +171,7 @@ impl Drop for OwnerCallFrame {
             }
         }
 
-        OWNER_CALL_FRAMES.with(|frames| {
+        let _ = OWNER_CALL_FRAMES.try_with(|frames| {
             let mut frames = frames.borrow_mut();
             debug_assert_eq!(frames.active, 1);
             debug_assert!(frames.frames[0].pending.is_empty());
@@ -179,7 +189,7 @@ where
     C: FnOnce() + 'static,
 {
     let mut cleanup = Some(cleanup);
-    OWNER_CALL_FRAMES.with(|frames| {
+    let _ = OWNER_CALL_FRAMES.try_with(|frames| {
         let mut frames = frames.borrow_mut();
         let active = frames.active;
         if active > 0 {
@@ -194,13 +204,17 @@ where
     }
 }
 
-/// Defers cleanup when possible and otherwise intentionally retains it whole.
+/// Without a frame, run cleanup directly unless a callback is still active.
 pub(crate) fn defer_local_cleanup_or_retain<C>(cleanup: C)
 where
     C: FnOnce() + 'static,
 {
     if let Err(cleanup) = try_defer_local_cleanup(cleanup) {
-        std::mem::forget(cleanup);
+        if in_callback() {
+            std::mem::forget(cleanup);
+        } else {
+            cleanup();
+        }
     }
 }
 
@@ -208,20 +222,20 @@ pub struct CallbackGuard;
 
 impl CallbackGuard {
     pub fn enter() -> Self {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_add(1)));
         Self
     }
 }
 
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
 #[inline]
 pub(crate) fn in_callback() -> bool {
-    DEPTH.with(|depth| depth.get() > 0)
+    DEPTH.try_with(|depth| depth.get() > 0).unwrap_or(false)
 }
 
 #[inline]
@@ -723,13 +737,19 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_without_a_local_frame_is_retained_whole() {
+    fn cleanup_without_a_local_frame_is_retained_in_callbacks() {
+        let _guard = CallbackGuard::enter();
+        defer_local_cleanup_or_retain(|| panic!("callback-time destruction"));
+    }
+
+    #[test]
+    fn cleanup_without_a_local_frame_runs_outside_callbacks() {
         let dropped = Rc::new(Cell::new(false));
         let captured = Rc::clone(&dropped);
 
         defer_local_cleanup_or_retain(move || captured.set(true));
 
-        assert!(!dropped.get());
+        assert!(dropped.get());
     }
 
     #[test]

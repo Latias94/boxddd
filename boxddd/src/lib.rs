@@ -167,3 +167,4 @@ pub use world::{
 };
 
 pub use boxddd_sys::COMPILED_DOUBLE_PRECISION;
+const _: () = assert!(cfg!(feature = "double-precision") == boxddd_sys::COMPILED_DOUBLE_PRECISION);

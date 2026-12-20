@@ -43,7 +43,14 @@ impl World {
         callback_state::check_not_in_callback()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
+        let body = self
+            .state()
+            .storage
+            .resolve_body(unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) })?;
         unsafe { ffi::b3DestroyShape(shape_id.into_raw(), update_body_mass) };
+        if update_body_mass {
+            self.state_mut().storage.mass_from_shapes(body);
+        }
         self.state_mut()
             .storage
             .finish_contact_turnover(next_contact_epoch);
@@ -55,8 +62,7 @@ impl World {
     /// Tries to return the shape type.
     pub fn shape_type(&self, shape_id: ShapeId) -> Result<ShapeType> {
         let _call = self.enter_shape_call(shape_id)?;
-        ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(shape_id.into_raw()) })
-            .ok_or(Error::NativeFailure)
+        native_shape_type(shape_id)
     }
 
     /// Tries to return the body that owns the shape.
@@ -76,7 +82,7 @@ impl World {
     pub fn set_shape_name(&mut self, shape_id: ShapeId, name: impl Into<Vec<u8>>) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let name = name.into();
-        validation::count_i32("shape.name", name.len())?;
+        validation::name_length("shape.name", name.len())?;
         let name = CString::new(name)
             .map_err(|_| validation::invalid("shape.name", InvalidValueReason::InteriorNul))?;
         let _call = self.enter_shape_call(shape_id)?;
@@ -106,7 +112,25 @@ impl World {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("shape.density", density)?;
         let _call = self.enter_shape_call(shape_id)?;
-        unsafe { ffi::b3Shape_SetDensity(shape_id.into_raw(), density, update_body_mass) };
+        let raw = shape_id.into_raw();
+        if update_body_mass {
+            let body = self
+                .state()
+                .storage
+                .resolve_body(unsafe { ffi::b3Shape_GetBody(raw) })?;
+            if unsafe { ffi::b3Shape_GetDensity(raw) } == density {
+                if !self.state().storage.dirty_mass_bodies.contains(&body) {
+                    return Ok(());
+                }
+                // SetDensity returns early on equality, even when mass is dirty.
+                unsafe { ffi::b3Body_ApplyMassFromShapes(body.into_raw()) };
+            } else {
+                unsafe { ffi::b3Shape_SetDensity(raw, density, true) };
+            }
+            self.state_mut().storage.mass_from_shapes(body);
+        } else {
+            unsafe { ffi::b3Shape_SetDensity(raw, density, false) };
+        }
         Ok(())
     }
 
@@ -121,6 +145,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("surface_material.friction", friction)?;
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_mutable_material_shape(shape_id)?;
         unsafe { ffi::b3Shape_SetFriction(shape_id.into_raw(), friction) };
         Ok(())
     }
@@ -136,6 +161,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("surface_material.restitution", restitution)?;
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_mutable_material_shape(shape_id)?;
         unsafe { ffi::b3Shape_SetRestitution(shape_id.into_raw(), restitution) };
         Ok(())
     }
@@ -155,6 +181,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         material.validate()?;
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_mutable_material_shape(shape_id)?;
         unsafe { ffi::b3Shape_SetSurfaceMaterial(shape_id.into_raw(), material.into_raw()) };
         Ok(())
     }
@@ -183,6 +210,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         material.validate()?;
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_mutable_material_shape(shape_id)?;
         let count = unsafe { ffi::b3Shape_GetMeshMaterialCount(shape_id.into_raw()) };
         if index < 0 || index >= count {
             return Err(validation::invalid(
@@ -221,7 +249,8 @@ impl World {
         }))
     }
 
-    /// Tries to set the shape collision filter.
+    /// Sets the collision filter. Changing `category_bits` requires `invoke_contacts = true`
+    /// to refresh the broad-phase tree category bits used by queries.
     pub fn set_shape_filter(
         &mut self,
         shape_id: ShapeId,
@@ -233,6 +262,13 @@ impl World {
             .then(|| self.state().storage.prepare_contact_turnover())
             .transpose()?;
         let _call = self.enter_shape_call(shape_id)?;
+        let current = unsafe { ffi::b3Shape_GetFilter(shape_id.into_raw()) };
+        if !invoke_contacts && filter.category_bits != current.categoryBits {
+            return Err(validation::invalid(
+                "shape.filter.category_bits",
+                InvalidValueReason::InvalidCombination,
+            ));
+        }
         unsafe { ffi::b3Shape_SetFilter(shape_id.into_raw(), filter.into_raw(), invoke_contacts) };
         if let Some(next_epoch) = next_contact_epoch {
             self.finish_contact_turnover(next_epoch);
@@ -254,7 +290,7 @@ impl World {
         Ok(unsafe { ffi::b3Shape_AreSensorEventsEnabled(shape_id.into_raw()) })
     }
 
-    /// Tries to enable or disable contact begin/end events for the shape.
+    /// Sets begin/end event reporting for newly created contacts. Existing contacts retain their flags.
     pub fn enable_shape_contact_events(&mut self, shape_id: ShapeId, enabled: bool) -> Result<()> {
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3Shape_EnableContactEvents(shape_id.into_raw(), enabled) };
@@ -267,7 +303,8 @@ impl World {
         Ok(unsafe { ffi::b3Shape_AreContactEventsEnabled(shape_id.into_raw()) })
     }
 
-    /// Tries to enable or disable pre-solve callbacks for the shape.
+    /// Sets pre-solve reporting for newly created discrete convex-convex contacts.
+    /// Existing contacts retain their flags. CCD checks the shape flag at bullet impact.
     pub fn enable_shape_pre_solve_events(
         &mut self,
         shape_id: ShapeId,
@@ -334,11 +371,20 @@ impl World {
         }))
     }
 
-    /// Tries to return the closest point on the shape to `target`.
+    /// Returns the closest point on a sphere, capsule or convex hull to `target`.
     pub fn shape_closest_point(&self, shape_id: ShapeId, target: impl Into<Vec3>) -> Result<Vec3> {
         callback_state::check_not_in_callback()?;
         let target = target.into().validate()?;
         let _call = self.enter_shape_call(shape_id)?;
+        if !matches!(
+            native_shape_type(shape_id)?,
+            ShapeType::Sphere | ShapeType::Capsule | ShapeType::Hull
+        ) {
+            return Err(validation::invalid(
+                "shape.type",
+                InvalidValueReason::InvalidCombination,
+            ));
+        }
         Ok(Vec3::from_raw(unsafe {
             ffi::b3Shape_GetClosestPoint(shape_id.into_raw(), target.into_raw())
         }))
@@ -398,8 +444,15 @@ impl World {
                 ffi::b3Shape_GetSensorData(shape_id.into_raw(), ptr, cap)
             })
         };
-        ffi_vec::map_into_transactional(out, raw.drain(..), |raw_shape| {
-            self.state().storage.resolve_shape(raw_shape)
+        // overlaps2 is the previous step's snapshot. A visitor can retire before the next step.
+        ffi_vec::replace_by_appending(out, |out| {
+            out.try_reserve(raw.len())
+                .map_err(|_| Error::AllocationFailed)?;
+            out.extend(
+                raw.drain(..)
+                    .filter_map(|id| self.state().storage.resolve_shape(id).ok()),
+            );
+            Ok(())
         })
     }
 
@@ -425,6 +478,7 @@ impl World {
     /// Tries to return the sphere geometry for a sphere shape.
     pub fn shape_sphere(&self, shape_id: ShapeId) -> Result<Sphere> {
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_shape_type(shape_id, ShapeType::Sphere)?;
         Ok(Sphere::from_raw(unsafe {
             ffi::b3Shape_GetSphere(shape_id.into_raw())
         }))
@@ -433,6 +487,7 @@ impl World {
     /// Tries to return the capsule geometry for a capsule shape.
     pub fn shape_capsule(&self, shape_id: ShapeId) -> Result<Capsule> {
         let _call = self.enter_shape_call(shape_id)?;
+        ensure_shape_type(shape_id, ShapeType::Capsule)?;
         Ok(Capsule::from_raw(unsafe {
             ffi::b3Shape_GetCapsule(shape_id.into_raw())
         }))
@@ -499,6 +554,9 @@ impl World {
         sphere.validate()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
+        validate_replacement(shape_id, |xf| unsafe {
+            ffi::b3ComputeSphereAABB(sphere.raw(), xf)
+        })?;
         unsafe { ffi::b3Shape_SetSphere(shape_id.into_raw(), sphere.raw()) };
         self.state_mut()
             .storage
@@ -514,6 +572,9 @@ impl World {
         capsule.validate()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
+        validate_replacement(shape_id, |xf| unsafe {
+            ffi::b3ComputeCapsuleAABB(capsule.raw(), xf)
+        })?;
         unsafe { ffi::b3Shape_SetCapsule(shape_id.into_raw(), capsule.raw()) };
         self.state_mut()
             .storage
@@ -528,6 +589,9 @@ impl World {
         callback_state::check_not_in_callback()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
+        validate_replacement(shape_id, |xf| unsafe {
+            ffi::b3ComputeHullAABB(hull.as_ptr(), xf)
+        })?;
         unsafe { ffi::b3Shape_SetHull(shape_id.into_raw(), hull.as_ptr()) };
         self.state_mut()
             .storage
@@ -560,6 +624,9 @@ impl World {
             }
             None => return Err(Error::NativeFailure),
         }
+        validate_replacement(shape_id, |xf| unsafe {
+            ffi::b3ComputeMeshAABB(mesh_ptr, xf, scale.into_raw())
+        })?;
         unsafe { ffi::b3Shape_SetMesh(shape_id.into_raw(), mesh_ptr, scale.into_raw()) };
         self.state_mut()
             .storage
@@ -573,13 +640,102 @@ impl World {
     }
 }
 
+fn native_shape_type(shape_id: ShapeId) -> Result<ShapeType> {
+    ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(shape_id.into_raw()) })
+        .ok_or(Error::NativeFailure)
+}
+
 fn ensure_shape_type(shape_id: ShapeId, expected: ShapeType) -> Result<()> {
-    match ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(shape_id.into_raw()) }) {
-        Some(actual) if actual == expected => Ok(()),
-        Some(_) => Err(validation::invalid(
+    if native_shape_type(shape_id)? != expected {
+        return Err(validation::invalid(
             "shape.type",
             InvalidValueReason::InvalidCombination,
-        )),
-        None => Err(Error::NativeFailure),
+        ));
     }
+    Ok(())
+}
+
+fn ensure_mutable_material_shape(shape_id: ShapeId) -> Result<()> {
+    if native_shape_type(shape_id)? == ShapeType::Compound {
+        return Err(validation::invalid(
+            "shape.type",
+            InvalidValueReason::InvalidCombination,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_replacement(
+    shape_id: ShapeId,
+    bounds: impl FnOnce(ffi::b3Transform) -> ffi::b3AABB,
+) -> Result<()> {
+    // Native replacement also leaves the world's compound count unchanged.
+    ensure_mutable_material_shape(shape_id)?;
+    let transform = unsafe { ffi::b3Body_GetTransform(ffi::b3Shape_GetBody(shape_id.into_raw())) };
+    validate_proxy(transform, bounds)
+}
+
+/// Mirror b3ComputeFatShapeAABB, then allow for the largest margin used by
+/// either proxy creation or a later MoveProxy (including static bodies).
+pub(super) fn validate_proxy(
+    transform: ffi::b3WorldTransform,
+    compute: impl FnOnce(ffi::b3Transform) -> ffi::b3AABB,
+) -> Result<()> {
+    let abi = validation::native_abi()?;
+    #[cfg(not(feature = "double-precision"))]
+    let bounds = compute(transform);
+    #[cfg(feature = "double-precision")]
+    let bounds = compute(ffi::b3Transform {
+        p: Vec3::ZERO.into_raw(),
+        q: transform.q,
+    });
+    let lo = bounds.lowerBound;
+    let hi = bounds.upperBound;
+    let p = transform.p;
+    let margin = abi.aabb_margin.max(abi.speculative_distance);
+    for (lower, upper, _origin) in [(lo.x, hi.x, p.x), (lo.y, hi.y, p.y), (lo.z, hi.z, p.z)] {
+        let lower = lower - abi.speculative_distance;
+        let upper = upper + abi.speculative_distance;
+        #[cfg(feature = "double-precision")]
+        let (lower, upper) = {
+            // b3OffsetAABB rounds each endpoint outwards on the float tree.
+            let low = _origin + f64::from(lower);
+            let high = _origin + f64::from(upper);
+            let l = low as f32;
+            let h = high as f32;
+            (
+                if f64::from(l) > low { l.next_down() } else { l },
+                if f64::from(h) < high { h.next_up() } else { h },
+            )
+        };
+        let span = (upper + margin) - (lower - margin);
+        if !span.is_finite() || !(0.0..abi.huge).contains(&span) {
+            return Err(validation::invalid(
+                "shape.aabb",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_attached_shape(id: ShapeId, transform: ffi::b3WorldTransform) -> Result<()> {
+    let raw = id.into_raw();
+    let kind = native_shape_type(id)?;
+    // The body call keeps live shape backing valid for the matching union arm.
+    validate_proxy(transform, |xf| unsafe {
+        match kind {
+            ShapeType::Sphere => ffi::b3ComputeSphereAABB(&ffi::b3Shape_GetSphere(raw), xf),
+            ShapeType::Capsule => ffi::b3ComputeCapsuleAABB(&ffi::b3Shape_GetCapsule(raw), xf),
+            ShapeType::Hull => ffi::b3ComputeHullAABB(ffi::b3Shape_GetHull(raw), xf),
+            ShapeType::Mesh => {
+                let mesh = ffi::b3Shape_GetMesh(raw);
+                ffi::b3ComputeMeshAABB(mesh.data, xf, mesh.scale)
+            }
+            ShapeType::HeightField => {
+                ffi::b3ComputeHeightFieldAABB(ffi::b3Shape_GetHeightField(raw), xf)
+            }
+            ShapeType::Compound => ffi::b3ComputeCompoundAABB(ffi::b3Shape_GetCompound(raw), xf),
+        }
+    })
 }

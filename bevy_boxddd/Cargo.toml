@@ -14,6 +14,8 @@ categories = ["game-engines", "api-bindings"]
 
 [features]
 default = []
+validate = ["boxddd/validate"]
+double-precision = ["boxddd/double-precision"]
 debug-gizmos = ["dep:bevy_color", "dep:bevy_gizmos"]
 
 [dependencies]

@@ -277,3 +277,53 @@ fn missing_collision_pairs_return_owned_manifolds() {
             .is_empty()
     );
 }
+
+#[test]
+fn convex_manifolds_have_no_triangle_index() -> boxddd::Result<()> {
+    foundation();
+    let sphere = Sphere::new(Vec3::ZERO, 0.5);
+    let capsule = Capsule::new([0.0, -0.25, 0.0], [0.0, 0.25, 0.0], 0.5);
+    let hull = Hull::cylinder(1.0, 0.5, -0.5, 8)?;
+    let offset = Transform::new(Vec3::new(0.75, 0.0, 0.0), Quat::IDENTITY);
+    for contact in [
+        collide_spheres(&sphere, &sphere, offset)?,
+        collide_capsules(&capsule, &capsule, offset)?,
+        collide_hulls(&hull, &hull, offset)?,
+        collide_capsule_and_sphere(&capsule, &sphere, offset)?,
+        collide_hull_and_sphere(&hull, &sphere, offset)?,
+        collide_hull_and_capsule(&hull, &capsule, offset)?,
+    ] {
+        assert!(!contact.points.is_empty());
+        for point in contact.points {
+            assert_eq!(point.triangle_index, -1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hollow_sphere_fraction_scales_with_translation() -> boxddd::Result<()> {
+    foundation();
+    let sphere = Sphere::new(Vec3::X, 1.0);
+    for (origin, distance) in [(Vec3::X, 1.0), (Vec3::new(-2.0, 0.0, 0.0), 2.0)] {
+        let cast = |length, limit| {
+            ray_cast_hollow_sphere(
+                &sphere,
+                RayCastInput::with_max_fraction(origin, [length, 0.0, 0.0], limit)?,
+            )
+        };
+        let unit = cast(1.0, 4.0)?;
+        assert!(unit.hit);
+        assert_eq!(unit.fraction, distance);
+        for length in [0.5, 4.0] {
+            let other = cast(length, 4.0 / length)?;
+            assert!(other.hit);
+            assert_eq!(other.fraction, distance / length);
+            assert_eq!(other.point, unit.point);
+            assert_eq!(other.normal, unit.normal);
+            assert!(!cast(length, 0.9 * distance / length)?.hit);
+        }
+        assert!(!cast(0.0, 1.0)?.hit);
+    }
+    Ok(())
+}

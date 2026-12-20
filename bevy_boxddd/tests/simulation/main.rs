@@ -1,5 +1,6 @@
 mod joints;
 mod messages;
+mod ownership;
 mod query;
 mod transform_sync;
 

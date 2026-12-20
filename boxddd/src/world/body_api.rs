@@ -146,7 +146,11 @@ impl World {
                 }
             }
         }
+        let changed = unsafe { ffi::b3Body_GetType(body_id.into_raw()) } != body_type.into_raw();
         unsafe { ffi::b3Body_SetType(body_id.into_raw(), body_type.into_raw()) };
+        if changed {
+            self.state_mut().storage.mass_from_shapes(body_id);
+        }
         self.state_mut()
             .storage
             .finish_contact_turnover(next_contact_epoch);
@@ -158,7 +162,7 @@ impl World {
     pub fn set_body_name(&mut self, body_id: BodyId, name: impl Into<Vec<u8>>) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let name = name.into();
-        validation::count_i32("body.name", name.len())?;
+        validation::name_length("body.name", name.len())?;
         let name = CString::new(name)
             .map_err(|_| validation::invalid("body.name", InvalidValueReason::InteriorNul))?;
         let _call = self.enter_body_call(body_id)?;
@@ -205,6 +209,10 @@ impl World {
         let position = position.into().validate()?;
         rotation.validate()?;
         let _call = self.enter_body_call(body_id)?;
+        let transform = WorldTransform::new(position, rotation).into_raw();
+        for shape in self.state().storage.attached_shapes(body_id)? {
+            shape_api::validate_attached_shape(shape, transform)?;
+        }
         unsafe {
             ffi::b3Body_SetTransform(body_id.into_raw(), position.into_raw(), rotation.into_raw())
         };
@@ -502,9 +510,16 @@ impl World {
     /// Tries to override the body mass data.
     pub fn set_body_mass_data(&mut self, body_id: BodyId, mass_data: MassData) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::nonnegative("body.mass", mass_data.mass)?;
+        mass_data.validate()?;
         let _call = self.enter_body_call(body_id)?;
+        let storage = &mut self.state_mut().storage;
+        storage
+            .explicit_mass_bodies
+            .try_reserve(1)
+            .map_err(|_| Error::AllocationFailed)?;
         unsafe { ffi::b3Body_SetMassData(body_id.into_raw(), mass_data.into_raw()) };
+        storage.dirty_mass_bodies.remove(&body_id);
+        storage.explicit_mass_bodies.insert(body_id);
         Ok(())
     }
 
@@ -512,6 +527,7 @@ impl World {
     pub fn apply_mass_from_shapes(&mut self, body_id: BodyId) -> Result<()> {
         let _call = self.enter_body_call(body_id)?;
         unsafe { ffi::b3Body_ApplyMassFromShapes(body_id.into_raw()) };
+        self.state_mut().storage.mass_from_shapes(body_id);
         Ok(())
     }
 
@@ -638,7 +654,7 @@ impl World {
         Ok(unsafe { ffi::b3Body_IsBullet(body_id.into_raw()) })
     }
 
-    /// Tries to enable or disable contact recycling for the body.
+    /// Sets recycling for newly created contacts. Existing contacts keep their original flags.
     pub fn enable_body_contact_recycling(&mut self, body_id: BodyId, enabled: bool) -> Result<()> {
         let _call = self.enter_body_call(body_id)?;
         unsafe { ffi::b3Body_EnableContactRecycling(body_id.into_raw(), enabled) };
@@ -876,6 +892,8 @@ impl World {
         validate_world_transform(body_transform)?;
 
         let _call = self.enter_body_call(body_id)?;
+        let count = unsafe { ffi::b3Body_GetShapeCount(body_id.into_raw()) }.max(0) as usize;
+        let limit = MAX_BODY_MOVER_PLANE_CAPACITY.max(count);
         let mut capacity = INITIAL_BODY_MOVER_PLANE_CAPACITY;
         let mut raw_planes = self
             .state()
@@ -885,7 +903,9 @@ impl World {
             .map_err(|_| Error::NativeFailure)?;
         loop {
             raw_planes.clear();
-            raw_planes.reserve(capacity);
+            raw_planes
+                .try_reserve(capacity)
+                .map_err(|_| Error::AllocationFailed)?;
             let raw_count = unsafe {
                 ffi::b3Body_CollideMover(
                     body_id.into_raw(),
@@ -900,7 +920,7 @@ impl World {
             let filled = raw_count.clamp(0, capacity as i32) as usize;
             unsafe { raw_planes.set_len(filled) };
 
-            if raw_count < capacity as i32 || capacity == MAX_BODY_MOVER_PLANE_CAPACITY {
+            if raw_count < capacity as i32 || capacity == limit {
                 return ffi_vec::map_into_transactional(out, raw_planes.drain(..), |raw| {
                     self.state()
                         .storage
@@ -909,7 +929,7 @@ impl World {
                 });
             }
 
-            capacity = (capacity * 2).min(MAX_BODY_MOVER_PLANE_CAPACITY);
+            capacity = (capacity * 2).min(limit);
         }
     }
 

@@ -221,6 +221,58 @@ struct DynamicTreeInner {
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
+fn check_tree_storage(nodes: usize, proxies: usize) -> Result<()> {
+    const CONTEXT: &str = "dynamic_tree.proxy_capacity";
+    // The spare rebuild array uses the same capacity as nodes. Rebuild scratch
+    // holds at most 1.5 entries per proxy, below the two nodes per proxy here.
+    crate::shapes::allocation(
+        CONTEXT,
+        nodes,
+        crate::shapes::geometry_abi()?.tree_node_size,
+    )?;
+    crate::shapes::allocation(CONTEXT, nodes, size_of::<i32>())?;
+    crate::shapes::allocation(CONTEXT, proxies, size_of::<ffi::b3TreeProxy>())?;
+    Ok(())
+}
+
+fn check_insert_capacity(tree: &ffi::b3DynamicTree) -> Result<()> {
+    // b3AllocatePair and b3AllocateProxy grow independently. A recycled pair
+    // never advances nodeEnd, and only the node pool rounds up to even.
+    let mut nodes = tree.nodeCapacity as usize;
+    let mut proxies = tree.proxyCapacity as usize;
+    if tree.pairFreeList < 0 && tree.nodeEnd as usize + 2 > nodes {
+        nodes = (nodes + nodes / 2).next_multiple_of(2);
+    }
+    if tree.proxyFreeList < 0 {
+        proxies += (proxies / 2).max(1);
+    }
+    if nodes != tree.nodeCapacity as usize || proxies != tree.proxyCapacity as usize {
+        check_tree_storage(nodes, proxies)?;
+    }
+    Ok(())
+}
+
+// A depth-first walk can have one pending sibling per level plus the
+// current node. Leave room for the native two-child pushes and edits.
+fn check_traversal(tree: &ffi::b3DynamicTree) -> Result<i32> {
+    let height = unsafe { ffi::b3DynamicTree_GetHeight(tree) };
+    let remaining = crate::shapes::geometry_abi()?.tree_stack_size as i32 - height;
+    if remaining <= 2 {
+        return Err(Error::NativeFailure);
+    }
+    Ok(remaining)
+}
+
+fn prepare_tree_edit(tree: &mut ffi::b3DynamicTree) -> Result<()> {
+    if check_traversal(tree)? <= 4 {
+        unsafe { ffi::b3DynamicTree_Rebuild(tree, true) };
+        if check_traversal(tree)? <= 4 {
+            return Err(Error::NativeFailure);
+        }
+    }
+    Ok(())
+}
+
 impl DynamicTree {
     /// Creates an empty dynamic tree.
     pub fn new() -> Result<Self> {
@@ -233,6 +285,8 @@ impl DynamicTree {
         const CONTEXT: &str = "dynamic_tree.proxy_capacity";
         let proxy_capacity = validation::count_i32(CONTEXT, proxy_capacity)?;
         validation::tree_capacity(CONTEXT, proxy_capacity)?;
+        let capacity = proxy_capacity.max(16) as usize;
+        check_tree_storage(2 * capacity, capacity)?;
         let foundation_lease = Foundation::get()?.acquire_ordinary()?;
         let owner = allocate_owner_token()?;
         let raw = unsafe { ffi::b3DynamicTree_Create(proxy_capacity) };
@@ -293,6 +347,8 @@ impl DynamicTree {
             return Err(Error::OwnerPoisoned);
         }
 
+        check_insert_capacity(raw)?;
+        prepare_tree_edit(raw)?;
         let proxy_id = unsafe {
             ffi::b3DynamicTree_CreateProxy(raw, aabb.into_raw(), category_bits, user_data)
         };
@@ -380,6 +436,7 @@ impl DynamicTree {
         let aabb = aabb.validate_proxy()?;
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
+        prepare_tree_edit(&mut inner.raw)?;
         unsafe { ffi::b3DynamicTree_MoveProxy(&mut inner.raw, proxy_index, aabb.into_raw()) };
         inner
             .proxies
@@ -531,6 +588,7 @@ impl DynamicTree {
         self.check_owner_healthy()?;
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
+        check_traversal(&inner.raw)?;
         let count = unsafe { ffi::b3DynamicTree_Rebuild(&mut inner.raw, full_build) };
         usize::try_from(count).map_err(|_| Error::NativeFailure)
     }
@@ -679,6 +737,29 @@ mod tests {
             lower_bound: Vec3::new(lower, lower, lower),
             upper_bound: Vec3::new(upper, upper, upper),
         }
+    }
+
+    #[test]
+    fn growth_checks_even_node_pairs_and_recycled_slots_without_allocating() -> Result<()> {
+        Foundation::initialize_default()?;
+        let tree = DynamicTree::new()?;
+        let mut raw = tree.inner().raw;
+        let max_nodes = i32::MAX as usize / crate::shapes::geometry_abi()?.tree_node_size;
+        raw.nodeCapacity = (max_nodes & !1) as i32;
+        raw.nodeEnd = raw.nodeCapacity;
+        assert!(matches!(
+            check_insert_capacity(&raw),
+            Err(Error::InvalidValue {
+                reason: InvalidValueReason::OutOfRange,
+                ..
+            })
+        ));
+        raw.pairFreeList = 2;
+        check_insert_capacity(&raw)?;
+        raw.proxyCapacity = i32::MAX / size_of::<ffi::b3TreeProxy>() as i32;
+        raw.proxyFreeList = -1;
+        assert!(check_insert_capacity(&raw).is_err());
+        Ok(())
     }
 
     #[test]

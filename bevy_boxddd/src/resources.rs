@@ -1,6 +1,8 @@
 //! Bevy resources that own the native physics world and plugin settings.
 
-use crate::components::{BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial, RigidBody};
+use crate::components::{
+    BodySettings, BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial, RigidBody,
+};
 use bevy_ecs::prelude::{Commands, Entity, Resource};
 use bevy_math::{Quat, Vec3};
 use boxddd::{BodyId, Foundation, JointId, ShapeId, World};
@@ -134,10 +136,13 @@ impl BoxdddPhysicsContext {
     }
 }
 
-// ECS components own the forward handles. Index each attachment by native ID
-// and link it to its endpoints so a body cascade visits only its neighbors.
+// Handle components are mirrors. Check both directions before retiring an ID,
+// and follow adjacency links when a body takes its attachments with it.
 #[derive(Debug, Default)]
 pub(crate) struct PhysicsRegistry {
+    entity_bodies: HashMap<Entity, BodyId>,
+    entity_shapes: HashMap<Entity, ShapeId>,
+    entity_joints: HashMap<Entity, JointId>,
     bodies: HashMap<BodyId, BodyEntry>,
     pub(crate) pending_body_types: BTreeMap<Entity, (BodyId, RigidBody)>,
     shapes: HashMap<ShapeId, ShapeEntry>,
@@ -145,7 +150,9 @@ pub(crate) struct PhysicsRegistry {
 }
 
 #[derive(Debug)]
-struct BodyEntry {
+pub(crate) struct BodyEntry {
+    pub settings: BodySettings,
+    pub synced_pose: Option<boxddd::WorldTransform>,
     entity: Entity,
     shapes: HashSet<ShapeId>,
     joints: HashSet<JointId>,
@@ -166,10 +173,55 @@ struct JointEntry {
 }
 
 impl PhysicsRegistry {
-    pub fn insert_body(&mut self, entity: Entity, id: BodyId) {
+    pub fn body_id(&self, entity: Entity) -> Option<BodyId> {
+        self.entity_bodies.get(&entity).copied()
+    }
+
+    pub fn shape_id(&self, entity: Entity) -> Option<ShapeId> {
+        self.entity_shapes.get(&entity).copied()
+    }
+
+    pub fn joint_id(&self, entity: Entity) -> Option<JointId> {
+        self.entity_joints.get(&entity).copied()
+    }
+
+    pub fn owns_body(&self, entity: Entity, id: BodyId) -> bool {
+        self.body_id(entity) == Some(id)
+            && self
+                .bodies
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn owns_shape(&self, entity: Entity, id: ShapeId) -> bool {
+        self.shape_id(entity) == Some(id)
+            && self
+                .shapes
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn owns_joint(&self, entity: Entity, id: JointId) -> bool {
+        self.joint_id(entity) == Some(id)
+            && self
+                .joints
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn body_mut(&mut self, entity: Entity, id: BodyId) -> Option<&mut BodyEntry> {
+        self.bodies
+            .get_mut(&id)
+            .filter(|entry| entry.entity == entity)
+    }
+
+    pub fn insert_body(&mut self, entity: Entity, id: BodyId, settings: BodySettings) {
+        self.entity_bodies.insert(entity, id);
         self.bodies.insert(
             id,
             BodyEntry {
+                settings,
+                synced_pose: None,
                 entity,
                 shapes: HashSet::new(),
                 joints: HashSet::new(),
@@ -184,6 +236,7 @@ impl PhysicsRegistry {
         descriptor: ShapeDescriptor,
         id: ShapeId,
     ) {
+        self.entity_shapes.insert(entity, id);
         self.bodies
             .get_mut(&body)
             .expect("registered body")
@@ -206,6 +259,7 @@ impl PhysicsRegistry {
         descriptor: Joint,
         id: JointId,
     ) {
+        self.entity_joints.insert(entity, id);
         for body in bodies {
             self.bodies
                 .get_mut(&body)
@@ -237,6 +291,7 @@ impl PhysicsRegistry {
 
     pub fn remove_shape(&mut self, id: ShapeId) -> Option<Entity> {
         let shape = self.shapes.remove(&id)?;
+        self.entity_shapes.remove(&shape.entity);
         if let Some(body) = self.bodies.get_mut(&shape.body) {
             body.shapes.remove(&id);
         }
@@ -245,6 +300,7 @@ impl PhysicsRegistry {
 
     pub fn remove_joint(&mut self, id: JointId) -> Option<Entity> {
         let joint = self.joints.remove(&id)?;
+        self.entity_joints.remove(&joint.entity);
         for body in joint.bodies {
             if let Some(endpoint) = self.bodies.get_mut(&body) {
                 endpoint.joints.remove(&id);
@@ -257,10 +313,11 @@ impl PhysicsRegistry {
         let Some(body) = self.bodies.remove(&id) else {
             return;
         };
+        self.entity_bodies.remove(&body.entity);
         self.pending_body_types.remove(&body.entity);
         for shape in body.shapes {
-            if let Some(entry) = self.shapes.remove(&shape) {
-                commands.entity(entry.entity).try_remove::<BoxdddShape>();
+            if let Some(entity) = self.remove_shape(shape) {
+                commands.entity(entity).try_remove::<BoxdddShape>();
             }
         }
         for joint in body.joints {

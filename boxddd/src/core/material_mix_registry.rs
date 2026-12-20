@@ -2,7 +2,7 @@ use crate::callbacks::{MaterialMixContext, MaterialMixInput};
 use boxddd_sys::ffi;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-pub(crate) const MATERIAL_MIX_SLOT_COUNT: usize = 16;
+pub(crate) const MATERIAL_MIX_SLOT_COUNT: usize = ffi::B3_MAX_WORLDS as usize;
 
 struct MaterialMixSlot {
     in_use: AtomicBool,
@@ -65,7 +65,7 @@ pub(crate) fn has_any_callback(slot: usize) -> bool {
 
 #[inline]
 fn default_friction_mix(friction_a: f32, friction_b: f32) -> f32 {
-    (friction_a * friction_b).sqrt()
+    (f64::from(friction_a.max(0.0)) * f64::from(friction_b.max(0.0))).sqrt() as f32
 }
 
 #[inline]
@@ -101,7 +101,13 @@ unsafe fn invoke_mix_callback(
             MaterialMixInput::new(value_a, user_material_id_a),
             MaterialMixInput::new(value_b, user_material_id_b),
         );
-        if value.is_finite() { value } else { fallback }
+        if value.is_finite() && value >= 0.0 {
+            value
+        } else {
+            ctx.failures
+                .record(crate::core::callback_state::CallbackFailure::InvalidNativeInput);
+            fallback
+        }
     })
 }
 
@@ -181,43 +187,21 @@ unsafe extern "C" fn restitution_trampoline<const SLOT: usize>(
     }
 }
 
-static FRICTION_TRAMPOLINES: [MaterialMixTrampoline; MATERIAL_MIX_SLOT_COUNT] = [
-    friction_trampoline::<0>,
-    friction_trampoline::<1>,
-    friction_trampoline::<2>,
-    friction_trampoline::<3>,
-    friction_trampoline::<4>,
-    friction_trampoline::<5>,
-    friction_trampoline::<6>,
-    friction_trampoline::<7>,
-    friction_trampoline::<8>,
-    friction_trampoline::<9>,
-    friction_trampoline::<10>,
-    friction_trampoline::<11>,
-    friction_trampoline::<12>,
-    friction_trampoline::<13>,
-    friction_trampoline::<14>,
-    friction_trampoline::<15>,
-];
-
-static RESTITUTION_TRAMPOLINES: [MaterialMixTrampoline; MATERIAL_MIX_SLOT_COUNT] = [
-    restitution_trampoline::<0>,
-    restitution_trampoline::<1>,
-    restitution_trampoline::<2>,
-    restitution_trampoline::<3>,
-    restitution_trampoline::<4>,
-    restitution_trampoline::<5>,
-    restitution_trampoline::<6>,
-    restitution_trampoline::<7>,
-    restitution_trampoline::<8>,
-    restitution_trampoline::<9>,
-    restitution_trampoline::<10>,
-    restitution_trampoline::<11>,
-    restitution_trampoline::<12>,
-    restitution_trampoline::<13>,
-    restitution_trampoline::<14>,
-    restitution_trampoline::<15>,
-];
+// Array lengths make a change to B3_MAX_WORLDS a compile-time error.
+macro_rules! mix_tables {
+    ($($slot:literal),+ $(,)?) => {
+        static FRICTION_TRAMPOLINES: [MaterialMixTrampoline; MATERIAL_MIX_SLOT_COUNT] = [$(friction_trampoline::<$slot>),+];
+        static RESTITUTION_TRAMPOLINES: [MaterialMixTrampoline; MATERIAL_MIX_SLOT_COUNT] = [$(restitution_trampoline::<$slot>),+];
+    };
+}
+mix_tables!(
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73,
+    74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97,
+    98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+    117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127
+);
 
 #[inline]
 pub(crate) fn friction_callback(slot: usize) -> ffi::b3FrictionCallback {
@@ -227,4 +211,11 @@ pub(crate) fn friction_callback(slot: usize) -> ffi::b3FrictionCallback {
 #[inline]
 pub(crate) fn restitution_callback(slot: usize) -> ffi::b3RestitutionCallback {
     Some(RESTITUTION_TRAMPOLINES[slot])
+}
+
+#[cfg(test)]
+#[test]
+fn friction_fallback_stays_finite_at_maximum() {
+    assert_eq!(default_friction_mix(f32::MAX, f32::MAX), f32::MAX);
+    assert_eq!(default_friction_mix(-1.0, 2.0), 0.0);
 }

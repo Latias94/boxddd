@@ -217,3 +217,48 @@ fn height_field_rejects_child_offsets_without_creating_misplaced_geometry() {
         }));
     }
 }
+
+#[test]
+fn mesh_minimum_scale_is_enforced_consistently_for_root_and_child_colliders() {
+    let sub_min = Vec3::new(0.001, 1.0, 1.0);
+    for collider in [
+        Collider::mesh_box(Vec3::ZERO, Vec3::new(100.0, 1.0, 1.0), sub_min, true),
+        Collider::mesh_grid(2, 2, 100.0, 1, sub_min, true),
+    ] {
+        assert_eq!(
+            collider.validate(),
+            Err(boxddd::Error::InvalidValue {
+                context: "shape.scale",
+                reason: boxddd::error::InvalidValueReason::OutOfRange,
+            })
+        );
+    }
+
+    let valid_scale = Vec3::new(0.01, 1.0, 1.0);
+    for collider in [
+        Collider::mesh_box(Vec3::ZERO, Vec3::new(100.0, 1.0, 1.0), valid_scale, true),
+        Collider::mesh_grid(2, 2, 100.0, 1, valid_scale, true),
+    ] {
+        let mut app = physics_app(Default::default());
+        let body = app.world_mut().spawn(RigidBody::Static).id();
+        let children = [0.0, 5.0].map(|x| {
+            app.world_mut()
+                .spawn((ChildOf(body), collider, Transform::from_xyz(x, 0.0, 0.0)))
+                .id()
+        });
+        run_fixed_frames(&mut app, 2);
+        let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+        for (child, x) in children.into_iter().zip([0.0, 5.0]) {
+            // At the native 0.01 minimum each mesh extends one unit on X.
+            let hit = cast_ray_closest(
+                context,
+                Vec3::new(x + 0.75, 3.0, 0.2),
+                -Vec3::Y * 5.0,
+                boxddd::QueryFilter::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(hit.entity, Some(child));
+        }
+    }
+}

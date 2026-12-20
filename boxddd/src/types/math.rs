@@ -514,6 +514,25 @@ impl Transform {
         }
     }
 
+    /// Box3D's b3InvTransformPoint using the conjugate quaternion rotation.
+    pub(crate) fn inverse_point(self, point: Vec3) -> Vec3 {
+        fn cross(a: Vec3, b: Vec3) -> Vec3 {
+            Vec3::new(
+                a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x,
+            )
+        }
+        let v = Vec3::new(point.x - self.p.x, point.y - self.p.y, point.z - self.p.z);
+        let q = self.q;
+        let c = cross(q.v, v);
+        let t = cross(
+            q.v,
+            Vec3::new(c.x - q.s * v.x, c.y - q.s * v.y, c.z - q.s * v.z),
+        );
+        Vec3::new(v.x + 2.0 * t.x, v.y + 2.0 * t.y, v.z + 2.0 * t.z)
+    }
+
     /// Returns whether this transform is valid according to Box3D.
     #[inline]
     pub fn is_valid(self) -> bool {
@@ -828,12 +847,9 @@ impl Aabb {
 }
 
 fn aabb_huge_limit() -> Result<f32> {
-    #[cfg(feature = "double-precision")]
-    const HUGE_MULTIPLIER: f32 = 1.0e9;
-    #[cfg(not(feature = "double-precision"))]
-    const HUGE_MULTIPLIER: f32 = 1.0e5;
-
-    Ok(HUGE_MULTIPLIER * Foundation::get()?.config().length_units_per_meter)
+    // B3_HUGE depends on the engine precision and configured length units.
+    Foundation::get()?;
+    Ok(crate::shapes::geometry_abi()?.huge)
 }
 
 /// Applies the Steiner theorem to compute inertia for a point mass at `origin`.

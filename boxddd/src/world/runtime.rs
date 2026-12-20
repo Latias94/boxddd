@@ -10,6 +10,10 @@ impl World {
     /// step. After advancement, inspect the outcome or use
     /// `world.step(dt, 4)?.into_result()?` to
     /// propagate failures reported by callbacks.
+    ///
+    /// After creating shapes with `update_body_mass = false`, call
+    /// [`Self::apply_mass_from_shapes`] or [`Self::set_body_mass_data`] before
+    /// stepping with the body enabled.
     #[inline]
     pub fn step(&mut self, time_step: f32, sub_step_count: i32) -> Result<StepOutcome> {
         self.drive_step(time_step, sub_step_count, |world, _| unsafe {
@@ -37,13 +41,21 @@ impl World {
         let invocation = callback_state::SharedCallbackState::default();
         {
             let _call = self.enter_world_call()?;
+            for body in &self.state().storage.dirty_mass_bodies {
+                if unsafe { ffi::b3Body_IsEnabled(body.into_raw()) } {
+                    return Err(validation::invalid(
+                        "world.step.dirty_mass",
+                        InvalidValueReason::InvalidCombination,
+                    ));
+                }
+            }
             let _invocation_guard = self
                 .state()
                 .callbacks
                 .install_invocation(invocation.clone())?;
             let recording = self.state().active_recording.as_deref();
             if let Some(recording) = recording {
-                recording.begin_step();
+                recording.begin_step()?;
             }
             drive(self.raw(), &invocation);
             if let Some(recording) = recording {

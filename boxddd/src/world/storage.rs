@@ -249,12 +249,6 @@ impl ContactRegistry {
         self.active
             .try_reserve(1)
             .map_err(|_| Error::AllocationFailed)?;
-        self.pending
-            .try_reserve(self.active.len() + 1)
-            .map_err(|_| Error::AllocationFailed)?;
-        self.visible
-            .try_reserve(self.active.len() + 1)
-            .map_err(|_| Error::AllocationFailed)?;
         let token = allocate_resource_token()?;
         let previous = self.active.insert(key, token);
         debug_assert!(previous.is_none(), "contact published twice");
@@ -342,7 +336,7 @@ struct JointState {
 #[derive(Debug)]
 pub(crate) struct PendingShape {
     resource: PendingResource<ShapeResourceKind>,
-    body: BodyId,
+    pub(super) body: BodyId,
 }
 
 #[derive(Debug)]
@@ -385,6 +379,8 @@ pub(crate) struct WorldStorage {
     bodies: ResourceRegistry<BodyKey, BodyRelations>,
     shapes: ResourceRegistry<ShapeKey, ShapeState>,
     joints: ResourceRegistry<JointKey, JointState>,
+    pub(super) dirty_mass_bodies: HashSet<BodyId>,
+    pub(super) explicit_mass_bodies: HashSet<BodyId>,
     contacts: RefCell<ContactRegistry>,
     contact_epoch: ContactEpoch,
     visible_contact_epoch: ContactEpoch,
@@ -398,11 +394,18 @@ impl WorldStorage {
             bodies: ResourceRegistry::default(),
             shapes: ResourceRegistry::default(),
             joints: ResourceRegistry::default(),
+            dirty_mass_bodies: HashSet::new(),
+            explicit_mass_bodies: HashSet::new(),
             contacts: RefCell::new(ContactRegistry::default()),
             contact_epoch: ContactEpoch::INITIAL,
             visible_contact_epoch: ContactEpoch::INITIAL,
             callback_index: CallbackProvenanceIndex::new(owner),
         }
+    }
+
+    pub(super) fn mass_from_shapes(&mut self, id: BodyId) {
+        self.dirty_mass_bodies.remove(&id);
+        self.explicit_mass_bodies.remove(&id);
     }
 
     pub(crate) fn callback_index(&self) -> CallbackProvenanceIndex {
@@ -751,15 +754,10 @@ impl WorldStorage {
     }
 
     pub(crate) fn prepare_body_cascade(&self, id: BodyId) -> Result<BodyCascade> {
-        self.authorize_body(id)?;
+        let shapes = self.body_shapes(id)?;
         let relations = self.bodies.get(id.key()).ok_or(Error::StaleHandle {
             kind: HandleKind::Body,
         })?;
-        let mut shapes = Vec::new();
-        shapes
-            .try_reserve(relations.shapes.len())
-            .map_err(|_| Error::AllocationFailed)?;
-        shapes.extend(relations.shapes.iter().copied());
         let mut joints = Vec::new();
         joints
             .try_reserve(relations.joints.len())
@@ -768,8 +766,25 @@ impl WorldStorage {
         Ok(BodyCascade { shapes, joints })
     }
 
+    pub(super) fn attached_shapes(
+        &self,
+        id: BodyId,
+    ) -> Result<impl ExactSizeIterator<Item = ShapeId> + '_> {
+        self.authorize_body(id)?;
+        let relations = self.bodies.get(id.key()).ok_or(Error::StaleHandle {
+            kind: HandleKind::Body,
+        })?;
+        Ok(relations.shapes.iter().copied())
+    }
+
     pub(crate) fn body_shapes(&self, id: BodyId) -> Result<Vec<ShapeId>> {
-        Ok(self.prepare_body_cascade(id)?.shapes)
+        let attached = self.attached_shapes(id)?;
+        let mut shapes = Vec::new();
+        shapes
+            .try_reserve(attached.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        shapes.extend(attached);
+        Ok(shapes)
     }
 
     pub(crate) fn finish_body_cascade(&mut self, id: BodyId, cascade: BodyCascade) {
@@ -779,6 +794,7 @@ impl WorldStorage {
         for joint in cascade.joints {
             self.retire_joint(joint);
         }
+        self.mass_from_shapes(id);
         self.bodies.retire(id.key());
     }
 
@@ -846,11 +862,19 @@ impl WorldStorage {
         self.callback_index.clear();
         self.joints.clear();
         self.shapes.clear();
+        self.dirty_mass_bodies.clear();
+        self.explicit_mass_bodies.clear();
         self.bodies.clear();
         self.contacts.get_mut().clear();
     }
 
     pub(crate) fn prepare_contact_turnover(&self) -> Result<ContactEpoch> {
+        let mut contacts = self.contacts.borrow_mut();
+        let active = contacts.active.len();
+        contacts
+            .pending
+            .try_reserve(active)
+            .map_err(|_| Error::AllocationFailed)?;
         self.contact_epoch.next()
     }
 

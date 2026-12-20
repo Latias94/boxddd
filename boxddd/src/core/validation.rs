@@ -106,13 +106,32 @@ pub(crate) fn optional_c_string(
     value.map(|value| c_string(context, value)).transpose()
 }
 
+/// The probe reads the global length scale. Sample it under a transient Foundation
+/// lease, never while a player has temporarily changed the scale.
+pub(crate) fn native_abi() -> Result<&'static boxddd_sys::NativeAbi> {
+    static ABI: std::sync::OnceLock<boxddd_sys::NativeAbi> = std::sync::OnceLock::new();
+    if let Some(abi) = ABI.get() {
+        return Ok(abi);
+    }
+    let _call = super::foundation::Foundation::enter_transient_call()?;
+    Ok(ABI.get_or_init(boxddd_sys::native_abi))
+}
+
+pub(crate) fn name_length(context: &'static str, len: usize) -> Result<()> {
+    if len > 64 * 1024 {
+        return Err(invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
+}
+
 pub(crate) fn count_i32(context: &'static str, value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| invalid(context, InvalidValueReason::OutOfRange))
 }
 
 pub(crate) fn unit_vector(context: &'static str, value: Vec3) -> Result<()> {
     vec3(context, value)?;
-    if (value.x * value.x + value.y * value.y + value.z * value.z - 1.0).abs() < 10.0 * f32::EPSILON
+    if (value.x * value.x + value.y * value.y + value.z * value.z - 1.0).abs()
+        < 100.0 * f32::EPSILON
     {
         Ok(())
     } else {
@@ -123,7 +142,11 @@ pub(crate) fn unit_vector(context: &'static str, value: Vec3) -> Result<()> {
 /// Mirrors b3DynamicTree_Create, including its minimum capacity and signed
 /// node count. Each native array must fit in a single addressable allocation.
 pub(crate) fn tree_capacity(context: &'static str, capacity: i32) -> Result<()> {
-    check_tree_allocations(context, capacity, isize::MAX as usize)
+    check_tree_allocations(
+        context,
+        capacity,
+        (i32::MAX as usize).min(isize::MAX as usize),
+    )
 }
 
 fn check_tree_allocations(context: &'static str, capacity: i32, max_bytes: usize) -> Result<()> {

@@ -700,27 +700,88 @@ fn destroy_rec_player(owner: RecPlayerOwner) -> Result<()> {
     result
 }
 
-const RECORDING_HEADER_BYTES: usize = 48;
-const RECORDING_LENGTH_SCALE_OFFSET: usize = 12;
+fn malformed_stream() -> Error {
+    validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
+}
 
 fn validate_replay_input(bytes: &[u8], worker_count: i32) -> Result<f32> {
     validate_replay_worker_count(worker_count)?;
     validation::count_i32("recording.replay_bytes", bytes.len())?;
-    let header = bytes.get(..RECORDING_HEADER_BYTES).ok_or_else(|| {
-        validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
-    })?;
-    let scale_bytes: [u8; std::mem::size_of::<f32>()] = header
-        .get(
-            RECORDING_LENGTH_SCALE_OFFSET
-                ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>(),
-        )
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| {
-            validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
-        })?;
-    let length_units = f32::from_le_bytes(scale_bytes);
+    validate_stream(bytes, validation::native_abi()?)
+}
+
+fn validate_stream(bytes: &[u8], abi: &boxddd_sys::NativeAbi) -> Result<f32> {
+    let header = bytes
+        .get(..abi.recording_header_size)
+        .ok_or_else(malformed_stream)?;
+    let (magic, rest) = header.split_first_chunk().ok_or_else(malformed_stream)?;
+    let (major, rest) = rest.split_first_chunk().ok_or_else(malformed_stream)?;
+    // The minor version precedes the pointer width and endianness flags.
+    let [_, _, width, endian, ..] = *rest else {
+        return Err(malformed_stream());
+    };
+    if u32::from_le_bytes(*magic) != abi.rec_magic
+        || u16::from_le_bytes(*major) != abi.rec_version_major
+        || width != size_of::<*const ()>() as u8
+        || endian != u8::from(cfg!(target_endian = "big"))
+    {
+        return Err(malformed_stream());
+    }
+    let scale = header
+        .get(abi.recording_length_scale_offset..)
+        .and_then(|s| s.first_chunk())
+        .ok_or_else(malformed_stream)?;
+    let length_units = f32::from_le_bytes(*scale);
     validate_length_units("recording.length_scale", length_units)?;
-    Ok(length_units)
+
+    // b3RecHeader ends in three little-endian u64 fields.
+    let mut tail = header.rchunks_exact(size_of::<u64>());
+    let mut read_size = || {
+        let field = tail
+            .next()
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(malformed_stream)?;
+        usize::try_from(u64::from_le_bytes(field)).map_err(|_| malformed_stream())
+    };
+    let registry_bytes = read_size()?;
+    let registry = read_size()?;
+    let snapshot = read_size()?;
+    let start = header
+        .len()
+        .checked_add(snapshot)
+        .ok_or_else(malformed_stream)?;
+    if registry
+        .checked_add(registry_bytes)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err(malformed_stream());
+    }
+    let mut stream = bytes.get(start..registry).ok_or_else(malformed_stream)?;
+    while let Some((&[op, a, b, c], rest)) = stream.split_first_chunk() {
+        let len = u32::from_le_bytes([a, b, c, 0]) as usize;
+        let (payload, remaining) = rest.split_at_checked(len).ok_or_else(malformed_stream)?;
+        if op == abi.rec_op_destroy_world {
+            return if payload.len() == size_of::<u32>() && remaining.is_empty() {
+                Ok(length_units)
+            } else {
+                Err(malformed_stream())
+            };
+        }
+        if op == abi.rec_op_step {
+            // WORLDID is stored as u32, followed by F32 and I32.
+            let ([_, dt, steps], []) = payload.as_chunks::<4>() else {
+                return Err(malformed_stream());
+            };
+            let dt = f32::from_le_bytes(*dt);
+            let steps = i32::from_le_bytes(*steps);
+            if !dt.is_finite() || dt < 0.0 || !(1..=1024).contains(&steps) {
+                return Err(malformed_stream());
+            }
+        }
+        stream = remaining;
+    }
+    // StopRecording always emits a final DestroyWorld before the registry.
+    Err(malformed_stream())
 }
 
 fn validate_replay_worker_count(worker_count: i32) -> Result<()> {
@@ -753,6 +814,7 @@ mod tests {
 
     #[test]
     fn replay_input_errors_are_typed() {
+        Foundation::initialize_default().unwrap();
         assert_eq!(
             validate_replay_input(&[], 1),
             Err(Error::InvalidValue {
@@ -771,15 +833,21 @@ mod tests {
 
     #[test]
     fn replay_input_reads_a_positive_little_endian_header_scale() {
-        let mut header = [0_u8; RECORDING_HEADER_BYTES];
-        header[RECORDING_LENGTH_SCALE_OFFSET
-            ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>()]
-            .copy_from_slice(&2.5_f32.to_le_bytes());
+        Foundation::initialize_default().unwrap();
+        let abi = validation::native_abi().unwrap();
+        let size = abi.recording_header_size;
+        let mut header = vec![0; size];
+        header[..4].copy_from_slice(&abi.rec_magic.to_le_bytes());
+        header[4..6].copy_from_slice(&abi.rec_version_major.to_le_bytes());
+        header[8] = size_of::<*const ()>() as u8;
+        header[9] = u8::from(cfg!(target_endian = "big"));
+        header.extend_from_slice(&[abi.rec_op_destroy_world, 4, 0, 0, 0, 0, 0, 0]);
+        let registry = header.len() as u64;
+        header[size - 16..size - 8].copy_from_slice(&registry.to_le_bytes());
+        let offset = abi.recording_length_scale_offset;
+        header[offset..offset + 4].copy_from_slice(&2.5_f32.to_le_bytes());
         assert_eq!(validate_replay_input(&header, 1), Ok(2.5));
-
-        header[RECORDING_LENGTH_SCALE_OFFSET
-            ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>()]
-            .copy_from_slice(&f32::INFINITY.to_le_bytes());
+        header[offset..offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert_eq!(
             validate_replay_input(&header, 1),
             Err(Error::InvalidValue {

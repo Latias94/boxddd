@@ -100,14 +100,6 @@ impl WorldDef {
                 crate::error::InvalidValueReason::OutOfRange,
             ));
         }
-        validation::tree_capacity(
-            "world.capacity.static_shape_count",
-            self.capacity.static_shape_count,
-        )?;
-        validation::tree_capacity(
-            "world.capacity.dynamic_shape_count",
-            self.capacity.dynamic_shape_count,
-        )?;
         for (context, value) in [
             (
                 "world.capacity.static_body_count",
@@ -126,30 +118,63 @@ impl WorldDef {
                 ));
             }
         }
-        self.capacity
-            .static_body_count
-            .checked_add(self.capacity.dynamic_body_count)
-            .ok_or_else(|| {
-                validation::invalid(
-                    "world.capacity.body_count",
+        let abi = validation::native_abi()?;
+        let cap = self.capacity;
+        let limit = (i32::MAX as usize).min(isize::MAX as usize);
+        let check = |context, count: usize, stride: usize| {
+            if count
+                .checked_mul(stride)
+                .is_some_and(|bytes| bytes <= limit)
+            {
+                Ok(())
+            } else {
+                Err(validation::invalid(
+                    context,
                     crate::error::InvalidValueReason::OutOfRange,
-                )
-            })?;
-        self.capacity
-            .static_shape_count
-            .checked_add(self.capacity.dynamic_shape_count)
+                ))
+            }
+        };
+        for (context, count) in [
+            ("world.capacity.static_shape_count", cap.static_shape_count),
+            (
+                "world.capacity.dynamic_shape_count",
+                cap.dynamic_shape_count,
+            ),
+        ] {
+            validation::tree_capacity(context, count)?;
+            check(context, 2 * count.max(16) as usize, abi.tree_node_size)?;
+        }
+        // Sums of two nonnegative i32 counts fit usize even on 32-bit targets.
+        let bodies = (cap.static_body_count as usize + cap.dynamic_body_count as usize).max(16);
+        let shapes = (cap.static_shape_count as usize + cap.dynamic_shape_count as usize).max(16);
+        check("world.capacity.body_count", bodies, abi.body_size)?;
+        check(
+            "world.capacity.static_body_count",
+            cap.static_body_count.max(16) as usize,
+            abi.body_sim_size,
+        )?;
+        for stride in [abi.body_sim_size, abi.body_state_size, abi.island_size] {
+            check(
+                "world.capacity.dynamic_body_count",
+                cap.dynamic_body_count.max(16) as usize,
+                stride,
+            )?;
+        }
+        for stride in [abi.shape_size, abi.aabb_size] {
+            check("world.capacity.shape_count", shapes, stride)?;
+        }
+        let contacts = cap.contact_count.max(16) as usize;
+        let context = "world.capacity.contact_count";
+        // b3CreateSet rounds twice the contact count up using a signed left shift.
+        let pairs = (2 * contacts)
+            .checked_next_power_of_two()
+            .filter(|&n| n <= 1 << 30)
             .ok_or_else(|| {
-                validation::invalid(
-                    "world.capacity.shape_count",
-                    crate::error::InvalidValueReason::OutOfRange,
-                )
+                validation::invalid(context, crate::error::InvalidValueReason::OutOfRange)
             })?;
-        self.capacity.contact_count.checked_mul(2).ok_or_else(|| {
-            validation::invalid(
-                "world.capacity.contact_count",
-                crate::error::InvalidValueReason::OutOfRange,
-            )
-        })?;
+        check(context, pairs, abi.set_item_size)?;
+        check(context, contacts, abi.contact_size)?;
+        check(context, contacts, size_of::<i32>())?;
         Ok(())
     }
 
@@ -892,6 +917,29 @@ mod tests {
                 assert_eq!(world.state().storage.shape_resource_count(), 1);
             }
         }
+    }
+
+    #[test]
+    fn shape_rollback_cannot_restore_explicit_or_deferred_mass() -> Result<()> {
+        let f = foundation();
+        for update_mass in [true, false] {
+            let mut world = f.create_world(f.world_def())?;
+            let body = dynamic_body(&mut world, 0.0);
+            if update_mass {
+                let mut mass = world.body_mass_data(body)?;
+                mass.mass = 5.0;
+                world.set_body_mass_data(body, mass)?;
+            }
+            let def = f.shape_def_builder().update_body_mass(update_mass).build();
+            force_creation_failure(CreationStage::AfterClaim);
+            assert!(
+                world
+                    .create_sphere_shape(body, &def, &Sphere::new(Vec3::ZERO, 0.5))
+                    .is_err()
+            );
+            assert_eq!(world.body_mass(body), Err(Error::OwnerPoisoned));
+        }
+        Ok(())
     }
 
     #[test]

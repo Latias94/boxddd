@@ -8,7 +8,7 @@ pub use crate::{
     BoxdddSensorBeginMessage, BoxdddSensorEndMessage, BoxdddShape, Collider, ExternalForce,
     ExternalImpulse, HullDescriptor, Joint, JointTarget, LinearVelocity, PhysicsMaterial,
     PhysicsQueryHit, PhysicsRayHit, RigidBody, TransformSyncMode, boxddd, cast_ray,
-    cast_ray_closest, overlap_aabb,
+    cast_ray_closest, clone_physics_hierarchy, overlap_aabb,
 };
 pub use boxddd::FoundationConfig;
 
