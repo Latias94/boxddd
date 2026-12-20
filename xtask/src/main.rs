@@ -32,6 +32,14 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+struct TemporaryBindings(PathBuf);
+
+impl Drop for TemporaryBindings {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn refresh_bindings(check_only: bool) -> Result<()> {
     let root = repo_root();
     let sys_src = root.join("boxddd-sys/src");
@@ -49,12 +57,12 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
     ];
 
     for (label, features, dest) in modes {
-        let out_file = env::temp_dir().join(format!(
+        let out_file = TemporaryBindings(env::temp_dir().join(format!(
             "boxddd-sys-bindgen-{label}-{}.rs",
             std::process::id()
-        ));
-        if out_file.exists() {
-            let _ = fs::remove_file(&out_file);
+        )));
+        if out_file.0.exists() {
+            fs::remove_file(&out_file.0)?;
         }
 
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -69,15 +77,14 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
             ])
             .env("BOXDDD_SYS_FORCE_BINDGEN", "1")
             .env("BOXDDD_SYS_SKIP_CC", "1")
-            .env("BOXDDD_SYS_WRITE_BINDINGS", &out_file);
+            .env("BOXDDD_SYS_WRITE_BINDINGS", &out_file.0);
 
         let status = cmd.status()?;
         if !status.success() {
             return Err(format!("bindgen check failed for mode `{label}`").into());
         }
 
-        let generated = fs::read_to_string(&out_file)?;
-        let _ = fs::remove_file(&out_file);
+        let generated = fs::read_to_string(&out_file.0)?;
 
         if check_only {
             let existing = fs::read_to_string(&dest).unwrap_or_default();

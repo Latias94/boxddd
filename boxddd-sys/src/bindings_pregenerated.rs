@@ -4946,10 +4946,6 @@ unsafe extern "C" {
     pub fn b3World_DumpMemoryStats(worldId: b3WorldId);
 }
 unsafe extern "C" {
-    /// Dump shape bounds to box3d_bounds.txt
-    pub fn b3World_DumpShapeBounds(worldId: b3WorldId, type_: b3BodyType);
-}
-unsafe extern "C" {
     /// This is for internal testing
     pub fn b3World_EnableSpeculative(worldId: b3WorldId, flag: bool);
 }

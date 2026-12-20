@@ -6,12 +6,119 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
-use boxddd_sys::ffi;
+use boxddd_sys::{create_world, ffi};
 
 /// Serialize raw FFI world create/destroy tests within this binary so `cargo test`
 /// (which runs tests on multiple threads inside one process) never races Box3D's
 /// unlocked global world slot table.
 static WORLD_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn native_abi_matches_bindings_and_recording_format() {
+    let abi = boxddd_sys::native_abi();
+    assert_eq!(
+        abi.compiled_double_precision,
+        u8::from(boxddd_sys::COMPILED_DOUBLE_PRECISION)
+    );
+    assert_eq!(
+        abi.compiled_validation,
+        u8::from(boxddd_sys::COMPILED_VALIDATION_ENABLED)
+    );
+    assert_eq!(abi.max_manifold_points, ffi::B3_MAX_MANIFOLD_POINTS);
+    assert_eq!(ffi::B3_MAX_MANIFOLDS, 8);
+    assert_eq!(ffi::B3_MAX_WORKERS, 32);
+    assert_eq!(ffi::B3_MAX_WORLDS, 128);
+    assert_eq!(abi.min_scale, ffi::B3_MIN_SCALE as f32);
+    let units = unsafe { ffi::b3GetLengthUnitsPerMeter() };
+    assert_eq!(abi.linear_slop, 0.005 * units);
+    assert_eq!(abi.speculative_distance, 4.0 * abi.linear_slop);
+    assert_eq!(abi.aabb_margin, 0.05 * units);
+    assert_eq!(
+        abi.huge,
+        if boxddd_sys::COMPILED_DOUBLE_PRECISION {
+            1e9
+        } else {
+            1e5
+        } * units
+    );
+    assert_eq!(abi.aabb_size, size_of::<ffi::b3AABB>());
+    assert_eq!(abi.tree_node_size, size_of::<ffi::b3TreeNode>());
+    assert_eq!(abi.mesh_header_size, size_of::<ffi::b3MeshData>());
+    assert_eq!(abi.mesh_node_size, size_of::<ffi::b3MeshNode>());
+    assert_eq!(
+        abi.height_field_header_size,
+        size_of::<ffi::b3HeightFieldData>()
+    );
+    assert_eq!(abi.tree_stack_size, 512);
+    assert_eq!(abi.recording_header_size, 48);
+    assert_eq!(abi.recording_length_scale_offset, 12);
+    assert_eq!(abi.rec_magic, u32::from_le_bytes(*b"B3RC"));
+    assert_eq!(abi.rec_version_major, 9);
+    assert_eq!(abi.rec_op_step, 0x80);
+    assert_eq!(abi.rec_op_destroy_world, 0x01);
+    assert_eq!(size_of::<ffi::b3WorldId>(), 4);
+    assert!(abi.body_size > 0 && abi.body_sim_size > 0 && abi.body_state_size > 0);
+    assert!(
+        abi.shape_size > 0 && abi.contact_size > 0 && abi.island_size > 0 && abi.set_item_size > 0
+    );
+}
+
+#[cfg(any(force_bindgen, not(has_pregenerated)))]
+const BINDINGS: &str = include_str!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+#[cfg(all(has_pregenerated, not(force_bindgen), feature = "double-precision"))]
+const BINDINGS: &str = include_str!("../src/bindings_pregenerated_double.rs");
+#[cfg(all(
+    has_pregenerated,
+    not(force_bindgen),
+    not(feature = "double-precision")
+))]
+const BINDINGS: &str = include_str!("../src/bindings_pregenerated.rs");
+
+#[test]
+fn bindings_omit_unavailable_functions() {
+    assert!(!BINDINGS.contains("pub fn b3World_DumpShapeBounds"));
+    assert!(!BINDINGS.contains("pub fn b3InternalAssert"));
+}
+
+#[cfg(all(
+    feature = "build-from-source",
+    any(target_os = "macos", target_os = "linux")
+))]
+#[test]
+fn native_archive_defines_every_bound_function() {
+    if env!("BOXDDD_SYS_HOST") != env!("BOXDDD_SYS_TARGET") {
+        return;
+    }
+    let archive = PathBuf::from(env!("OUT_DIR")).join("libbox3d.a");
+    let output = match Command::new("nm").arg("-g").arg(archive).output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let symbols = String::from_utf8_lossy(&output.stdout);
+    let defined: std::collections::HashSet<_> = symbols
+        .lines()
+        .filter_map(|line| line.split_once(" T "))
+        .map(|(_, name)| name.trim().trim_start_matches('_'))
+        .collect();
+    let mut functions = BINDINGS
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("pub fn "))
+        .filter_map(|decl| decl.split_once('('))
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("b3"))
+        .peekable();
+    assert!(functions.peek().is_some());
+    let missing: Vec<_> = functions.filter(|name| !defined.contains(name)).collect();
+    assert!(
+        missing.is_empty(),
+        "unresolved Box3D functions: {missing:?}"
+    );
+}
 
 #[test]
 fn runtime_abi_and_world_smoke() {
@@ -45,6 +152,60 @@ fn runtime_abi_and_world_smoke() {
 
     unsafe { ffi::b3DestroyWorld(world) };
     assert!(!unsafe { ffi::b3World_IsValid(world) });
+}
+
+#[test]
+fn far_field_sensor_distinguishes_overlap_from_intersecting_bounds() {
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = if boxddd_sys::COMPILED_DOUBLE_PRECISION {
+        1.0e8
+    } else {
+        1.0e4
+    };
+    let sphere = ffi::b3Sphere {
+        center: ffi::b3Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        radius: 0.25,
+    };
+    // Both offsets round away in f32 at 1e8. Keep the AABBs intersecting
+    // even after separation so only the narrow phase can end the overlap.
+    let inside = pos(origin + 0.375, origin, origin);
+    let outside = pos(origin + 0.375, origin + 0.375, origin);
+    unsafe {
+        let world = create_world(&ffi::b3DefaultWorldDef());
+        let mut body = ffi::b3DefaultBodyDef();
+        body.position = pos(origin, origin, origin);
+        let sensor = ffi::b3CreateBody(world, &body);
+        let mut shape = ffi::b3DefaultShapeDef();
+        shape.isSensor = true;
+        shape.enableSensorEvents = true;
+        let sensor_id = ffi::b3CreateSphereShape(sensor, &shape, &sphere);
+
+        body.type_ = ffi::b3BodyType_b3_kinematicBody;
+        body.position = inside;
+        let visitor = ffi::b3CreateBody(world, &body);
+        shape.isSensor = false;
+        let visitor_id = ffi::b3CreateSphereShape(visitor, &shape, &sphere);
+
+        ffi::b3World_Step(world, 1.0 / 60.0, 1);
+        let events = ffi::b3World_GetSensorEvents(world);
+        assert_eq!((events.beginCount, events.endCount), (1, 0));
+        let begin = *events.beginEvents;
+        assert_eq!(begin.sensorShapeId.index1, sensor_id.index1);
+        assert_eq!(begin.visitorShapeId.index1, visitor_id.index1);
+
+        ffi::b3Body_SetTransform(visitor, outside, body.rotation);
+        ffi::b3World_Step(world, 1.0 / 60.0, 1);
+        let events = ffi::b3World_GetSensorEvents(world);
+        assert_eq!((events.beginCount, events.endCount), (0, 1));
+        let end = *events.endEvents;
+        assert_eq!(end.sensorShapeId.index1, sensor_id.index1);
+        assert_eq!(end.visitorShapeId.index1, visitor_id.index1);
+        ffi::b3DestroyWorld(world);
+    }
 }
 
 #[test]
@@ -334,17 +495,6 @@ int main(void) {
         r_words, c_words,
         "b3MeshNode bitfield representation diverged from C compiler"
     );
-}
-
-unsafe fn create_world(def: &ffi::b3WorldDef) -> ffi::b3WorldId {
-    #[cfg(feature = "double-precision")]
-    unsafe {
-        ffi::b3CreateWorldDoublePrecision(def)
-    }
-    #[cfg(not(feature = "double-precision"))]
-    unsafe {
-        ffi::b3CreateWorld(def)
-    }
 }
 
 fn pos(x: f64, y: f64, z: f64) -> ffi::b3Pos {

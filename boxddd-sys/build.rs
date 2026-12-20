@@ -2,6 +2,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "build/overlay.rs"]
+mod overlay;
+
 #[derive(Debug)]
 struct NativeConfig {
     manifest_dir: PathBuf,
@@ -97,6 +100,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_pregenerated)");
     println!("cargo:rustc-check-cfg=cfg(force_bindgen)");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build");
     println!("cargo:rerun-if-changed=third-party/box3d/include");
     println!("cargo:rerun-if-changed=third-party/box3d/src");
     println!("cargo:rerun-if-env-changed=BOXDDD_SYS_SKIP_CC");
@@ -216,6 +220,8 @@ fn generate_bindings(config: &NativeConfig) {
         .blocklist_item("^B3_ENABLE_VALIDATION$")
         // Omitted from C object files when NDEBUG is defined; internal assertion hook only.
         .blocklist_function("^b3InternalAssert$")
+        // Declared by the public header but never defined by Box3D.
+        .blocklist_function("^b3World_DumpShapeBounds$")
         .raw_line("pub const B3_DEFAULT_CATEGORY_BITS: u64 = u64::MAX;")
         .raw_line("pub const B3_DEFAULT_MASK_BITS: u64 = u64::MAX;")
         .layout_tests(false);
@@ -262,45 +268,80 @@ fn collect_c_sources(src_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Upstream `src/solver.c` currently invokes `world->preSolveFcn(...)` in CCD without checking
-/// `world->preSolveFcn != NULL` (unlike discrete contacts in `src/contact.c`). Keep the git
-/// submodule untouched by compiling a guarded copy in `OUT_DIR` until upstream merges the check.
-fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
+fn apply_c_overlay(
+    original: &Path,
+    out_dir: &Path,
+    out_name: &str,
+    already_patched: &[&str],
+    replacements: &[(&str, &str)],
+) -> PathBuf {
     let source = fs::read_to_string(original)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
-    if source.contains("world->preSolveFcn != NULL") || source.contains("world->preSolveFcn &&") {
+    let Some(patched) = overlay::patch_c_source(original, &source, already_patched, replacements)
+    else {
         return original.to_path_buf();
-    }
-
-    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    if !source.contains(needle) {
-        return original.to_path_buf();
-    }
-
-    let patched = source.replacen(needle, replacement, 1);
-    let out_path = out_dir.join("solver_pre_solve_guarded.c");
-    write_if_changed(&out_path, patched.as_bytes());
-    out_path
+    };
+    let output = out_dir.join(out_name);
+    write_if_changed(&output, patched.as_bytes());
+    output
 }
 
-/// Upstream `src/timer.c` caches `SetThreadDescription` in unsynchronized `static` variables
-/// (`pfn` and `resolved`) initialized lazily from worker threads on Windows, which is a C data
-/// race when spawning multiple workers. Compile a race-free local-lookup copy in `OUT_DIR` while
-/// keeping the git submodule clean until upstream fixes it.
+/// Guard the optional pre-solve callback in CCD just as discrete contacts do.
+fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
+    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    apply_c_overlay(
+        original,
+        out_dir,
+        "solver_pre_solve_guarded.c",
+        &[replacement],
+        &[(needle, replacement)],
+    )
+}
+
+/// Keep the Windows thread-name lookup local to avoid racing on static state.
 fn prepare_timer_c(original: &Path, out_dir: &Path) -> PathBuf {
-    let source = fs::read_to_string(original)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
     let needle = "\tstatic b3SetThreadDescriptionFn pfn = NULL;\n\tstatic int resolved = 0;\n\n\tif ( resolved == 0 )";
-    if !source.contains(needle) {
-        return original.to_path_buf();
-    }
     let replacement =
         "\tb3SetThreadDescriptionFn pfn = NULL;\n\tint resolved = 0;\n\n\tif ( resolved == 0 )";
-    let patched = source.replacen(needle, replacement, 1);
-    let out_path = out_dir.join("timer_win_thread_name_safe.c");
-    write_if_changed(&out_path, patched.as_bytes());
-    out_path
+    apply_c_overlay(
+        original,
+        out_dir,
+        "timer_win_thread_name_safe.c",
+        &[replacement],
+        &[(needle, replacement)],
+    )
+}
+
+/// Subtract world positions before narrowing to float in the sensor frame.
+fn prepare_sensor_c(original: &Path, out_dir: &Path) -> PathBuf {
+    let context = "b3WorldTransform transform;\n} b3SensorQueryContext;";
+    let transform = "b3WorldTransform transform = b3GetBodyTransformQuick( world, body );";
+    let overlap = concat!(
+        "b3Transform sensorTransform = { b3Vec3_zero, queryContext->transform.q };\n",
+        "\tb3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), queryContext->transform.p );\n\n",
+        "\tbool overlap = b3OverlapSensor( sensorShape, sensorTransform, otherShape, otherTransform );",
+    );
+    apply_c_overlay(
+        original,
+        out_dir,
+        "sensor_relative.c",
+        &[context, transform, overlap],
+        &[
+            ("b3Transform transform;\n} b3SensorQueryContext;", context),
+            (
+                "b3Transform transform = b3ToRelativeTransform( b3GetBodyTransformQuick( world, body ), b3Pos_zero );",
+                transform,
+            ),
+            (
+                concat!(
+                    "b3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), b3Pos_zero );\n\n",
+                    "\tbool overlap = b3OverlapSensor( sensorShape, queryContext->transform, otherShape, otherTransform );",
+                ),
+                overlap,
+            ),
+        ],
+    )
 }
 
 fn configure_common_cc(
@@ -369,6 +410,9 @@ fn build_box3d_from_source(config: &NativeConfig) {
     let mut wide8_path: Option<PathBuf> = None;
     for path in sources {
         match path.file_name().and_then(|n| n.to_str()) {
+            Some("sensor.c") => {
+                main_build.file(prepare_sensor_c(&path, &config.out_dir));
+            }
             Some("solver.c") => {
                 main_build.file(prepare_solver_c(&path, &config.out_dir));
             }
@@ -384,6 +428,20 @@ fn build_box3d_from_source(config: &NativeConfig) {
         }
     }
 
+    // Embed Cargo's expectations independently of CFLAGS, then compile the probe
+    // alongside the engine with the same target compiler and options.
+    let probe = config.out_dir.join("boxddd_abi_probe.c");
+    let source = format!(
+        "#define BOXDDD_EXPECT_DOUBLE {}\n\
+         #define BOXDDD_EXPECT_VALIDATION {}\n\
+         #define BOXDDD_EXPECT_DEBUG {}\n{}",
+        u8::from(config.double_precision),
+        u8::from(config.validate),
+        u8::from(!config.define_ndebug()),
+        include_str!("build/abi_probe.c"),
+    );
+    write_if_changed(&probe, source.as_bytes());
+    main_build.file(probe);
     main_build.compile("box3d");
 
     if let Some(wide8) = wide8_path {

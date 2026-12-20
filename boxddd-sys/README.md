@@ -18,8 +18,13 @@ cargo build --locked -p boxddd-sys
 
 [build.rs](build.rs) compiles the pinned [Box3D revision](https://github.com/erincatto/box3d/commit/804557eb957ae77454c33f09b34a23bd4ffb0708)
 with `cc`. On x86 and x86-64 with MSVC, only `wide8.c` needs `/arch:AVX2` when SIMD is enabled.
-The continuous collision pre-solve guard is applied to a copy of `solver.c` in `OUT_DIR`.
-The submodule stays clean.
+The build patches copies of `solver.c`, `timer.c` and `sensor.c` in `OUT_DIR` to guard the
+continuous collision callback, avoid a Windows thread-name race and preserve far-field sensor
+precision. A missing or ambiguous patch target fails the build. The submodule stays clean.
+
+`boxddd_sys::create_world` selects the world constructor for the active precision. The native
+build checks the ABI and recording format at compile time. `boxddd_sys::native_abi()` reports
+allocation sizes, recording constants and tolerances in the current length units.
 
 | Feature | Effect |
 | --- | --- |
@@ -32,7 +37,8 @@ The submodule stays clean.
 With default features disabled, supply a matching native library. `BOXDDD_SYS_LINK_SEARCH` adds
 a library directory and `BOXDDD_SYS_LINK_LIB` selects the library (default `box3d`). Match the
 header revision and precision exactly. `COMPILED_DOUBLE_PRECISION`, `COMPILED_SIMD_DISABLED`
-and `COMPILED_VALIDATION_ENABLED` describe the Rust build's feature selections.
+and `COMPILED_VALIDATION_ENABLED` describe the Rust build's feature selections. With an external
+library, `native_abi()` uses conservative estimates for private allocation sizes.
 
 For `wasm32-wasip1`, point `CC_wasm32_wasip1` at the WASI SDK's Clang and set `WASI_SDK_PATH`
 or `WASI_SYSROOT` so it can find libc headers. The build skips C compilation for `wasm32-unknown-unknown`.

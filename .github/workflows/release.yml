@@ -85,6 +85,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
@@ -93,11 +94,30 @@ jobs:
             (cd "$RUNNER_TEMP" && cargo info "$1@$VERSION" --registry crates-io >/dev/null 2>&1)
           }
 
+          # Check every existing archive before publishing any part of a resumed release.
+          pending=()
           for crate in boxddd-sys boxddd bevy_boxddd; do
             if visible "$crate"; then
-              echo "$crate@$VERSION is already published"
-              continue
+              archive="https://static.crates.io/crates/$crate/$crate-$VERSION.crate"
+              if ! published_commit=$(
+                curl --fail --silent --show-error --location --retry 3 "$archive" |
+                  tar -xzO "$crate-$VERSION/.cargo_vcs_info.json" |
+                  jq -er '.git.sha1 | strings | select(length > 0)'
+              ); then
+                echo "::error::Cannot verify .cargo_vcs_info.json git.sha1 for $crate@$VERSION"
+                exit 1
+              fi
+              if [[ "$published_commit" != "$COMMIT" ]]; then
+                echo "::error::$crate@$VERSION was published from $published_commit, expected $COMMIT"
+                exit 1
+              fi
+              echo "$crate@$VERSION is already published from $COMMIT"
+            else
+              pending+=("$crate")
             fi
+          done
+
+          for crate in "${pending[@]}"; do
             cargo publish -p "$crate" --locked --registry crates-io
             deadline=$((SECONDS + 300))
             until visible "$crate"; do
