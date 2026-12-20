@@ -291,6 +291,102 @@ fn ray_casts_require_fraction_strictly_below_native_limit() -> boxddd::Result<()
 }
 
 #[test]
+fn time_of_impact_rejects_fractions_past_the_sweep() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
+    let sphere = ShapeProxy::sphere(1.)?;
+    let sweep = Sweep::default();
+    let expected = Error::InvalidValue {
+        context: "time_of_impact.max_fraction",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(
+        TimeOfImpactInput::with_max_fraction(sphere.clone(), sphere.clone(), sweep, sweep, 2.),
+        Err(expected.clone())
+    );
+    let mut input = TimeOfImpactInput::new(sphere.clone(), sphere, sweep, sweep)?;
+    input.max_fraction = 2.;
+    assert_eq!(time_of_impact(input).unwrap_err(), expected);
+    Ok(())
+}
+
+#[test]
+fn stationary_grid_line_rays_include_the_solid_neighbor() -> boxddd::Result<()> {
+    use boxddd::{HEIGHT_FIELD_HOLE, RayCastInput, ray_cast_height_field};
+    Foundation::initialize_default()?;
+    for (rows, columns, origin) in [(2, 3, [1., 1., 0.5]), (3, 2, [0.5, 1., 1.])] {
+        let field = HeightField::from_samples(
+            rows,
+            columns,
+            [0.; 6],
+            [1.; 3],
+            Some(&[0, HEIGHT_FIELD_HOLE]),
+            false,
+        )?;
+        let hit = ray_cast_height_field(&field, RayCastInput::new(origin, [0., -2., 0.])?)?;
+        assert!(hit.hit, "{origin:?}");
+        assert_eq!(hit.fraction, 0.5);
+        assert_eq!(hit.point.y, 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_point_casts_preserve_hit_fractions_and_misses() -> boxddd::Result<()> {
+    use boxddd::{
+        Compound, SurfaceMaterial, shape_cast_compound, shape_cast_height_field, shape_cast_mesh,
+    };
+    Foundation::initialize_default()?;
+    let field = HeightField::from_samples(2, 2, [0.; 4], [1.; 3], None, false)?;
+    let mesh = MeshData::grid_mesh(2, 2, 1., 1, false)?;
+    let compound = Compound::builder()
+        .with_mesh(
+            &mesh,
+            Transform::IDENTITY,
+            [1.; 3],
+            [SurfaceMaterial::default()],
+        )?
+        .build()?;
+    let overflow =
+        ShapeCastInput::with_options(ShapeProxy::sphere(0.)?, [f32::MAX, 0., 0.], 2., false)?;
+    for result in [
+        shape_cast_height_field(&field, overflow.clone()),
+        shape_cast_mesh(&mesh, [1.; 3], overflow.clone()),
+        shape_cast_compound(&compound, overflow),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidValue { .. })));
+    }
+    for height in [1., 2.] {
+        let proxy = ShapeProxy::new(vec![Vec3::new(0.25, height, 0.25)], 0.)?;
+        let reference = ShapeCastInput::new(proxy.clone(), [0., -1.5, 0.])?;
+        let cast = ShapeCastInput::with_options(proxy, [0., -0.75, 0.], 2., false)?;
+        let hit = shape_cast_height_field(&field, cast.clone())?;
+        assert_eq!(hit.hit, height == 1., "{hit:?}");
+        if hit.hit {
+            assert!((hit.fraction - 4. / 3.).abs() < 1e-5, "{hit:?}");
+            assert!(hit.point.y.abs() < 1e-5, "{hit:?}");
+        }
+        for (hit, unit) in [
+            (
+                shape_cast_mesh(&mesh, [1.; 3], cast.clone())?,
+                shape_cast_mesh(&mesh, [1.; 3], reference.clone())?,
+            ),
+            (
+                shape_cast_compound(&compound, cast)?,
+                shape_cast_compound(&compound, reference)?,
+            ),
+        ] {
+            assert_eq!(hit.hit, height == 1., "{hit:?}");
+            assert_eq!(hit.hit, unit.hit);
+            if hit.hit {
+                assert_eq!(hit.fraction, 2. * unit.fraction);
+                assert_eq!(hit.point, unit.point);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn extended_triangle_rays_preserve_hit_fractions_and_misses() -> boxddd::Result<()> {
     use boxddd::{
         Compound, RayCastInput, SurfaceMaterial, ray_cast_compound, ray_cast_height_field,

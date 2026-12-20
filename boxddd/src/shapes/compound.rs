@@ -22,6 +22,14 @@ use std::slice;
 /// Maximum number of material slots a compound mesh child can reference.
 pub const MAX_COMPOUND_MESH_MATERIALS: usize = u8::MAX as usize + 1;
 
+fn validate_child_aabb(context: &'static str, aabb: ffi::b3AABB) -> Result<()> {
+    let bounds = Aabb::from_raw(aabb);
+    if !bounds.is_valid() {
+        return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
+    }
+    validation::vec3(context, bounds.upper_bound.minus(bounds.lower_bound))
+}
+
 #[derive(Debug)]
 /// Owned compound shape data allocated by Box3D.
 ///
@@ -365,6 +373,10 @@ impl<'a> CompoundBuilder<'a> {
         sphere.validate()?;
         material.validate()?;
         self.validate_additional_child()?;
+        let _call = Foundation::enter_transient_call()?;
+        validate_child_aabb("compound.sphere.aabb", unsafe {
+            ffi::b3ComputeSphereAABB(sphere.raw(), Transform::IDENTITY.into_raw())
+        })?;
         self.spheres.push(ffi::b3CompoundSphereDef {
             sphere: *sphere.raw(),
             material: material.into_raw(),
@@ -395,6 +407,10 @@ impl<'a> CompoundBuilder<'a> {
         capsule.validate()?;
         material.validate()?;
         self.validate_additional_child()?;
+        let _call = Foundation::enter_transient_call()?;
+        validate_child_aabb("compound.capsule.aabb", unsafe {
+            ffi::b3ComputeCapsuleAABB(capsule.raw(), Transform::IDENTITY.into_raw())
+        })?;
         self.capsules.push(ffi::b3CompoundCapsuleDef {
             capsule: *capsule.raw(),
             material: material.into_raw(),
@@ -482,6 +498,10 @@ impl<'a> CompoundBuilder<'a> {
             return Err(Error::NativeFailure);
         }
         self.validate_additional_child()?;
+        let _call = Foundation::enter_transient_call()?;
+        validate_child_aabb("compound.hull.aabb", unsafe {
+            ffi::b3ComputeHullAABB(hull, transform.into_raw())
+        })?;
         self.hulls.push(ffi::b3CompoundHullDef {
             hull,
             transform: transform.into_raw(),
@@ -552,6 +572,10 @@ impl<'a> CompoundBuilder<'a> {
             })
             .collect::<Result<_>>()?;
         self.validate_additional_child()?;
+        let _call = Foundation::enter_transient_call()?;
+        validate_child_aabb("compound.mesh.aabb", unsafe {
+            ffi::b3ComputeMeshAABB(mesh.as_ptr(), transform.into_raw(), scale.into_raw())
+        })?;
         self.mesh_materials.push(raw_materials.into_boxed_slice());
         let material_ptr = self
             .mesh_materials

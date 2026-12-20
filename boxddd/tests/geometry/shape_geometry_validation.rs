@@ -418,6 +418,61 @@ fn transformed_hull_rejects_collapsed_faces_and_overflow() -> boxddd::Result<()>
 }
 
 #[test]
+fn transformed_tetrahedron_needs_a_strictly_interior_center() -> boxddd::Result<()> {
+    let foundation = foundation();
+    let hull = Hull::from_points([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 4)?;
+    let transform = Transform::new(Vec3::new(8_388_608., 0., 0.), boxddd::Quat::IDENTITY);
+    let expected = Error::InvalidValue {
+        context: "hull.center_separation",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(
+        hull.clone_transformed(transform, [1.; 3]).unwrap_err(),
+        expected
+    );
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    assert_eq!(
+        world.create_transformed_hull_shape(
+            body,
+            &foundation.shape_def(),
+            &hull,
+            transform,
+            [1.; 3]
+        ),
+        Err(expected)
+    );
+    assert!(world.body_shapes(body)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn compound_rejects_overflow_in_child_bounds_or_span() -> boxddd::Result<()> {
+    foundation();
+    let material = SurfaceMaterial::default();
+    let far = Vec3::new(f32::MAX, 0., 0.);
+    for center in [far, Vec3::ZERO] {
+        assert!(matches!(
+            Compound::single_sphere(Sphere::new(center, f32::MAX), material),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+    let mut builder = Compound::builder();
+    assert!(matches!(
+        builder.add_capsule(Capsule::new(Vec3::ZERO, Vec3::Y, f32::MAX), material),
+        Err(Error::InvalidValue { .. })
+    ));
+    let mesh = MeshData::grid_mesh(3, 3, 2., 1, false)?;
+    assert!(matches!(
+        builder.add_mesh(&mesh, Transform::IDENTITY, [f32::MAX; 3], [material]),
+        Err(Error::InvalidValue { .. })
+    ));
+    builder.add_sphere(Sphere::new(Vec3::ZERO, 1.), material)?;
+    assert_eq!(builder.build()?.child_count(), 1);
+    Ok(())
+}
+
+#[test]
 fn compound_layout_includes_each_aligned_shared_blob() -> boxddd::Result<()> {
     use boxddd::shapes::validate_compound_layout;
     foundation();
@@ -509,6 +564,7 @@ fn height_field_checks_quantized_slopes_and_flat_normals() -> boxddd::Result<()>
         reason: InvalidValueReason::OutOfRange,
     };
     for (samples, scale) in [
+        ([0.; 4], Vec3::new(1e-9, 1., 1e-9)),
         ([0., 1., 0., 1.], Vec3::new(1., 1e37, 100.)),
         ([0., 1., 1., 0.], Vec3::new(1., 1.4e19, 1.)),
         ([0., 0., 1., 1.], Vec3::new(100., 1e37, 1.)),
@@ -549,6 +605,41 @@ fn hull_checks_shifted_points_and_tolerance_before_cooking() {
         Hull::from_points([Vec3::ZERO; 4], 4).unwrap_err(),
         Error::NativeFailure
     );
+}
+
+#[test]
+fn quick_hull_rejects_unrepresentable_initial_edges() {
+    foundation();
+    for extent in [1e-25, 1e-20, 1e20] {
+        let points = [
+            Vec3::ZERO,
+            Vec3::new(extent, 0., 0.),
+            Vec3::new(0., extent, 0.),
+            Vec3::new(0., 0., extent),
+        ];
+        assert!(matches!(
+            Hull::from_points(points, 4),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+    for dimension in [1e-25, f32::MAX] {
+        for hull in [
+            Hull::rock(dimension),
+            Hull::cylinder(dimension, 1., 0., 8),
+            Hull::cylinder(1., dimension, 0., 8),
+            Hull::cone(1., 1., dimension, 8),
+        ] {
+            assert!(matches!(hull, Err(Error::InvalidValue { .. })));
+        }
+    }
+}
+
+#[test]
+fn minimum_box_half_width_recovers_a_zero_scale_axis() -> boxddd::Result<()> {
+    foundation();
+    let scaled = BoxHull::scale_box([1.; 3], Transform::IDENTITY, [0., 1., 1.], 0.1)?;
+    assert_eq!(scaled.half_widths, Vec3::new(0.1, 1., 1.));
+    Ok(())
 }
 
 #[test]

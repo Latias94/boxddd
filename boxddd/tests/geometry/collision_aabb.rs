@@ -98,17 +98,19 @@ fn height_field_queries_use_local_coordinates_and_quantized_triangles() -> boxdd
         .hit
     );
     let bounds = compute_height_field_aabb(&field, Transform::IDENTITY)?;
-    assert_eq!(bounds.lower_bound.y, 0.0);
+    assert!(bounds.lower_bound.y < 0.0);
     let narrow = Aabb {
         lower_bound: Vec3::new(0.0, -512.0 / 65535.0, 0.0),
         upper_bound: Vec3::new(2.0, -0.001, 2.0),
     };
     let triangles = field.query_triangles(narrow)?;
     assert_eq!(triangles.len(), 8);
-    assert!(
-        triangles
-            .iter()
-            .all(|t| t.a.y < bounds.lower_bound.y && t.a.y >= narrow.lower_bound.y)
-    );
+    for vertex in triangles
+        .iter()
+        .flat_map(|triangle| [triangle.a, triangle.b, triangle.c])
+    {
+        assert_eq!(vertex.y, bounds.lower_bound.y);
+        assert!(vertex.y >= narrow.lower_bound.y && vertex.y <= bounds.upper_bound.y);
+    }
     Ok(())
 }

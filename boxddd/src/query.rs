@@ -239,6 +239,17 @@ impl MoverPlane {
 }
 
 impl World {
+    fn validate_world_query_origin(&self, origin: Pos) -> Result<Pos> {
+        let origin = origin.validate()?;
+        let bounds = self.bounds()?;
+        for corner in [bounds.lower_bound, bounds.upper_bound] {
+            let offset =
+                validation::relative_position("world.query_origin", corner.into(), origin)?;
+            validation::rotatable_vec3("world.query_origin", offset)?;
+        }
+        Ok(origin)
+    }
+
     /// Collects every broad-phase candidate whose bounds overlap the world-space `aabb`.
     ///
     /// Results are copied into owned values in Box3D traversal order, which is unspecified. See
@@ -562,8 +573,9 @@ impl World {
         validation::ray_max_fraction("world.cast_ray.max_fraction", 1.0)?;
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let result = (move || {
-            let origin = origin.into().validate()?;
-            let translation = translation.into().validate()?;
+            let origin = self.validate_world_query_origin(origin.into())?;
+            let translation =
+                validation::rotatable_vec3("world.cast_ray.translation", translation.into())?;
             let mut ctx = CastContext {
                 world: self,
                 min_fraction: 1.0,
@@ -606,8 +618,9 @@ impl World {
     ) -> Result<Option<RayClosestHit>> {
         callback_state::check_not_in_callback()?;
         validation::ray_max_fraction("world.cast_ray.max_fraction", 1.0)?;
-        let origin = origin.into().validate()?;
-        let translation = translation.into().validate()?;
+        let origin = self.validate_world_query_origin(origin.into())?;
+        let translation =
+            validation::rotatable_vec3("world.cast_ray.translation", translation.into())?;
         let _call = self.enter_world_call()?;
         let raw = unsafe {
             ffi::b3World_CastRayClosest(
@@ -659,16 +672,10 @@ impl World {
         filter: QueryFilter,
     ) -> Result<Vec<RayHit>> {
         let mut out = Vec::new();
-        self.visit_cast_shape_filtered(
-            origin,
-            input,
-            filter,
-            |hit| {
-                out.push(hit);
-                1.0
-            },
-            true,
-        )?;
+        self.visit_cast_shape_static(origin, input, filter, |hit| {
+            out.push(hit);
+            1.0
+        })?;
         Ok(out)
     }
 
@@ -715,6 +722,22 @@ impl World {
     {
         self.visit_cast_shape_filtered(origin, input, filter, visitor, false)
     }
+
+    /// Visits shape hits in the static broad-phase tree only.
+    /// Input and callback rules match [`Self::visit_cast_shape`].
+    pub fn visit_cast_shape_static<F>(
+        &self,
+        origin: impl Into<Pos>,
+        input: ShapeCastInput,
+        filter: QueryFilter,
+        visitor: F,
+    ) -> Result<TreeStats>
+    where
+        F: FnMut(RayHit) -> f32,
+    {
+        self.visit_cast_shape_filtered(origin, input, filter, visitor, true)
+    }
+
     fn visit_cast_shape_filtered<F>(
         &self,
         origin: impl Into<Pos>,
@@ -735,8 +758,12 @@ impl World {
         }
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let result = (move || {
-            let origin = origin.into().validate()?;
+            let origin = self.validate_world_query_origin(origin.into())?;
             let input = input.validate()?;
+            validation::rotatable_vec3("world.cast_shape.translation", input.translation)?;
+            for &point in input.proxy.points() {
+                validation::rotatable_vec3("world.cast_shape.point", point)?;
+            }
             let raw_input = input.raw();
             let mut ctx = CastContext {
                 world: self,
@@ -783,8 +810,9 @@ impl World {
         filter: QueryFilter,
     ) -> Result<f32> {
         callback_state::check_not_in_callback()?;
-        let origin = origin.into().validate()?;
-        let translation = translation.into().validate()?;
+        let origin = self.validate_world_query_origin(origin.into())?;
+        let translation =
+            validation::rotatable_vec3("world.cast_mover.translation", translation.into())?;
         mover.validate()?;
         let _call = self.enter_world_call()?;
         Ok(unsafe {

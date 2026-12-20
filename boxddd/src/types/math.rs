@@ -139,6 +139,18 @@ impl Vec3 {
         Self { x, y, z }
     }
 
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+
+    pub(crate) fn minus(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
+    }
+
+    pub(crate) fn scaled(self, factor: f32) -> Self {
+        Self::new(self.x * factor, self.y * factor, self.z * factor)
+    }
+
     /// Converts a raw Box3D vector into the Rust value type.
     #[inline]
     pub const fn from_raw(raw: ffi::b3Vec3) -> Self {
@@ -356,12 +368,12 @@ fn validate_rotation_matrix(matrix: Matrix3) -> Result<Matrix3> {
 }
 
 #[inline]
-fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+pub(crate) fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
 #[inline]
-fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(
         a.y * b.z - a.z * b.y,
         a.z * b.x - a.x * b.z,
@@ -516,21 +528,10 @@ impl Transform {
 
     /// Box3D's b3InvTransformPoint using the conjugate quaternion rotation.
     pub(crate) fn inverse_point(self, point: Vec3) -> Vec3 {
-        fn cross(a: Vec3, b: Vec3) -> Vec3 {
-            Vec3::new(
-                a.y * b.z - a.z * b.y,
-                a.z * b.x - a.x * b.z,
-                a.x * b.y - a.y * b.x,
-            )
-        }
-        let v = Vec3::new(point.x - self.p.x, point.y - self.p.y, point.z - self.p.z);
-        let q = self.q;
-        let c = cross(q.v, v);
-        let t = cross(
-            q.v,
-            Vec3::new(c.x - q.s * v.x, c.y - q.s * v.y, c.z - q.s * v.z),
-        );
-        Vec3::new(v.x + 2.0 * t.x, v.y + 2.0 * t.y, v.z + 2.0 * t.z)
+        let delta = point.minus(self.p);
+        let axis = self.q.v;
+        let inner = vec3_cross(axis, delta).minus(delta.scaled(self.q.s));
+        delta.plus(vec3_cross(axis, inner).scaled(2.0))
     }
 
     /// Returns whether this transform is valid according to Box3D.

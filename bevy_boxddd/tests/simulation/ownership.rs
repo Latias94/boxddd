@@ -289,6 +289,57 @@ fn failed_child_body_never_attaches_its_collider_to_the_parent() {
 }
 
 #[test]
+fn failed_shape_removal_retries_once_per_tick_until_mass_recovers() {
+    let mut app = physics_app(Default::default());
+    let body = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let [remaining, removed] = std::array::from_fn(|_| {
+        app.world_mut()
+            .spawn((ChildOf(body), Collider::sphere(1.0)))
+            .id()
+    });
+    run_fixed_frames(&mut app, 2);
+    let remaining_id = app.world().get::<BoxdddShape>(remaining).unwrap().id();
+    let removed_id = app.world().get::<BoxdddShape>(removed).unwrap().id();
+    let set_density = |app: &mut App, density| {
+        app.world_mut()
+            .non_send_mut::<BoxdddPhysicsContext>()
+            .world_mut()
+            .unwrap()
+            .set_shape_density(remaining_id, density, false)
+            .unwrap();
+    };
+    set_density(&mut app, f32::MAX);
+    app.world_mut().entity_mut(removed).remove::<Collider>();
+    for tick in 1..=5 {
+        app.update();
+        assert_eq!(physics_world(&app).contains_shape(removed_id), Ok(true));
+        let failures = app
+            .world_mut()
+            .resource_mut::<Messages<BoxdddErrorMessage>>()
+            .drain()
+            .filter(|message| {
+                message.operation == BoxdddOperation::DestroyShape
+                    && message.entity == Some(removed)
+            })
+            .count();
+        assert_eq!(failures, 1, "unexpected removal attempts on tick {tick}");
+    }
+
+    set_density(&mut app, 1.0);
+    for _ in 0..3 {
+        app.update();
+        assert_eq!(physics_world(&app).contains_shape(removed_id), Ok(false));
+        assert_eq!(physics_world(&app).contains_shape(remaining_id), Ok(true));
+        assert!(app.world().get::<BoxdddShape>(removed).is_none());
+        assert!(
+            app.world()
+                .resource::<Messages<BoxdddErrorMessage>>()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn direct_destruction_reconciles_attachments_cascades_and_pending_removals() {
     let (mut app, body, shape, joint) = scene();
     let (b, s, j) = handles(&app, body, shape, joint);

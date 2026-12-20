@@ -3,7 +3,7 @@ use super::{layout, validate_mesh_scale};
 use crate::core::foundation::OrdinaryLease;
 use crate::core::{callback_state, validation};
 use crate::error::{Error, InvalidValueReason, Result};
-use crate::types::{Aabb, Transform, Vec3};
+use crate::types::{Aabb, Transform, Vec3, vec3_cross, vec3_dot};
 use boxddd_sys::ffi;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -32,16 +32,46 @@ impl HullInner {
     }
 }
 
-fn validate_hull_tolerance(points: &[Vec3]) -> Result<()> {
-    let origin = points[0];
-    let mut max_abs = Vec3::ZERO;
-    for point in points {
-        let shifted = Vec3::new(point.x - origin.x, point.y - origin.y, point.z - origin.z);
-        validation::vec3("hull.points", shifted)?;
-        max_abs.x = max_abs.x.max(shifted.x.abs());
-        max_abs.y = max_abs.y.max(shifted.y.abs());
-        max_abs.z = max_abs.z.max(shifted.z.abs());
+fn validate_initial_edge(context: &'static str, edge: Vec3) -> Result<()> {
+    let squared = vec3_dot(edge, edge);
+    if squared > 0.0 && squared.is_finite() && squared.recip().is_finite() {
+        Ok(())
+    } else {
+        Err(validation::invalid(context, InvalidValueReason::OutOfRange))
     }
+}
+
+fn validate_hull_dimension(context: &'static str, value: f32) -> Result<()> {
+    validation::finite(context, value)?;
+    if !(1e-18..=f32::MAX / 32.0).contains(&value) {
+        return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
+    }
+    validate_initial_edge(context, Vec3::new(2.0 * value, 0.0, 0.0))
+}
+
+fn validate_quick_hull(points: &[Vec3]) -> Result<()> {
+    let origin = points[0];
+    let mut minima = [Vec3::ZERO; 3];
+    let mut maxima = [Vec3::ZERO; 3];
+    let components = |point: Vec3| [point.x, point.y, point.z];
+    for point in points {
+        let shifted = point.minus(origin);
+        validation::vec3("hull.points", shifted)?;
+        for (axis, value) in components(shifted).into_iter().enumerate() {
+            if value < components(minima[axis])[axis] {
+                minima[axis] = shifted;
+            } else if value > components(maxima[axis])[axis] {
+                maxima[axis] = shifted;
+            }
+        }
+    }
+    let lower = Vec3::new(minima[0].x, minima[1].y, minima[2].z);
+    let upper = Vec3::new(maxima[0].x, maxima[1].y, maxima[2].z);
+    let max_abs = Vec3::new(
+        upper.x.max(-lower.x),
+        upper.y.max(-lower.y),
+        upper.z.max(-lower.z),
+    );
     let max_sum = max_abs.x + max_abs.y + max_abs.z;
     let max_coord = max_abs.x.max(max_abs.y).max(max_abs.z);
     let max_distance = (3.0_f32.sqrt() * max_coord).min(max_sum);
@@ -66,6 +96,16 @@ fn validate_hull_tolerance(points: &[Vec3]) -> Result<()> {
             InvalidValueReason::OutOfRange,
         ));
     }
+    let spans = components(upper.minus(lower));
+    let mut longest = 0;
+    for axis in [1, 2] {
+        if spans[axis] > spans[longest] {
+            longest = axis;
+        }
+    }
+    if spans[longest] > 2.0 * tolerance {
+        validate_initial_edge("hull.points", maxima[longest].minus(minima[longest]))?;
+    }
     Ok(())
 }
 
@@ -82,7 +122,7 @@ impl Hull {
                 InvalidValueReason::OutOfRange,
             ));
         }
-        validate_hull_tolerance(points)?;
+        validate_quick_hull(points)?;
         Self::from_native(|| unsafe {
             ffi::b3CreateHull(points.as_ptr().cast(), point_count, max_vertex_count)
         })
@@ -91,8 +131,8 @@ impl Hull {
     /// Creates a cylinder hull.
     pub fn cylinder(height: f32, radius: f32, y_offset: f32, sides: i32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        validation::positive("hull.cylinder.height", height)?;
-        validation::positive("hull.cylinder.radius", radius)?;
+        validate_hull_dimension("hull.cylinder.height", height)?;
+        validate_hull_dimension("hull.cylinder.radius", radius)?;
         validation::finite("hull.cylinder.y_offset", y_offset)?;
         if !(3..=32).contains(&sides) {
             return Err(validation::invalid(
@@ -106,9 +146,9 @@ impl Hull {
     /// Creates a cone or truncated cone hull.
     pub fn cone(height: f32, radius1: f32, radius2: f32, slices: i32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        validation::positive("hull.cone.height", height)?;
-        validation::positive("hull.cone.radius1", radius1)?;
-        validation::positive("hull.cone.radius2", radius2)?;
+        validate_hull_dimension("hull.cone.height", height)?;
+        validate_hull_dimension("hull.cone.radius1", radius1)?;
+        validate_hull_dimension("hull.cone.radius2", radius2)?;
         if !(4..=32).contains(&slices) {
             return Err(validation::invalid(
                 "hull.cone.slices",
@@ -138,18 +178,20 @@ impl Hull {
             ));
         }
         let count = 2 * sides;
-        let hull = Self::from_native(|| {
-            let mut points = [Vec3::ZERO; 64];
+        let mut points = [Vec3::ZERO; 64];
+        let points = &mut points[..count as usize];
+        {
+            let _call = crate::Foundation::enter_transient_call()?;
             let step = std::f32::consts::TAU / sides as f32;
             let mut angle = 0.0;
-            for pair in points[..count as usize].as_chunks_mut::<2>().0 {
+            for pair in points.as_chunks_mut::<2>().0 {
                 let cs = unsafe { ffi::b3ComputeCosSin(angle) };
                 pair[0] = Vec3::new(bottom * cs.cosine, offset, bottom * cs.sine);
                 pair[1] = Vec3::new(top * cs.cosine, cap, top * cs.sine);
                 angle += step;
             }
-            unsafe { ffi::b3CreateHull(points.as_ptr().cast(), count, count) }
-        })?;
+        }
+        let hull = Self::from_points(points, count)?;
         let data = hull.as_hull_data();
         if data.vertexCount != count || data.edgeCount != 6 * sides || data.faceCount != sides + 2 {
             return Err(Error::NativeFailure);
@@ -160,7 +202,7 @@ impl Hull {
     /// Creates an irregular rock-like convex hull.
     pub fn rock(radius: f32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        validation::positive("hull.rock.radius", radius)?;
+        validate_hull_dimension("hull.rock.radius", radius)?;
         Self::from_native(|| unsafe { ffi::b3CreateRock(radius) })
     }
 
@@ -283,15 +325,23 @@ pub(crate) fn validate_transformed_hull(
         let b = transformed[edges[edge.twin as usize].origin as usize];
         if reflected { (b, a) } else { (a, b) }
     };
-    for face in faces {
+    let mut planes = [(Vec3::ZERO, 0.0); ffi::B3_MAX_HULL_FACES as usize];
+    let mut volume = 0.0;
+    let mut moment = Vec3::ZERO;
+    let reference = transformed[0];
+    for (face, plane) in faces.iter().zip(&mut planes) {
         let mut index = face.edge;
         let origin = endpoints(&edges[index as usize]).0;
-        let local = |p: Vec3| Vec3::new(p.x - origin.x, p.y - origin.y, p.z - origin.z);
+        let first = origin.minus(reference);
+        let mut count = 0;
+        let mut centroid = Vec3::ZERO;
         let mut n = Vec3::ZERO;
         loop {
             let edge = &edges[index as usize];
-            let (a, b) = endpoints(edge);
-            let (a, b) = (local(a), local(b));
+            let (start, end) = endpoints(edge);
+            let (a, b) = (start.minus(origin), end.minus(origin));
+            centroid = centroid.plus(a);
+            count += 1;
             n.x += (a.y - b.y) * (a.z + b.z);
             n.y += (a.z - b.z) * (a.x + b.x);
             n.z += (a.x - b.x) * (a.y + b.y);
@@ -303,8 +353,25 @@ pub(crate) fn validate_transformed_hull(
             if index == face.edge {
                 break;
             }
+            if count > 1 {
+                let second = start.minus(reference);
+                let third = end.minus(reference);
+                let determinant = vec3_dot(first, vec3_cross(second, third));
+                volume += determinant;
+                moment = moment.plus(first.plus(second.plus(third)).scaled(determinant));
+            }
         }
-        validation::positive("hull.face_area", (n.x * n.x + n.y * n.y + n.z * n.z).sqrt())?;
+        let area = vec3_dot(n, n).sqrt();
+        validation::positive("hull.face_area", area)?;
+        let normal = n.scaled(area.recip());
+        let centroid = centroid.scaled(1.0 / count as f32).plus(origin);
+        *plane = (normal, vec3_dot(normal, centroid));
+    }
+    validation::positive("hull.volume", volume)?;
+    let center = moment.scaled(0.25 / volume).plus(reference);
+    validation::vec3("hull.center", center)?;
+    for &(normal, offset) in &planes[..faces.len()] {
+        validation::positive("hull.center_separation", offset - vec3_dot(normal, center))?;
     }
     Ok(())
 }

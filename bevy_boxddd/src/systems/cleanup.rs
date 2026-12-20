@@ -9,13 +9,33 @@ pub(crate) struct PendingRemovals {
     joints: Vec<(Entity, JointId)>,
 }
 
+impl PendingRemovals {
+    fn push_body(&mut self, entity: Entity, id: BodyId) {
+        push_unique(&mut self.bodies, (entity, id));
+    }
+
+    fn push_shape(&mut self, entity: Entity, id: ShapeId) {
+        push_unique(&mut self.shapes, (entity, id));
+    }
+
+    fn push_joint(&mut self, entity: Entity, id: JointId) {
+        push_unique(&mut self.joints, (entity, id));
+    }
+}
+
+fn push_unique<Id: PartialEq>(queue: &mut Vec<(Entity, Id)>, pair: (Entity, Id)) {
+    if !queue.contains(&pair) {
+        queue.push(pair);
+    }
+}
+
 pub(crate) fn queue_body(
     event: On<Remove<RigidBody>>,
     handles: Query<&BoxdddBody, Allow<Disabled>>,
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(body) = handles.get(event.entity) {
-        pending.bodies.push((event.entity, body.id()));
+        pending.push_body(event.entity, body.id());
     }
 }
 
@@ -27,7 +47,7 @@ pub(crate) fn queue_shape(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(shape) = handles.get(event.entity) {
-        pending.shapes.push((event.entity, shape.id()));
+        pending.push_shape(event.entity, shape.id());
     }
 }
 
@@ -37,7 +57,7 @@ pub(crate) fn queue_joint(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(joint) = handles.get(event.entity) {
-        pending.joints.push((event.entity, joint.id()));
+        pending.push_joint(event.entity, joint.id());
     }
 }
 
@@ -49,7 +69,7 @@ pub(crate) fn discard_body(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(handle) = handles.get(event.entity) {
-        pending.bodies.push((event.entity, handle.id()));
+        pending.push_body(event.entity, handle.id());
     }
 }
 
@@ -59,7 +79,7 @@ pub(crate) fn discard_shape(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(handle) = handles.get(event.entity) {
-        pending.shapes.push((event.entity, handle.id()));
+        pending.push_shape(event.entity, handle.id());
     }
 }
 
@@ -69,7 +89,7 @@ pub(crate) fn discard_joint(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(handle) = handles.get(event.entity) {
-        pending.joints.push((event.entity, handle.id()));
+        pending.push_joint(event.entity, handle.id());
     }
 }
 
@@ -146,7 +166,7 @@ pub(crate) fn reconcile_stale_handles(
         if world.contains_body(id) == Ok(false) {
             dead_bodies.push(id);
         } else if declaration.is_err() {
-            pending.bodies.push((entity, id));
+            pending.push_body(entity, id);
         } else {
             restored_bodies.push((entity, id));
         }
@@ -168,7 +188,7 @@ pub(crate) fn reconcile_stale_handles(
         if world.contains_shape(id) == Ok(false) {
             dead_shapes.push(id);
         } else if declaration.is_err() {
-            pending.shapes.push((entity, id));
+            pending.push_shape(entity, id);
         } else {
             commands.entity(entity).insert(BoxdddShape(id));
         }
@@ -186,7 +206,7 @@ pub(crate) fn reconcile_stale_handles(
         if world.contains_joint(id) == Ok(false) {
             dead_joints.push(id);
         } else if declaration.is_err() {
-            pending.joints.push((entity, id));
+            pending.push_joint(entity, id);
         } else {
             commands.entity(entity).insert(BoxdddJoint(id));
         }
@@ -276,7 +296,7 @@ pub(crate) fn cleanup_removed_colliders(
         if !resolve_collider_body(has_own_rigid_body, own_body, parent, &context.registry)
             .is_ok_and(|body| context.registry.matches_shape(shape.id(), body, descriptor))
         {
-            pending.shapes.push((entity, shape.id()));
+            pending.push_shape(entity, shape.id());
         }
     }
     pending.shapes.retain(|&(entity, id)| {
@@ -337,7 +357,7 @@ pub(crate) fn cleanup_removed_joints(
         if !resolve_joint_bodies(target, &context.registry)
             .is_ok_and(|endpoints| context.registry.matches_joint(id.id(), endpoints, *joint))
         {
-            pending.joints.push((entity, id.id()));
+            pending.push_joint(entity, id.id());
         }
     }
     pending.joints.retain(|&(entity, id)| {

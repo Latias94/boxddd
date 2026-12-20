@@ -43,7 +43,7 @@ fn validate_scale(rows: i32, cols: i32, scale: Vec3) -> Result<(f32, f32)> {
     let (min_z, sz) = steps(rows, scale.z)?;
     let min_area = min_x * min_z;
     let max_area = sx * sz;
-    if min_area * min_area <= 0.0 || !(max_area * max_area).is_finite() {
+    if min_area * min_area <= 1000.0 * f32::MIN_POSITIVE || !(max_area * max_area).is_finite() {
         return Err(invalid_scale());
     }
     Ok((sx, sz))
@@ -102,15 +102,10 @@ fn clamp_height_field_query_bounds(
     field: &ffi::b3HeightFieldData,
 ) -> Result<Option<Aabb>> {
     let b = Aabb::from_raw(field.aabb).validate()?;
-    // Native bounds use the input samples, but b3QueryHeightField tests
-    // decompressed triangles. Leave room for truncation and f32 rounding.
-    let margin = field.scale.y
-        * (field.heightScale
-            + 4.0 * f32::EPSILON * field.minHeight.abs().max(field.maxHeight.abs()));
     if a.upper_bound.x < b.lower_bound.x
         || a.lower_bound.x > b.upper_bound.x
-        || a.upper_bound.y < b.lower_bound.y - margin
-        || a.lower_bound.y > b.upper_bound.y + margin
+        || a.upper_bound.y < b.lower_bound.y
+        || a.lower_bound.y > b.upper_bound.y
         || a.upper_bound.z < b.lower_bound.z
         || a.lower_bound.z > b.upper_bound.z
     {
@@ -573,8 +568,7 @@ impl<'a> ShapeHeightField<'a> {
     }
 
     #[inline]
-    /// Returns local bounds before height quantization. See
-    /// [`crate::collision::compute_height_field_aabb`] for the quantization margin.
+    /// Returns local bounds covering both clamped samples and decompressed heights.
     pub const fn aabb(&self) -> Aabb {
         Aabb::from_raw(self.raw.aabb)
     }

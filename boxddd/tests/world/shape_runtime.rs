@@ -394,7 +394,7 @@ fn tiny_height_field_overlaps_clip_to_the_only_cell() -> boxddd::Result<()> {
     let f = foundation();
     let mut world = f.create_world(f.world_def())?;
     let body = world.create_body(f.body_def())?;
-    let field = HeightField::grid(2, 2, [1e-20, 1., 1.], false)?;
+    let field = HeightField::grid(2, 2, [1e-17, 1., 1.], false)?;
     let shape = world.create_height_field_shape(body, &f.shape_def(), field)?;
     let proxy = ShapeProxy::sphere(0.25)?;
     let filter = QueryFilter::default();
@@ -638,6 +638,55 @@ fn body_queries_reject_unrepresentable_relative_transforms() -> boxddd::Result<(
             .shape_cast_ray(shape, [-2., 0., 0.], [4., 0., 0.])?
             .is_some()
     );
+    Ok(())
+}
+
+#[test]
+fn world_casts_reject_overflow_before_visiting_rotated_shapes() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat, QueryFilter, ShapeCastInput, ShapeProxy, Vec3};
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(
+        foundation
+            .body_def_builder()
+            .body_type(BodyType::Static)
+            .rotation(Quat::new(Vec3::Z, 0.))
+            .build(),
+    )?;
+    world.create_sphere_shape(body, &foundation.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+    let filter = QueryFilter::default();
+    let huge = Vec3::new(f32::MAX, 0., 0.);
+    for (origin, translation) in [
+        (Pos::ZERO, huge),
+        (Pos::from(huge), Vec3::X),
+        #[cfg(feature = "double-precision")]
+        (Pos::new(1e39, 0., 0.), Vec3::X),
+    ] {
+        let cast = ShapeCastInput::new(ShapeProxy::sphere(0.25)?, translation)?;
+        let mut hits = Vec::new();
+        for result in [
+            world.cast_ray_into(origin, translation, filter, &mut hits),
+            world.cast_shape_into(origin, cast.clone(), filter, &mut hits),
+            world.visit_cast_ray(origin, translation, filter, |_| panic!()),
+            world.visit_cast_ray_static(origin, translation, filter, |_| panic!()),
+            world.visit_cast_shape(origin, cast.clone(), filter, |_| panic!()),
+            world.visit_cast_shape_static(origin, cast.clone(), filter, |_| panic!()),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidValue { .. })));
+        }
+        for result in [
+            world.cast_ray(origin, translation, filter),
+            world.cast_ray_static(origin, translation, filter),
+            world.cast_shape(origin, cast.clone(), filter),
+            world.cast_shape_static(origin, cast, filter),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidValue { .. })));
+        }
+        assert!(matches!(
+            world.cast_ray_closest(origin, translation, filter),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
     Ok(())
 }
 

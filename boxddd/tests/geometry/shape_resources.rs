@@ -646,6 +646,19 @@ fn height_field_filters_siblings_and_includes_outer_grid_touches() -> boxddd::Re
 mod height_field;
 
 #[test]
+fn scaled_grid_ray_reaches_the_decompressed_surface() -> boxddd::Result<()> {
+    use boxddd::{RayCastInput, ray_cast_height_field};
+    foundation();
+    let field = HeightField::grid(2, 2, [1., 100., 1.], false)?;
+    let ray = RayCastInput::new([0.25, 1., 0.25], [0., -2., 0.])?;
+    let hit = ray_cast_height_field(&field, ray)?;
+    assert!(hit.hit);
+    assert!(hit.point.y < 0.);
+    assert!((hit.point.y - (1. - 2. * hit.fraction)).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
 fn height_field_includes_internal_grid_touches() -> boxddd::Result<()> {
     foundation();
     height_field::check_internal_boundaries(|field, bounds| field.query_triangles(bounds))

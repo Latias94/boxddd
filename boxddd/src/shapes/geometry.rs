@@ -198,7 +198,7 @@ impl BoxHull {
                 position.z * scale.z,
             ),
         )?;
-        validate_positive_vec3(
+        validation::vec3(
             "box_hull.scaled_half_widths",
             Vec3::new(
                 half_widths.x * scale.x.abs(),

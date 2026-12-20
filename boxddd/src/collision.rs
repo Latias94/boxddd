@@ -498,8 +498,17 @@ pub struct TimeOfImpactInput {
     pub sweep_a: Sweep,
     /// Sweep for proxy B.
     pub sweep_b: Sweep,
-    /// Maximum sweep fraction to consider.
+    /// Maximum sweep fraction to consider, in `0.0..=1.0`.
     pub max_fraction: f32,
+}
+
+fn validate_toi_fraction(fraction: f32) -> Result<()> {
+    let context = "time_of_impact.max_fraction";
+    validation::finite(context, fraction)?;
+    if !(0.0..=1.0).contains(&fraction) {
+        return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
 }
 
 impl TimeOfImpactInput {
@@ -523,7 +532,7 @@ impl TimeOfImpactInput {
     ) -> Result<Self> {
         sweep_a.validate()?;
         sweep_b.validate()?;
-        validation::nonnegative("time_of_impact.max_fraction", max_fraction)?;
+        validate_toi_fraction(max_fraction)?;
         Ok(Self {
             proxy_a,
             proxy_b,
@@ -817,12 +826,7 @@ pub fn compute_mesh_aabb(
     }))
 }
 
-/// Computes the transformed bounds of the original clamped samples.
-///
-/// Box3D does not pad these bounds for 16-bit height quantization. Local
-/// triangle heights may fall below the samples by one quantization step
-/// (`scale.y * max(max_height - min_height, linear_slop) / 65535`) plus
-/// floating-point rounding. Generated grids and waves use the range [-256, 256].
+/// Computes transformed bounds covering both clamped samples and decompressed heights.
 pub fn compute_height_field_aabb(height_field: &HeightField, transform: Transform) -> Result<Aabb> {
     callback_state::check_not_in_callback()?;
     transform.validate()?;
@@ -894,7 +898,7 @@ pub fn time_of_impact(input: TimeOfImpactInput) -> Result<TimeOfImpactOutput> {
     callback_state::check_not_in_callback()?;
     input.sweep_a.validate()?;
     input.sweep_b.validate()?;
-    validation::nonnegative("time_of_impact.max_fraction", input.max_fraction)?;
+    validate_toi_fraction(input.max_fraction)?;
     let raw = input.raw();
     let _call = Foundation::enter_transient_call()?;
     Ok(TimeOfImpactOutput::from_raw(unsafe {
@@ -1139,7 +1143,7 @@ pub fn ray_cast_height_field(
         return Ok(CastOutput::default());
     }
     let hit = unsafe { ffi::b3RayCastHeightField(height_field.as_ptr(), &raw) };
-    ray_output(hit, scale)
+    cast_output(hit, scale)
 }
 
 /// Casts a ray against a compound.
@@ -1187,7 +1191,7 @@ pub fn shape_cast_mesh(
         data: mesh.as_ptr(),
         scale: validate_mesh_scale(scale.into())?.into_raw(),
     };
-    shape_cast(input, |input| unsafe {
+    segment_shape_cast(input, |input| unsafe {
         ffi::b3ShapeCastMesh(&raw_mesh, input)
     })
 }
@@ -1198,7 +1202,7 @@ pub fn shape_cast_height_field(
     input: ShapeCastInput,
 ) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
-    let input = input.validate()?;
+    let (input, scale) = unit_shape_cast(input)?;
     if !height_field.check_query(
         &input.proxy.points,
         input.proxy.radius,
@@ -1208,15 +1212,14 @@ pub fn shape_cast_height_field(
         return Ok(CastOutput::default());
     }
     let _call = Foundation::enter_transient_call()?;
-    Ok(CastOutput::from_raw(unsafe {
-        ffi::b3ShapeCastHeightField(height_field.as_ptr(), &input.raw())
-    }))
+    let hit = unsafe { ffi::b3ShapeCastHeightField(height_field.as_ptr(), &input.raw()) };
+    cast_output(hit, scale)
 }
 
 /// Sweeps a proxy against a compound.
 pub fn shape_cast_compound(compound: &Compound, input: ShapeCastInput) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
-    shape_cast(input, |input| unsafe {
+    segment_shape_cast(input, |input| unsafe {
         ffi::b3ShapeCastCompound(compound.as_ptr(), input)
     })
 }
@@ -1424,7 +1427,7 @@ fn ray_cast(
 ) -> Result<CastOutput> {
     let _call = Foundation::enter_transient_call()?;
     let (raw, scale) = unit_cast_ray(input)?;
-    ray_output(f(&raw), scale)
+    cast_output(f(&raw), scale)
 }
 
 pub(crate) fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> {
@@ -1436,17 +1439,20 @@ pub(crate) fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> 
 // Triangle intersections use 1.0 as their miss sentinel. Express extended
 // rays as a single segment, keeping the caller's units for reported fractions.
 pub(crate) fn normalize_ray(translation: Vec3, max_fraction: f32) -> Result<(Vec3, f32, f32)> {
+    normalize_segment("ray_cast.translation", translation, max_fraction)
+}
+
+fn normalize_segment(
+    context: &'static str,
+    translation: Vec3,
+    max_fraction: f32,
+) -> Result<(Vec3, f32, f32)> {
     if max_fraction <= 1.0 {
         return Ok((translation, max_fraction, 1.0));
     }
-    let d = Vec3::new(
-        translation.x * max_fraction,
-        translation.y * max_fraction,
-        translation.z * max_fraction,
-    );
-    validation::vec3("ray_cast.translation", d)?;
-    validation::finite("ray_cast.translation", d.x * d.x + d.y * d.y + d.z * d.z)?;
-    Ok((d, 1.0, max_fraction))
+    let delta = translation.scaled(max_fraction);
+    validation::finite(context, crate::types::vec3_dot(delta, delta))?;
+    Ok((delta, 1.0, max_fraction))
 }
 
 fn unit_cast_ray(input: RayCastInput) -> Result<(ffi::b3RayCastInput, f32)> {
@@ -1463,12 +1469,32 @@ pub(crate) fn restore_ray_fraction(fraction: f32, scale: f32) -> Result<f32> {
     Ok(fraction)
 }
 
-fn ray_output(raw: ffi::b3CastOutput, scale: f32) -> Result<CastOutput> {
+fn cast_output(raw: ffi::b3CastOutput, scale: f32) -> Result<CastOutput> {
     let mut hit = CastOutput::from_raw(raw);
     if hit.hit {
         hit.fraction = restore_ray_fraction(hit.fraction, scale)?;
     }
     Ok(hit)
+}
+
+fn unit_shape_cast(input: ShapeCastInput) -> Result<(ShapeCastInput, f32)> {
+    let mut input = input.validate()?;
+    let scale;
+    (input.translation, input.max_fraction, scale) = normalize_segment(
+        "shape_cast.translation",
+        input.translation,
+        input.max_fraction,
+    )?;
+    Ok((input, scale))
+}
+
+fn segment_shape_cast(
+    input: ShapeCastInput,
+    cast: impl FnOnce(*const ffi::b3ShapeCastInput) -> ffi::b3CastOutput,
+) -> Result<CastOutput> {
+    let (input, scale) = unit_shape_cast(input)?;
+    let _call = Foundation::enter_transient_call()?;
+    cast_output(cast(&input.raw()), scale)
 }
 
 fn shape_cast(

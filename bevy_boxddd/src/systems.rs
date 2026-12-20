@@ -644,11 +644,17 @@ pub fn sync_bevy_transforms_to_boxddd(
         let Some(entry) = registry.body_mut(entity, body.id()) else {
             continue;
         };
-        let Some(transform) = transform.filter(|_| mode == TransformSyncMode::BevyToPhysics) else {
+        if mode != TransformSyncMode::BevyToPhysics || (transform.is_none() && parent.is_none()) {
             entry.synced_pose = None;
             continue;
-        };
-        let result = authored_pose(*transform, parent, &hierarchy, &mut chain).and_then(|pose| {
+        }
+        let result = authored_pose(
+            transform.copied().unwrap_or_default(),
+            parent,
+            &hierarchy,
+            &mut chain,
+        )
+        .and_then(|pose| {
             if entry.synced_pose != Some(pose) {
                 world.set_body_transform(body.id(), pose.p, pose.q)?;
                 entry.synced_pose = Some(pose);

@@ -56,6 +56,61 @@ fn world_runtime_tuning_and_metrics_are_safe() {
 }
 
 #[test]
+fn overflowing_impulses_and_forces_leave_the_body_unchanged() -> boxddd::Result<()> {
+    use boxddd::Pos;
+    let foundation = foundation();
+    let mut world =
+        foundation.create_world(foundation.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let body = world.create_body(
+        foundation
+            .body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .build(),
+    )?;
+    world.create_sphere_shape(
+        body,
+        &foundation.shape_def_builder().density(1.).build(),
+        &Sphere::new(Vec3::ZERO, 0.5),
+    )?;
+    assert!(world.body_awake(body)?);
+    let huge = Vec3::new(f32::MAX, 0., 0.);
+    let point = Pos::from(huge);
+    for (index, result) in [
+        world.apply_linear_impulse_to_center(body, huge, true),
+        world.apply_linear_impulse_to_center(body, [1e20, 0., 0.], true),
+        world.apply_linear_impulse(body, huge, Pos::ZERO, true),
+        world.apply_linear_impulse(body, [0., 2., 0.], point, true),
+        world.apply_linear_impulse(body, Vec3::Y, point, true),
+        world.apply_angular_impulse(body, huge, true),
+        world.apply_angular_impulse(body, [2e36, 0., 0.], true),
+        world.apply_force(body, [0., 2., 0.], point, true),
+        world.apply_force_to_center(body, huge, true),
+        world.apply_torque(body, huge, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(result, Err(Error::InvalidValue { .. })),
+            "load {index}: {result:?}"
+        );
+    }
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+    assert_eq!(world.body_angular_velocity(body)?, Vec3::ZERO);
+    world.step(1. / 60., 4)?.into_result()?;
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+    assert_eq!(world.body_angular_velocity(body)?, Vec3::ZERO);
+    world.set_body_awake(body, false)?;
+    world.apply_linear_impulse_to_center(body, huge, false)?;
+    assert!(matches!(
+        world.apply_linear_impulse_to_center(body, huge, true),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(!world.body_awake(body)?);
+    Ok(())
+}
+
+#[test]
 fn body_runtime_setters_getters_and_buffers_work() {
     let foundation = foundation();
     let mut world = foundation

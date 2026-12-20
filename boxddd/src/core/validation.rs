@@ -58,6 +58,29 @@ pub(crate) fn vec3(context: &'static str, value: Vec3) -> Result<()> {
 }
 
 #[inline]
+pub(crate) fn rotatable_vec3(context: &'static str, value: Vec3) -> Result<Vec3> {
+    vec3(context, value)?;
+    if value.x.abs().max(value.y.abs()).max(value.z.abs()) > f32::MAX / 16.0 {
+        return Err(invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(value)
+}
+
+#[inline]
+pub(crate) fn relative_position(context: &'static str, point: Pos, origin: Pos) -> Result<Vec3> {
+    #[cfg(feature = "double-precision")]
+    let delta = Vec3::new(
+        (point.x - origin.x) as f32,
+        (point.y - origin.y) as f32,
+        (point.z - origin.z) as f32,
+    );
+    #[cfg(not(feature = "double-precision"))]
+    let delta = Vec3::new(point.x - origin.x, point.y - origin.y, point.z - origin.z);
+    vec3(context, delta)?;
+    Ok(delta)
+}
+
+#[inline]
 pub(crate) fn position(context: &'static str, value: Pos) -> Result<()> {
     if value.x.is_finite() && value.y.is_finite() && value.z.is_finite() {
         Ok(())

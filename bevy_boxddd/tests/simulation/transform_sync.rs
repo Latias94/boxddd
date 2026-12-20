@@ -463,6 +463,61 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
 }
 
 #[test]
+fn parented_body_without_local_transform_follows_parent() {
+    check_parented_body_without_local_transform(None, boxddd::Pos::new(5.0, 6.0, 7.0));
+}
+
+#[test]
+fn parented_body_without_local_transform_stays_put_when_sync_is_disabled() {
+    check_parented_body_without_local_transform(
+        Some(TransformSyncMode::None),
+        boxddd::Pos::new(1.0, 2.0, 3.0),
+    );
+}
+
+#[test]
+fn parented_body_without_local_transform_ignores_parent_in_physics_to_bevy_mode() {
+    check_parented_body_without_local_transform(
+        Some(TransformSyncMode::PhysicsToBevy),
+        boxddd::Pos::new(1.0, 2.0, 3.0),
+    );
+}
+
+fn check_parented_body_without_local_transform(
+    mode: Option<TransformSyncMode>,
+    expected: boxddd::Pos,
+) {
+    use bevy_ecs::hierarchy::ChildOf;
+
+    let mut app = physics_app(Default::default());
+    let parent = app
+        .world_mut()
+        .spawn(Transform::from_xyz(1.0, 2.0, 3.0))
+        .id();
+    let child = app
+        .world_mut()
+        .spawn((ChildOf(parent), RigidBody::Static, Collider::sphere(0.5)))
+        .id();
+    if let Some(mode) = mode {
+        app.world_mut().entity_mut(child).insert(mode);
+    }
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(child).unwrap().id();
+    assert!(app.world().get::<Transform>(child).is_none());
+    assert_eq!(
+        physics_world(&app).body_position(id),
+        Ok(boxddd::Pos::new(1.0, 2.0, 3.0))
+    );
+
+    app.world_mut()
+        .entity_mut(parent)
+        .insert(Transform::from_xyz(5.0, 6.0, 7.0));
+    app.update();
+    assert_eq!(physics_world(&app).body_position(id), Ok(expected));
+    assert!(app.world().get::<Transform>(child).is_none());
+}
+
+#[test]
 fn parented_body_follows_ancestor_edits_without_transform_propagation() {
     use bevy_ecs::hierarchy::ChildOf;
     use bevy_math::Quat;
@@ -741,4 +796,35 @@ fn dirty_mass_step_rejection_does_not_accumulate_force_or_consume_impulses() {
     assert!(app.world().get::<ExternalImpulse>(entity).is_none());
     let velocity = bevy_boxddd::to_bevy_vec3(physics_world(&app).body_linear_velocity(id).unwrap());
     assert!(velocity.x > 0.0 && velocity.y > 0.0, "{velocity:?}");
+}
+
+#[test]
+fn overflowing_impulse_is_rejected_without_poisoning_velocity() {
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            PhysicsMaterial {
+                density: 1.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ExternalImpulse::at_center(Vec3::new(f32::MAX, 0.0, 0.0)));
+    run_fixed_frames(&mut app, 2);
+    assert!(app.world().get::<ExternalImpulse>(entity).is_some());
+    assert_eq!(
+        physics_world(&app).body_linear_velocity(id).unwrap(),
+        boxddd::Vec3::ZERO
+    );
 }

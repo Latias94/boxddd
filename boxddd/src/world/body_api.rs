@@ -3,7 +3,7 @@ use super::*;
 use crate::collision::{ShapeCastInput, ShapeProxy, normalize_ray, restore_ray_fraction};
 use crate::error::InvalidValueReason;
 use crate::query::{BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter};
-use crate::types::Transform;
+use crate::types::{Transform, vec3_cross, vec3_dot};
 
 const INITIAL_BODY_MOVER_PLANE_CAPACITY: usize = 4;
 const MAX_BODY_MOVER_PLANE_CAPACITY: usize = 64;
@@ -50,7 +50,7 @@ impl World {
     ) -> Result<Option<BodyToiHit>> {
         let _call = self.enter_body_call(body_id)?;
         let origin = origin.into().validate()?;
-        let translation = translation.into().validate()?;
+        let translation = validation::rotatable_vec3("body.mover.translation", translation.into())?;
         mover.validate()?;
         relative_query_transform(start, origin)?;
         relative_query_transform(end, origin)?;
@@ -364,9 +364,12 @@ impl World {
         let force = force.into().validate()?;
         let point = point.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe {
-            ffi::b3Body_ApplyForce(body_id.into_raw(), force.into_raw(), point.into_raw(), wake)
-        };
+        let raw = body_id.into_raw();
+        if receives_load(raw, wake) {
+            validate_force(raw, force)?;
+            validate_torque(raw, moment_at_point(raw, point, force)?)?;
+        }
+        unsafe { ffi::b3Body_ApplyForce(raw, force.into_raw(), point.into_raw(), wake) };
         Ok(())
     }
 
@@ -380,7 +383,11 @@ impl World {
         callback_state::check_not_in_callback()?;
         let force = force.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe { ffi::b3Body_ApplyForceToCenter(body_id.into_raw(), force.into_raw(), wake) };
+        let raw = body_id.into_raw();
+        if receives_load(raw, wake) {
+            validate_force(raw, force)?;
+        }
+        unsafe { ffi::b3Body_ApplyForceToCenter(raw, force.into_raw(), wake) };
         Ok(())
     }
 
@@ -394,7 +401,11 @@ impl World {
         callback_state::check_not_in_callback()?;
         let torque = torque.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe { ffi::b3Body_ApplyTorque(body_id.into_raw(), torque.into_raw(), wake) };
+        let raw = body_id.into_raw();
+        if receives_load(raw, wake) {
+            validate_torque(raw, torque)?;
+        }
+        unsafe { ffi::b3Body_ApplyTorque(raw, torque.into_raw(), wake) };
         Ok(())
     }
 
@@ -410,14 +421,9 @@ impl World {
         let impulse = impulse.into().validate()?;
         let point = point.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe {
-            ffi::b3Body_ApplyLinearImpulse(
-                body_id.into_raw(),
-                impulse.into_raw(),
-                point.into_raw(),
-                wake,
-            )
-        };
+        let raw = body_id.into_raw();
+        validate_linear_impulse(raw, impulse, Some(point), wake)?;
+        unsafe { ffi::b3Body_ApplyLinearImpulse(raw, impulse.into_raw(), point.into_raw(), wake) };
         Ok(())
     }
 
@@ -431,9 +437,9 @@ impl World {
         callback_state::check_not_in_callback()?;
         let impulse = impulse.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe {
-            ffi::b3Body_ApplyLinearImpulseToCenter(body_id.into_raw(), impulse.into_raw(), wake)
-        };
+        let raw = body_id.into_raw();
+        validate_linear_impulse(raw, impulse, None, wake)?;
+        unsafe { ffi::b3Body_ApplyLinearImpulseToCenter(raw, impulse.into_raw(), wake) };
         Ok(())
     }
 
@@ -447,7 +453,11 @@ impl World {
         callback_state::check_not_in_callback()?;
         let impulse = impulse.into().validate()?;
         let _call = self.enter_body_call(body_id)?;
-        unsafe { ffi::b3Body_ApplyAngularImpulse(body_id.into_raw(), impulse.into_raw(), wake) };
+        let raw = body_id.into_raw();
+        if receives_load(raw, wake) {
+            validate_angular_impulse(raw, impulse)?;
+        }
+        unsafe { ffi::b3Body_ApplyAngularImpulse(raw, impulse.into_raw(), wake) };
         Ok(())
     }
 
@@ -1061,28 +1071,113 @@ impl World {
     }
 }
 
+fn receives_load(body: ffi::b3BodyId, wake: bool) -> bool {
+    unsafe {
+        ffi::b3Body_IsAwake(body)
+            || (wake
+                && ffi::b3Body_IsEnabled(body)
+                && ffi::b3Body_GetType(body) == BodyType::Dynamic.into_raw())
+    }
+}
+
+fn moment_at_point(body: ffi::b3BodyId, point: Pos, load: Vec3) -> Result<Vec3> {
+    let center = Pos::from_raw(unsafe { ffi::b3Body_GetWorldCenter(body) });
+    let arm = validation::relative_position("body.lever_arm", point, center)?;
+    let moment = vec3_cross(arm, load);
+    validation::vec3("body.moment", moment)?;
+    Ok(moment)
+}
+
+fn multiply_matrix(matrix: Matrix3, vector: Vec3) -> Vec3 {
+    matrix
+        .cx
+        .scaled(vector.x)
+        .plus(matrix.cy.scaled(vector.y))
+        .plus(matrix.cz.scaled(vector.z))
+}
+
+fn inverse_inertia_world(body: ffi::b3BodyId, moment: Vec3) -> Vec3 {
+    let inverse = Matrix3::from_raw(unsafe { ffi::b3Body_GetWorldInverseRotationalInertia(body) });
+    multiply_matrix(inverse, moment)
+}
+
+fn validate_force(body: ffi::b3BodyId, force: Vec3) -> Result<()> {
+    let inverse_mass = unsafe { ffi::b3Body_GetInverseMass(body) };
+    validation::vec3("body.linear_acceleration", force.scaled(inverse_mass))
+}
+
+fn validate_torque(body: ffi::b3BodyId, torque: Vec3) -> Result<()> {
+    validation::vec3(
+        "body.angular_acceleration",
+        inverse_inertia_world(body, torque),
+    )
+}
+
+fn validate_angular_delta(body: ffi::b3BodyId, delta: Vec3) -> Result<()> {
+    validation::vec3("body.angular_velocity_delta", delta)?;
+    let velocity = Vec3::from_raw(unsafe { ffi::b3Body_GetAngularVelocity(body) });
+    validation::vec3("body.angular_velocity", velocity.plus(delta))
+}
+
+fn validate_linear_impulse(
+    body: ffi::b3BodyId,
+    impulse: Vec3,
+    point: Option<Pos>,
+    wake: bool,
+) -> Result<()> {
+    if !receives_load(body, wake) {
+        return Ok(());
+    }
+    let inverse_mass = unsafe { ffi::b3Body_GetInverseMass(body) };
+    let velocity = Vec3::from_raw(unsafe { ffi::b3Body_GetLinearVelocity(body) });
+    let next = velocity.plus(impulse.scaled(inverse_mass));
+    validation::vec3("body.linear_velocity", next)?;
+    validation::finite("body.linear_speed_squared", vec3_dot(next, next))?;
+    if let Some(point) = point {
+        let moment = moment_at_point(body, point, impulse)?;
+        validate_angular_delta(body, inverse_inertia_world(body, moment))?;
+    }
+    Ok(())
+}
+
+fn validate_angular_impulse(body: ffi::b3BodyId, impulse: Vec3) -> Result<()> {
+    validation::rotatable_vec3("body.angular_impulse", impulse)?;
+    if unsafe { ffi::b3Body_IsFixedRotation(body) } {
+        return Ok(());
+    }
+    let inertia = Matrix3::from_raw(unsafe { ffi::b3Body_GetLocalRotationalInertia(body) });
+    let cofactor = vec3_cross(inertia.cy, inertia.cz);
+    let determinant = vec3_dot(inertia.cx, cofactor);
+    if determinant <= 1000.0 * f32::MIN_POSITIVE {
+        return Ok(());
+    }
+    let reciprocal = determinant.recip();
+    let inverse = Matrix3 {
+        cx: cofactor.scaled(reciprocal),
+        cy: vec3_cross(inertia.cz, inertia.cx).scaled(reciprocal),
+        cz: vec3_cross(inertia.cx, inertia.cy).scaled(reciprocal),
+    };
+    let local = Vec3::from_raw(unsafe { ffi::b3Body_GetLocalVector(body, impulse.into_raw()) });
+    let delta =
+        validation::rotatable_vec3("body.local_angular_delta", multiply_matrix(inverse, local))?;
+    let world_delta = Vec3::from_raw(unsafe { ffi::b3Body_GetWorldVector(body, delta.into_raw()) });
+    validate_angular_delta(body, world_delta)
+}
+
 #[inline]
 fn relative_query_transform(transform: WorldTransform, origin: Pos) -> Result<Transform> {
     validation::position("body.query_transform.position", transform.p)?;
     validation::quaternion("body.query_transform.rotation", transform.q)?;
-    let position = transform.p;
-    #[cfg(feature = "double-precision")]
-    let delta = Vec3::new(
-        (position.x - origin.x) as f32,
-        (position.y - origin.y) as f32,
-        (position.z - origin.z) as f32,
-    );
-    #[cfg(not(feature = "double-precision"))]
-    let delta = Vec3::new(
-        position.x - origin.x,
-        position.y - origin.y,
-        position.z - origin.z,
-    );
-    validation::vec3("body.query_transform.relative_position", delta)?;
+    let delta = validation::relative_position(
+        "body.query_transform.relative_position",
+        transform.p,
+        origin,
+    )?;
     Ok(Transform::new(delta, transform.q))
 }
 
 fn local_translation(rotation: Quat, translation: Vec3) -> Result<Vec3> {
+    validation::rotatable_vec3("body.query_transform.translation", translation)?;
     let local = Transform::new(Vec3::ZERO, rotation).inverse_point(translation);
     validation::vec3("body.query_transform.local_translation", local)?;
     Ok(local)
