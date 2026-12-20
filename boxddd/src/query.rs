@@ -513,7 +513,8 @@ impl World {
     /// The callback follows Box3D ray-cast semantics: return `-1.0` to ignore
     /// the hit and continue, `0.0` to terminate, the hit fraction to clip the
     /// ray for closest-hit behavior, or `1.0` to continue without clipping.
-    /// Non-finite returns are treated as termination.
+    /// A later return cannot widen an earlier clip, even across broad-phase trees.
+    /// Non-finite returns terminate the cast. Fractions above `1.0` are invalid.
     ///
     /// Box3D may visit shapes in any order. The visitor is synchronous and is
     /// never retained. Safe APIs called from it return [`Error::InCallback`].
@@ -565,6 +566,7 @@ impl World {
             let translation = translation.into().validate()?;
             let mut ctx = CastContext {
                 world: self,
+                min_fraction: 1.0,
                 visitor,
                 state: LocalCallbackState::new(),
             };
@@ -738,6 +740,7 @@ impl World {
             let raw_input = input.raw();
             let mut ctx = CastContext {
                 world: self,
+                min_fraction: 1.0,
                 visitor,
                 state: LocalCallbackState::new(),
             };
@@ -920,6 +923,7 @@ where
 
 struct CastContext<'a, F> {
     world: &'a World,
+    min_fraction: f32,
     visitor: F,
     state: LocalCallbackState,
 }
@@ -940,6 +944,7 @@ where
     let ctx = unsafe { &mut *context.cast::<CastContext<'_, F>>() };
     let CastContext {
         world,
+        min_fraction,
         visitor,
         state,
     } = ctx;
@@ -962,11 +967,21 @@ where
             child_index,
         };
         let next_fraction = visitor(hit);
-        if next_fraction.is_finite() {
-            next_fraction
+        if !next_fraction.is_finite() || next_fraction == 0.0 {
+            *min_fraction = 0.0;
+        } else if next_fraction < 0.0 {
+            return -1.0;
+        } else if next_fraction > 1.0 {
+            pending_error = Some(validation::invalid(
+                "world.cast.clip_fraction",
+                crate::error::InvalidValueReason::OutOfRange,
+            ));
+            return 0.0;
         } else {
-            0.0
+            // Box3D carries the last callback value into the next tree.
+            *min_fraction = min_fraction.min(next_fraction);
         }
+        *min_fraction
     });
     match pending_error {
         Some(error) => state.fail(error, 0.0),

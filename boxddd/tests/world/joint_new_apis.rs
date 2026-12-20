@@ -440,3 +440,107 @@ fn spherical_weld_and_wheel_runtime_apis_round_trip() {
             .is_finite()
     );
 }
+
+fn assert_angle(actual: f32, expected: f32) {
+    // Box3D uses a polynomial approximation for atan2 in its angle queries.
+    assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+}
+
+fn z_rotation(degrees: f32) -> Quat {
+    let (sin, cos) = (0.5 * degrees.to_radians()).sin_cos();
+    Quat::new(Vec3::new(0., 0., sin), cos)
+}
+
+#[test]
+fn rigid_weld_measures_relative_frame_rotation() -> boxddd::Result<()> {
+    use boxddd::Transform;
+    let (mut world, a, b) = body_pair();
+    world.set_body_transform(a, Vec3::ZERO, Quat::IDENTITY)?;
+    world.set_body_transform(b, Vec3::ZERO, z_rotation(90.))?;
+    let weld = world.create_joint(
+        WeldJointDef::new(a, b)
+            .angular_tuning(0., 0.)
+            .local_frame_a(Transform::IDENTITY)
+            .local_frame_b(Transform::new(Vec3::ZERO, z_rotation(-90.))),
+    )?;
+    assert_angle(world.joint_angular_separation(weld)?, 0.);
+    world.set_body_transform(b, Vec3::ZERO, z_rotation(120.))?;
+    assert_angle(world.joint_angular_separation(weld)?, 30_f32.to_radians());
+    Ok(())
+}
+
+#[test]
+fn angular_separation_uses_both_local_frames_for_constrained_swing() -> boxddd::Result<()> {
+    use boxddd::Transform;
+    let (mut world, a, b) = body_pair();
+    let x_rotation = |degrees: f32| {
+        let (sin, cos) = (0.5 * degrees.to_radians()).sin_cos();
+        Quat::new(Vec3::new(sin, 0., 0.), cos)
+    };
+    let fa = Transform::new(Vec3::ZERO, x_rotation(45.));
+    let fb = Transform::new(Vec3::ZERO, x_rotation(-45.));
+    let joints = [
+        world.create_joint(
+            RevoluteJointDef::new(a, b)
+                .local_frame_a(fa)
+                .local_frame_b(fb),
+        )?,
+        world.create_joint(
+            PrismaticJointDef::new(a, b)
+                .local_frame_a(fa)
+                .local_frame_b(fb),
+        )?,
+        world.create_joint(
+            SphericalJointDef::new(a, b)
+                .cone_limit(true, 0.)
+                .local_frame_a(fa)
+                .local_frame_b(fb),
+        )?,
+        world.create_joint(
+            ParallelJointDef::new(a, b)
+                .local_frame_a(fa)
+                .local_frame_b(fb),
+        )?,
+    ];
+    for angle in [90_f32, 120.] {
+        world.set_body_transform(b, Vec3::ZERO, x_rotation(angle))?;
+        for joint in joints {
+            assert_angle(
+                world.joint_angular_separation(joint)?,
+                (angle - 90.).to_radians(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sliding_joints_measure_both_perpendicular_axes_in_frame_a() -> boxddd::Result<()> {
+    use boxddd::Transform;
+    let (mut world, a, b) = body_pair();
+    world.set_body_transform(a, Vec3::ZERO, Quat::IDENTITY)?;
+    let frame = Transform::new(Vec3::ZERO, z_rotation(90.));
+    let slider = world.create_joint(
+        PrismaticJointDef::new(a, b)
+            .local_frame_a(frame)
+            .local_frame_b(frame),
+    )?;
+    let wheel = world.create_joint(
+        WheelJointDef::new(a, b)
+            .local_frame_a(frame)
+            .local_frame_b(frame),
+    )?;
+    // Local X, Y, Z map to world +Y, -X, +Z respectively.
+    for (position, separation) in [
+        ([0_f32, 2., 0.], 0.),
+        ([-3., 0., 0.], 3.),
+        ([0., 0., 4.], 4.),
+        ([-3., 2., 4.], 5.),
+    ] {
+        world.set_body_transform(b, position, Quat::IDENTITY)?;
+        for joint in [slider, wheel] {
+            assert_close(world.joint_linear_separation(joint)?, separation);
+        }
+    }
+    Ok(())
+}

@@ -34,11 +34,12 @@ impl HullInner {
 
 impl Hull {
     /// Builds a convex hull from points with an upper bound on generated vertices.
+    /// `max_vertex_count` must be in `4..=B3_MAX_HULL_VERTICES` so a tetrahedron fits.
     pub fn from_points(points: impl AsRef<[Vec3]>, max_vertex_count: i32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
         let points = points.as_ref();
         let point_count = layout::hull_points(points.len())?;
-        if max_vertex_count <= 0 {
+        if !(4..=ffi::B3_MAX_HULL_VERTICES as i32).contains(&max_vertex_count) {
             return Err(validation::invalid(
                 "hull.max_vertex_count",
                 InvalidValueReason::OutOfRange,

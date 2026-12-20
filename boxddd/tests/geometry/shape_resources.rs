@@ -602,3 +602,42 @@ fn mesh_manifolds_and_capsule_sweep() -> boxddd::Result<()> {
     assert!((0.0..1.0).contains(&hit.fraction));
     Ok(())
 }
+
+#[test]
+fn hull_vertex_limit_must_allow_a_tetrahedron() -> boxddd::Result<()> {
+    foundation();
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    for limit in [1, 3, boxddd_sys::ffi::B3_MAX_HULL_VERTICES as i32 + 1] {
+        assert_eq!(
+            Hull::from_points(points, limit).unwrap_err(),
+            Error::InvalidValue {
+                context: "hull.max_vertex_count",
+                reason: InvalidValueReason::OutOfRange,
+            }
+        );
+    }
+    assert_eq!(Hull::from_points(points, 4)?.as_hull_data().vertexCount, 4);
+    Ok(())
+}
+
+#[test]
+fn height_field_filters_siblings_and_includes_outer_grid_touches() -> boxddd::Result<()> {
+    foundation();
+    let field = HeightField::builder(2, 2, vec![0., 0., 0., 10.]).build([1.; 3])?;
+    let edge = Aabb {
+        lower_bound: [1., -1., 0.].into(),
+        upper_bound: [2., 11., 1.].into(),
+    };
+    let hits = field.query_triangles(edge)?;
+    assert_eq!(hits.len(), 2);
+    let high = Aabb {
+        lower_bound: [0.8, 8., 0.8].into(),
+        upper_bound: [0.99, 10., 0.99].into(),
+    };
+    let hits = field.query_triangles(high)?;
+    assert_eq!(hits.len(), 1);
+    let t = hits[0];
+    assert!(t.a.y.max(t.b.y).max(t.c.y) >= 9.99);
+    assert_eq!(t.a.y.min(t.b.y).min(t.c.y), 0.0);
+    Ok(())
+}

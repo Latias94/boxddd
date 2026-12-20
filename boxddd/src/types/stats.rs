@@ -185,7 +185,7 @@ pub struct Counters {
     pub arena_capacity: i32,
     /// Static broad-phase tree height.
     pub static_tree_height: i32,
-    /// Dynamic broad-phase tree height.
+    /// Maximum height of the dynamic and kinematic broad-phase trees.
     pub tree_height: i32,
     /// Number of separating-axis test calls.
     pub sat_call_count: i32,
@@ -197,7 +197,8 @@ pub struct Counters {
     pub task_count: i32,
     /// Solver graph color distribution.
     pub color_counts: [i32; 24],
-    /// Contact manifold point-count distribution.
+    /// Contacts grouped by the number of manifolds per contact (`manifoldCount`).
+    /// The last bucket includes all counts at or above its index.
     pub manifold_counts: [i32; 8],
     /// Number of awake contacts.
     pub awake_contact_count: i32,

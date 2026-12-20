@@ -1,6 +1,6 @@
 use super::convex::MassChange;
 use super::*;
-use crate::collision::{ShapeCastInput, ShapeProxy};
+use crate::collision::{ShapeCastInput, ShapeProxy, normalize_ray, restore_ray_fraction};
 use crate::error::InvalidValueReason;
 use crate::query::{BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter};
 
@@ -502,11 +502,18 @@ impl World {
         }))
     }
 
-    /// Tries to override the body mass data.
+    /// Overrides mass data for a dynamic body only.
+    /// Static and kinematic bodies always have zero inverse mass and inverse inertia.
     pub fn set_body_mass_data(&mut self, body_id: BodyId, mass_data: MassData) -> Result<()> {
         callback_state::check_not_in_callback()?;
         mass_data.validate()?;
         let _call = self.enter_body_call(body_id)?;
+        if unsafe { ffi::b3Body_GetType(body_id.into_raw()) } != BodyType::Dynamic.into_raw() {
+            return Err(validation::invalid(
+                "body.type",
+                InvalidValueReason::InvalidCombination,
+            ));
+        }
         let storage = &mut self.state_mut().storage;
         storage
             .explicit_mass_bodies
@@ -756,9 +763,10 @@ impl World {
         let origin = origin.into().validate()?;
         let translation = translation.into().validate()?;
         validation::ray_max_fraction("body.cast_ray.max_fraction", max_fraction)?;
+        let (translation, max_fraction, scale) = normalize_ray(translation, max_fraction)?;
         validate_world_transform(body_transform)?;
         let _call = self.enter_body_call(body_id)?;
-        let raw = unsafe {
+        let mut raw = unsafe {
             ffi::b3Body_CastRay(
                 body_id.into_raw(),
                 origin.into_raw(),
@@ -769,6 +777,7 @@ impl World {
             )
         };
         if raw.hit {
+            raw.fraction = restore_ray_fraction(raw.fraction, scale)?;
             let shape_id = self.state().storage.resolve_shape(raw.shapeId)?;
             Ok(BodyCastHit::from_raw(raw, shape_id))
         } else {

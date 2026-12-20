@@ -289,3 +289,78 @@ fn ray_casts_require_fraction_strictly_below_native_limit() -> boxddd::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn extended_triangle_rays_preserve_hit_fractions_and_misses() -> boxddd::Result<()> {
+    use boxddd::{
+        Compound, RayCastInput, SurfaceMaterial, ray_cast_compound, ray_cast_height_field,
+        ray_cast_mesh,
+    };
+    Foundation::initialize_default()?;
+    let mesh = MeshData::grid_mesh(2, 2, 1.0, 1, false)?;
+    let field = HeightField::builder(2, 2, vec![0.; 4]).build([1.; 3])?;
+    let mut builder = Compound::builder();
+    builder.add_mesh(
+        &mesh,
+        Transform::IDENTITY,
+        [1.; 3],
+        [SurfaceMaterial::default()],
+    )?;
+    let compound = builder.build()?;
+    for y in [1.5, 2.5] {
+        let ray = RayCastInput::with_max_fraction([0.25, y, 0.125], [0., -1., 0.], 2.)?;
+        for hit in [
+            ray_cast_mesh(&mesh, [1.; 3], ray)?,
+            ray_cast_height_field(&field, ray)?,
+            ray_cast_compound(&compound, ray)?,
+        ] {
+            assert_eq!(hit.hit, y == 1.5, "{hit:?}");
+            if hit.hit {
+                assert!((hit.fraction - 1.5).abs() < 1e-5, "{hit:?}");
+                assert!(hit.point.y.abs() < 1e-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_convex_rays_use_the_original_translation_units() -> boxddd::Result<()> {
+    use boxddd::{
+        RayCastInput, ray_cast_capsule, ray_cast_hollow_sphere, ray_cast_hull, ray_cast_sphere,
+    };
+    Foundation::initialize_default()?;
+    let sphere = Sphere::new(Vec3::ZERO, 1.);
+    let capsule = Capsule::new([-1., 0., 0.], Vec3::X, 1.);
+    let hull = Hull::cylinder(2., 1., -1., 8)?;
+    let ray = RayCastInput::with_max_fraction([0., 2.5, 0.], [0., -1., 0.], 2.)?;
+    for hit in [
+        ray_cast_sphere(&sphere, ray)?,
+        ray_cast_hollow_sphere(&sphere, ray)?,
+        ray_cast_capsule(&capsule, ray)?,
+        ray_cast_hull(&hull, ray)?,
+    ] {
+        assert!(hit.hit);
+        assert!((hit.fraction - 1.5).abs() < 1e-5, "{hit:?}");
+        assert!((hit.point.y - 1.).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn extended_rays_reject_overflow_in_displacement_or_squared_length() -> boxddd::Result<()> {
+    use boxddd::{RayCastInput, ray_cast_mesh};
+    Foundation::initialize_default()?;
+    let mesh = MeshData::grid_mesh(2, 2, 1., 1, false)?;
+    for dx in [f32::MAX, 1e19] {
+        let ray = RayCastInput::with_max_fraction(Vec3::ZERO, [dx, 0., 0.], 2.)?;
+        assert_eq!(
+            ray_cast_mesh(&mesh, [1.; 3], ray),
+            Err(Error::InvalidValue {
+                context: "ray_cast.translation",
+                reason: InvalidValueReason::NonFinite,
+            })
+        );
+    }
+    Ok(())
+}

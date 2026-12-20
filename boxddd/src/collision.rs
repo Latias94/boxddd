@@ -1072,21 +1072,21 @@ pub fn ray_cast_hollow_sphere(sphere: &Sphere, input: RayCastInput) -> Result<Ca
     callback_state::check_not_in_callback()?;
     sphere.validate()?;
     let _call = Foundation::enter_transient_call()?;
-    let mut raw = validated_ray(input)?;
+    let (mut raw, scale) = unit_cast_ray(input)?;
     // This native routine normalizes the direction and measures both its
     // cutoff and its result in distance units. Preserve the original ray's
     // validity check, which applies to max_fraction, not the distance.
-    let d = input.translation;
+    let d = Vec3::from_raw(raw.translation);
     let length = f64::from(d.x).hypot(d.y.into()).hypot(d.z.into());
     if length == 0.0 {
         return Ok(CastOutput::default());
     }
     let unit = |v: f32| (f64::from(v) / length) as f32;
     raw.translation = Vec3::new(unit(d.x), unit(d.y), unit(d.z)).into_raw();
-    raw.maxFraction = (length * f64::from(input.max_fraction)).min(f64::from(f32::MAX)) as f32;
+    raw.maxFraction = (length * f64::from(raw.maxFraction)).min(f64::from(f32::MAX)) as f32;
     let mut hit = CastOutput::from_raw(unsafe { ffi::b3RayCastHollowSphere(sphere.raw(), &raw) });
     if hit.hit {
-        hit.fraction = (f64::from(hit.fraction) / length) as f32;
+        hit.fraction = restore_ray_fraction((f64::from(hit.fraction) / length) as f32, scale)?;
         if hit.fraction > input.max_fraction {
             return Ok(CastOutput::default());
         }
@@ -1134,13 +1134,12 @@ pub fn ray_cast_height_field(
 ) -> Result<CastOutput> {
     callback_state::check_not_in_callback()?;
     let _call = Foundation::enter_transient_call()?;
-    let raw = validated_ray(input)?;
+    let (raw, scale) = unit_cast_ray(input)?;
     if !height_field.check_query(&[input.origin], 0.0, input.translation, input.max_fraction)? {
         return Ok(CastOutput::default());
     }
-    Ok(CastOutput::from_raw(unsafe {
-        ffi::b3RayCastHeightField(height_field.as_ptr(), &raw)
-    }))
+    let hit = unsafe { ffi::b3RayCastHeightField(height_field.as_ptr(), &raw) };
+    ray_output(hit, scale)
 }
 
 /// Casts a ray against a compound.
@@ -1424,20 +1423,52 @@ fn ray_cast(
     f: impl FnOnce(*const ffi::b3RayCastInput) -> ffi::b3CastOutput,
 ) -> Result<CastOutput> {
     let _call = Foundation::enter_transient_call()?;
-    let raw = validated_ray(input)?;
-    Ok(CastOutput::from_raw(f(&raw)))
+    let (raw, scale) = unit_cast_ray(input)?;
+    ray_output(f(&raw), scale)
 }
 
 pub(crate) fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> {
     let input = input.validate()?;
-    let units = validation::length_units_per_meter()?;
-    if input.max_fraction >= validation::native_abi().huge(units) {
-        return Err(validation::invalid(
-            "ray_cast.max_fraction",
-            InvalidValueReason::OutOfRange,
-        ));
-    }
+    validation::ray_max_fraction("ray_cast.max_fraction", input.max_fraction)?;
     Ok(input.raw())
+}
+
+// Triangle intersections use 1.0 as their miss sentinel. Express extended
+// rays as a single segment, keeping the caller's units for reported fractions.
+pub(crate) fn normalize_ray(translation: Vec3, max_fraction: f32) -> Result<(Vec3, f32, f32)> {
+    if max_fraction <= 1.0 {
+        return Ok((translation, max_fraction, 1.0));
+    }
+    let d = Vec3::new(
+        translation.x * max_fraction,
+        translation.y * max_fraction,
+        translation.z * max_fraction,
+    );
+    validation::vec3("ray_cast.translation", d)?;
+    validation::finite("ray_cast.translation", d.x * d.x + d.y * d.y + d.z * d.z)?;
+    Ok((d, 1.0, max_fraction))
+}
+
+fn unit_cast_ray(input: RayCastInput) -> Result<(ffi::b3RayCastInput, f32)> {
+    let mut raw = validated_ray(input)?;
+    let (translation, max_fraction, scale) = normalize_ray(input.translation, input.max_fraction)?;
+    raw.translation = translation.into_raw();
+    raw.maxFraction = max_fraction;
+    Ok((raw, scale))
+}
+
+pub(crate) fn restore_ray_fraction(fraction: f32, scale: f32) -> Result<f32> {
+    let fraction = fraction * scale;
+    validation::finite("ray_cast.fraction", fraction)?;
+    Ok(fraction)
+}
+
+fn ray_output(raw: ffi::b3CastOutput, scale: f32) -> Result<CastOutput> {
+    let mut hit = CastOutput::from_raw(raw);
+    if hit.hit {
+        hit.fraction = restore_ray_fraction(hit.fraction, scale)?;
+    }
+    Ok(hit)
 }
 
 fn shape_cast(

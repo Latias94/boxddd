@@ -556,12 +556,14 @@ impl RecPlayer {
         self.with_native(|raw| unsafe { ffi::b3RecPlayer_GetKeyframeBytes(raw) })
     }
 
-    /// Returns the number of bodies in the replay world.
+    /// Returns the high-water count of body creation slots in the replay,
+    /// including slots for bodies that have since been destroyed.
     pub fn body_count(&self) -> Result<i32> {
         self.with_native(|raw| unsafe { ffi::b3RecPlayer_GetBodyCount(raw) })
     }
 
-    /// Returns a body id from the replay world by index.
+    /// Returns the body in a creation slot, or `None` for a destroyed slot
+    /// or an index at or above [`Self::body_count`]. Negative indices are invalid.
     pub fn body_id(&self, index: i32) -> Result<Option<BodyId>> {
         callback_state::check_not_in_callback()?;
         if index < 0 {

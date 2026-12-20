@@ -183,6 +183,58 @@ fn child_colliders_rotate_local_geometry_before_translation() {
 }
 
 #[test]
+fn root_and_transformed_child_mesh_grids_expose_all_material_slots() -> boxddd::Result<()> {
+    let mut app = physics_app(Default::default());
+    let material = PhysicsMaterial {
+        friction: 0.25,
+        ..Default::default()
+    };
+    let root = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::mesh_grid(4, 2, 1.0, 2, Vec3::ONE, true),
+            material,
+        ))
+        .id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(root),
+            Collider::mesh_grid(4, 2, 1.0, 3, Vec3::ONE, true),
+            Transform::from_xyz(5.0, 0.0, 0.0).with_rotation(Quat::from_rotation_y(0.5)),
+            material,
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+
+    let custom = boxddd::SurfaceMaterial {
+        friction: 0.9,
+        user_material_id: 42,
+        ..Default::default()
+    };
+    for (entity, count) in [(root, 2), (child, 3)] {
+        let shape = app.world().get::<BoxdddShape>(entity).unwrap().id();
+        let mut context = app.world_mut().non_send_mut::<BoxdddPhysicsContext>();
+        let world = context.world_mut().unwrap();
+        assert_eq!(world.shape_mesh_material_count(shape)?, count);
+        for index in 0..count {
+            assert_eq!(
+                world.shape_mesh_surface_material(shape, index)?.friction,
+                material.friction
+            );
+        }
+        world.set_shape_mesh_material(shape, 1, custom)?;
+        assert_eq!(world.shape_mesh_surface_material(shape, 1)?, custom);
+        assert_eq!(
+            world.shape_mesh_surface_material(shape, 0)?.friction,
+            material.friction
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn height_field_rejects_child_offsets_without_creating_misplaced_geometry() {
     let mut app = physics_app(BoxdddPhysicsSettings::default());
     let parent = app.world_mut().spawn(RigidBody::Static).id();

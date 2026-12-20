@@ -579,3 +579,104 @@ fn replay_clears_unused_hit_fields_on_first_use_and_after_a_cast() -> boxddd::Re
     }
     Ok(())
 }
+
+// Each frame adds one body and one ray that can only hit that new body.
+fn record_body_and_ray_per_frame() -> boxddd::Result<Recording> {
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let mut recording = Recording::new()?;
+    let mut session = world.record(&mut recording)?;
+    for frame in 1..=4 {
+        let w = session.world();
+        let y = 3. * frame as f32;
+        let body = w.create_body(f.body_def_builder().position([0., y, 0.]).build())?;
+        let shape = w.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+        let hits = w.cast_ray([-2., y, 0.], [4., 0., 0.], QueryFilter::new().id(frame))?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].shape_id, shape);
+        w.step(1. / 60., 4)?.into_result()?;
+    }
+    session.finish()?;
+    Ok(recording)
+}
+
+#[test]
+fn seeking_current_frame_rolls_back_pre_step_creations() -> boxddd::Result<()> {
+    let _guard = replay_test_lock();
+    let recording = record_body_and_ray_per_frame()?;
+    let mut player = foundation().create_replay_player(&recording, 1)?;
+    player.set_keyframe_policy(4 * 1024 * 1024, 1)?;
+    for frame in [0, 2] {
+        player.restart()?;
+        for _ in 0..frame {
+            assert!(player.step_frame()?);
+        }
+        if frame > 0 {
+            assert!(player.keyframe_bytes()? > 0);
+        }
+        let queries = player.frame_query_count()?;
+        assert_eq!(player.body_count()?, frame);
+        player.sub_step_frame()?;
+        assert_eq!(player.frame()?, frame);
+        assert!(player.is_at_pre_step()?);
+        assert_eq!(player.body_count()?, frame + 1);
+        assert!(player.body_id(frame)?.is_some());
+        assert_eq!(player.frame_query(0)?.id, (frame + 1) as u64);
+
+        player.seek_frame(frame)?;
+        assert_eq!(player.frame()?, frame);
+        assert!(!player.is_at_pre_step()?);
+        assert_eq!(player.body_count()?, frame);
+        assert_eq!(player.body_id(frame)?, None);
+        for index in 0..frame {
+            assert!(player.body_id(index)?.is_some());
+        }
+        assert_eq!(player.frame_query_count()?, queries);
+        if frame > 0 {
+            assert_eq!(player.frame_query(0)?.id, frame as u64);
+        }
+        assert!(player.step_frame()?);
+        assert_eq!(player.body_count()?, frame + 1);
+        assert!(!player.has_diverged()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn stepping_or_seeking_forward_preserves_the_pre_step_ray() -> boxddd::Result<()> {
+    use boxddd::{Pos, RecPlayer, RecQueryType};
+    let _guard = replay_test_lock();
+    let recording = record_body_and_ray_per_frame()?;
+    let mut player = foundation().create_replay_player(&recording, 1)?;
+    let mut finish_frame =
+        |advance: fn(&mut RecPlayer) -> boxddd::Result<()>| -> boxddd::Result<_> {
+            player.restart()?;
+            player.sub_step_frame()?;
+            assert_eq!(player.frame()?, 0);
+            assert!(player.is_at_pre_step()?);
+            assert_eq!(player.frame_query_count()?, 1);
+            let query = player.frame_query(0)?;
+            assert_eq!(query.query_type, RecQueryType::CastRay);
+            assert_eq!(query.hit_count, 1);
+            let before = player.frame_query_hit(0, 0)?;
+            assert_eq!(before.point, Pos::new(-1., 3., 0.));
+            assert_eq!(before.fraction, 0.25);
+            advance(&mut player)?;
+            assert_eq!(player.frame()?, 1);
+            assert!(!player.is_at_pre_step()?);
+            assert_eq!(player.frame_query_count()?, 1);
+            assert_eq!(player.frame_query(0)?, query);
+            let hit = player.frame_query_hit(0, 0)?;
+            // Replay transitions invalidate opaque handles. Compare the recorded geometry.
+            let geometry = (hit.point, hit.normal, hit.fraction);
+            assert_eq!(geometry, (before.point, before.normal, before.fraction));
+            Ok((query, geometry))
+        };
+    let stepped = finish_frame(|player| {
+        assert!(player.step_frame()?);
+        Ok(())
+    })?;
+    assert_eq!(finish_frame(RecPlayer::sub_step_frame)?, stepped);
+    assert_eq!(finish_frame(|player| player.seek_frame(1))?, stepped);
+    Ok(())
+}

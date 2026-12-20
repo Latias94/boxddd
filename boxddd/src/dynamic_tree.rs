@@ -165,6 +165,7 @@ pub enum DynamicTreeCastControl {
     /// Continue traversal without changing the current maximum fraction.
     Continue,
     /// Clip future traversal to the supplied fraction.
+    /// `Clip(0.0)` stops traversal immediately, just like [`Self::Terminate`].
     ///
     /// The fraction must be finite and within the current cast interval. An
     /// invalid clip fraction makes the visit method return
@@ -179,6 +180,8 @@ pub enum DynamicTreeCastControl {
 impl DynamicTreeCastControl {
     fn into_raw(self, max_fraction: f32) -> Result<f32> {
         match self {
+            // Native zero terminates even when the cast started at zero length.
+            Self::Continue if max_fraction == 0.0 => Ok(-1.0),
             Self::Continue => Ok(max_fraction),
             Self::Clip(fraction) => {
                 validation::finite("dynamic_tree.cast.clip_fraction", fraction)?;

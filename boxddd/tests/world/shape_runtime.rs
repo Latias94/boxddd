@@ -523,3 +523,29 @@ fn convex_mass_preflight_covers_hulls_capsules_and_type_changes() -> boxddd::Res
     assert_eq!(world.shape_density(id)?, 1.);
     Ok(())
 }
+
+#[test]
+fn borrowed_height_field_queries_match_owned_triangles() -> boxddd::Result<()> {
+    use boxddd::{Aabb, HeightField};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let field = HeightField::builder(2, 2, vec![0., 0., 0., 10.]).build([1.; 3])?;
+    let edge = Aabb {
+        lower_bound: [1., -1., 0.].into(),
+        upper_bound: [2., 11., 1.].into(),
+    };
+    let high = Aabb {
+        lower_bound: [0.8, 8., 0.8].into(),
+        upper_bound: [0.99, 10., 0.99].into(),
+    };
+    let on_edge = field.query_triangles(edge)?;
+    let sloped = field.query_triangles(high)?;
+    assert_eq!(on_edge.len(), 2);
+    assert_eq!(sloped.len(), 1);
+    let shape = world.create_height_field_shape(body, &f.shape_def(), field)?;
+    let view = world.shape_height_field(shape)?;
+    assert_eq!(view.query_triangles(edge)?, on_edge);
+    assert_eq!(view.query_triangles(high)?, sloped);
+    Ok(())
+}

@@ -374,19 +374,18 @@ impl HeightField {
         Ok(true)
     }
 
+    fn as_view(&self) -> ShapeHeightField<'_> {
+        ShapeHeightField::from_raw(unsafe { self.inner().raw.as_ref() })
+    }
+
     /// Collects height-field triangles whose bounds overlap an AABB.
     pub fn query_triangles(&self, bounds: Aabb) -> Result<Vec<MeshTriangleHit>> {
-        let mut out = Vec::new();
-        self.query_triangles_into(bounds, &mut out)?;
-        Ok(out)
+        self.as_view().query_triangles(bounds)
     }
 
     /// Writes height-field triangles whose bounds overlap an AABB into `out`.
     pub fn query_triangles_into(&self, bounds: Aabb, out: &mut Vec<MeshTriangleHit>) -> Result<()> {
-        callback_state::check_not_in_callback()?;
-        crate::core::ffi_vec::replace_by_appending(out, |out| {
-            self.visit_triangles(bounds, |hit| out.push(hit))
-        })
+        self.as_view().query_triangles_into(bounds, out)
     }
 
     /// Visits height-field triangles whose bounds overlap an AABB.
@@ -394,35 +393,7 @@ impl HeightField {
     where
         F: FnMut(MeshTriangleHit),
     {
-        callback_state::check_not_in_callback()?;
-        {
-            let Some(bounds) = clamp_height_field_query_bounds(bounds.validate()?, unsafe {
-                self.inner().raw.as_ref()
-            })?
-            else {
-                return Ok(());
-            };
-            let owner_call_frame = callback_state::OwnerCallFrame::enter();
-            let mut ctx = HeightFieldTriangleQueryContext {
-                visitor,
-                state: LocalCallbackState::new(),
-            };
-            {
-                let _call = self.inner()._foundation_lease.enter_call()?;
-                unsafe {
-                    ffi::b3QueryHeightField(
-                        self.as_ptr(),
-                        bounds.into_raw(),
-                        Some(height_field_triangle_query_trampoline::<F>),
-                        (&mut ctx as *mut HeightFieldTriangleQueryContext<_>).cast(),
-                    );
-                }
-            }
-            let result = ctx.state.drain();
-            drop(ctx);
-            drop(owner_call_frame);
-            result
-        }
+        self.as_view().visit_triangles(bounds, visitor)
     }
 
     #[inline]
@@ -456,6 +427,7 @@ impl Drop for HeightField {
 }
 
 struct HeightFieldTriangleQueryContext<F> {
+    bounds: Aabb,
     visitor: F,
     state: LocalCallbackState,
 }
@@ -478,7 +450,18 @@ where
             c: Vec3::from_raw(c),
             triangle_index,
         };
-        (ctx.visitor)(hit);
+        // Native traversal reports both triangles when the cell overlaps.
+        let lo = ctx.bounds.lower_bound;
+        let hi = ctx.bounds.upper_bound;
+        let overlaps = |a: f32, b: f32, c: f32, lower: f32, upper: f32| {
+            a.min(b).min(c) <= upper && a.max(b).max(c) >= lower
+        };
+        if overlaps(a.x, b.x, c.x, lo.x, hi.x)
+            && overlaps(a.y, b.y, c.y, lo.y, hi.y)
+            && overlaps(a.z, b.z, c.z, lo.z, hi.z)
+        {
+            (ctx.visitor)(hit);
+        }
         true
     })
 }
@@ -552,5 +535,46 @@ impl<'a> ShapeHeightField<'a> {
     /// Returns whether cells use clockwise triangle winding.
     pub const fn clockwise(&self) -> bool {
         self.raw.clockwise != 0
+    }
+
+    /// Collects height-field triangles whose bounds overlap an AABB.
+    pub fn query_triangles(&self, bounds: Aabb) -> Result<Vec<MeshTriangleHit>> {
+        let mut out = Vec::new();
+        self.query_triangles_into(bounds, &mut out)?;
+        Ok(out)
+    }
+
+    /// Writes height-field triangles whose bounds overlap an AABB into `out`.
+    pub fn query_triangles_into(&self, bounds: Aabb, out: &mut Vec<MeshTriangleHit>) -> Result<()> {
+        callback_state::check_not_in_callback()?;
+        crate::core::ffi_vec::replace_by_appending(out, |out| {
+            self.visit_triangles(bounds, |hit| out.push(hit))
+        })
+    }
+
+    /// Visits height-field triangles whose bounds overlap an AABB.
+    pub fn visit_triangles<F>(&self, bounds: Aabb, visitor: F) -> Result<()>
+    where
+        F: FnMut(MeshTriangleHit),
+    {
+        callback_state::check_not_in_callback()?;
+        let Some(clamped) = clamp_height_field_query_bounds(bounds.validate()?, self.raw)? else {
+            return Ok(());
+        };
+        let _call = crate::Foundation::enter_transient_call()?;
+        let mut ctx = HeightFieldTriangleQueryContext {
+            bounds,
+            visitor,
+            state: LocalCallbackState::new(),
+        };
+        unsafe {
+            ffi::b3QueryHeightField(
+                self.raw,
+                clamped.into_raw(),
+                Some(height_field_triangle_query_trampoline::<F>),
+                (&mut ctx as *mut HeightFieldTriangleQueryContext<_>).cast(),
+            );
+        }
+        ctx.state.drain()
     }
 }

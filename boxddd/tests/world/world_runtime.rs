@@ -384,3 +384,169 @@ fn tuning_precision_and_buoyancy() -> boxddd::Result<()> {
     assert_eq!(world.shape(shape)?.body()?, body);
     Ok(())
 }
+
+#[test]
+fn last_offset_shape_removal_preserves_body_origin_and_velocity() -> boxddd::Result<()> {
+    use boxddd::Pos;
+    let f = foundation();
+    for deferred in [false, true] {
+        let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+        let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+        let shape = world.create_sphere_shape(
+            body,
+            &f.shape_def_builder().density(1.).build(),
+            &Sphere::new([2., 0., 0.], 0.5),
+        )?;
+        assert!(world.body_awake(body)?);
+        assert_eq!(
+            world.body_local_center_of_mass(body)?,
+            Vec3::new(2., 0., 0.)
+        );
+        if deferred {
+            world.set_body_angular_velocity(body, [0., 0., 3.])?;
+        }
+        assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+        let origin_velocity = world.body_local_point_velocity(body, Vec3::ZERO)?;
+        assert_eq!(
+            origin_velocity,
+            if deferred {
+                Vec3::new(0., -6., 0.)
+            } else {
+                Vec3::ZERO
+            }
+        );
+        world.destroy_shape(shape, !deferred)?;
+        if deferred {
+            assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+            world.apply_mass_from_shapes(body)?;
+        }
+        assert_eq!(world.body_local_center_of_mass(body)?, Vec3::ZERO);
+        assert_eq!(world.body_world_center_of_mass(body)?, Pos::ZERO);
+        assert_eq!(world.body_position(body)?, Pos::ZERO);
+        assert_eq!(world.body_linear_velocity(body)?, origin_velocity);
+        assert_eq!(
+            world.body_local_point_velocity(body, Vec3::ZERO)?,
+            origin_velocity
+        );
+        if !deferred {
+            world.step(1. / 60., 4)?.into_result()?;
+            assert_eq!(world.body_position(body)?, Pos::ZERO);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mass_overrides_only_apply_to_dynamic_bodies() -> boxddd::Result<()> {
+    use boxddd::{Pos, compute_sphere_mass, error::InvalidValueReason};
+    let f = foundation();
+    let mass = compute_sphere_mass(&Sphere::new(Vec3::ZERO, 1.), 1.)?;
+    let mut world = f.create_world(f.world_def_builder().gravity([0., -10., 0.]).build())?;
+    for kind in [BodyType::Static, BodyType::Kinematic] {
+        let body = world.create_body(f.body_def_builder().body_type(kind).build())?;
+        assert_eq!(
+            world.set_body_mass_data(body, mass),
+            Err(Error::InvalidValue {
+                context: "body.type",
+                reason: InvalidValueReason::InvalidCombination,
+            })
+        );
+        assert_eq!(world.body_inverse_mass(body)?, 0.);
+        world.apply_linear_impulse_to_center(body, Vec3::X, true)?;
+        assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+        world.step(1. / 60., 4)?.into_result()?;
+        assert_eq!(world.body_position(body)?, Pos::ZERO);
+        assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+    }
+    let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    world.set_body_mass_data(body, mass)?;
+    assert_eq!(world.body_inverse_mass(body)?, 1. / mass.mass);
+    Ok(())
+}
+
+#[test]
+fn body_cast_ray_extends_over_mesh_and_height_field() -> boxddd::Result<()> {
+    use boxddd::{HeightField, MeshData};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let mesh = world.create_body(f.body_def())?;
+    let field = world.create_body(f.body_def())?;
+    let mesh_id = world.create_mesh_shape(
+        mesh,
+        &f.shape_def(),
+        MeshData::grid_mesh(2, 2, 1., 1, false)?,
+        [1.; 3],
+    )?;
+    let field_id = world.create_height_field_shape(
+        field,
+        &f.shape_def(),
+        HeightField::builder(2, 2, vec![0.; 4]).build([1.; 3])?,
+    )?;
+    for (body, shape) in [(mesh, mesh_id), (field, field_id)] {
+        let xf = world.body_transform(body)?;
+        let cast = |y: f32| {
+            world.body_cast_ray_with_options(
+                body,
+                [0.25, y, 0.125],
+                [0., -1., 0.],
+                QueryFilter::default(),
+                2.,
+                xf,
+            )
+        };
+        let hit = cast(1.5)?.unwrap();
+        assert_eq!(hit.shape_id, shape);
+        assert!((hit.fraction - 1.5).abs() < 1e-5);
+        assert!(hit.point.y.abs() < 1e-5);
+        assert!(cast(2.5)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn world_cast_clips_never_widen_across_body_types() -> boxddd::Result<()> {
+    use boxddd::{Pos, RayHit, ShapeCastInput};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let mut shapes = Vec::new();
+    for (kind, x) in [
+        (BodyType::Static, 5_f32),
+        (BodyType::Kinematic, 3.),
+        (BodyType::Dynamic, 9.),
+    ] {
+        let body = world.create_body(
+            f.body_def_builder()
+                .body_type(kind)
+                .position([x, 0., 0.])
+                .build(),
+        )?;
+        shapes.push(world.create_sphere_shape(
+            body,
+            &f.shape_def(),
+            &Sphere::new(Vec3::ZERO, 1.),
+        )?);
+    }
+    let delta = [10., 0., 0.];
+    for (sweep, second) in [(false, 1.), (true, 1.), (false, -1.), (true, -1.)] {
+        let mut visited = Vec::new();
+        let visit = |hit: RayHit| {
+            visited.push(hit.shape_id);
+            if visited.len() == 1 { 0.4 } else { second }
+        };
+        if sweep {
+            let input = ShapeCastInput::new(ShapeProxy::sphere(0.1)?, delta)?;
+            world.visit_cast_shape(Pos::ZERO, input, QueryFilter::default(), visit)?;
+        } else {
+            world.visit_cast_ray(Pos::ZERO, delta, QueryFilter::default(), visit)?;
+        }
+        assert_eq!(visited, shapes[..2], "sweep = {sweep}, second = {second}");
+    }
+    assert_eq!(
+        world.visit_cast_ray(Pos::ZERO, delta, QueryFilter::default(), |_| 1.1),
+        Err(Error::InvalidValue {
+            context: "world.cast.clip_fraction",
+            reason: boxddd::error::InvalidValueReason::OutOfRange,
+        })
+    );
+    Ok(())
+}

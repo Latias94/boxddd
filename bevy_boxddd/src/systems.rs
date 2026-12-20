@@ -478,6 +478,17 @@ pub fn apply_body_controls(
             );
         }
 
+        // Box3D ignores forces and impulses on non-dynamic bodies even on success.
+        if registry
+            .pending_body_types
+            .get(&entity)
+            .is_some_and(|&(pending_id, target)| {
+                pending_id == body.id() && target == RigidBody::Dynamic
+            })
+        {
+            continue;
+        }
+
         if let Some(force) = force {
             let result = match force.point {
                 Some(point) => world.apply_force(
@@ -581,10 +592,14 @@ pub fn sync_bevy_transforms_to_boxddd(
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: BevyToPhysicsBodyQuery,
     hierarchy: PoseHierarchy,
+    time: Res<Time<Fixed>>,
 ) {
     let Some((world, registry)) = context.world_and_registry_mut() else {
         return;
     };
+    if !step_inputs_ready(world, time.delta_secs(), settings.sub_step_count) {
+        return;
+    }
 
     let mut chain = Vec::new();
     for (entity, body, transform, parent, sync_mode, rigid_body) in &bodies {
@@ -942,7 +957,13 @@ fn create_shape(
                 identify_edges,
                 local_transform,
             )?;
-            world.create_mesh_shape(body_id, shape_def, mesh, to_boxddd_vec3(scale))
+            let scale = to_boxddd_vec3(scale);
+            if material_count > 1 {
+                let mut shape_def = shape_def.clone();
+                shape_def.materials = vec![shape_def.base_material; material_count as usize];
+                return world.create_mesh_shape(body_id, &shape_def, mesh, scale);
+            }
+            world.create_mesh_shape(body_id, shape_def, mesh, scale)
         }
         Collider::HeightFieldGrid {
             row_count,

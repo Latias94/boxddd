@@ -199,7 +199,7 @@ fn fixed_update_sets_expose_reconciled_handles_events_and_transforms_in_order() 
 }
 
 #[test]
-fn failed_dynamic_transition_keeps_static_sync_and_retries_after_mesh_replacement() {
+fn failed_dynamic_transition_keeps_static_sync_and_applies_impulse_once_after_mesh_replacement() {
     let mut app = physics_app(BoxdddPhysicsSettings::default());
     let entity = app
         .world_mut()
@@ -212,12 +212,16 @@ fn failed_dynamic_transition_keeps_static_sync_and_retries_after_mesh_replacemen
     run_fixed_frames(&mut app, 2);
     let body = app.world().get::<BoxdddBody>(entity).unwrap().id();
 
-    app.world_mut()
-        .entity_mut(entity)
-        .insert((RigidBody::Dynamic, Transform::from_xyz(0.0, 5.0, 0.0)));
+    let impulse = ExternalImpulse::at_center(Vec3::X);
+    app.world_mut().entity_mut(entity).insert((
+        RigidBody::Dynamic,
+        Transform::from_xyz(0.0, 5.0, 0.0),
+        impulse,
+    ));
     app.update();
     let world = physics_world(&app);
     assert_eq!(world.body_type(body).unwrap(), boxddd::BodyType::Static);
+    assert_eq!(app.world().get::<ExternalImpulse>(entity), Some(&impulse));
     assert_eq!(world.body_position(body).unwrap().y, 5.0);
     assert_eq!(
         app.world().get::<Transform>(entity).unwrap().translation.y,
@@ -230,13 +234,20 @@ fn failed_dynamic_transition_keeps_static_sync_and_retries_after_mesh_replacemen
     app.update();
     let world = physics_world(&app);
     assert_eq!(world.body_type(body).unwrap(), boxddd::BodyType::Dynamic);
-    assert!(world.body_linear_velocity(body).unwrap().y < 0.0);
+    assert!(app.world().get::<ExternalImpulse>(entity).is_none());
+    let velocity = world.body_linear_velocity(body).unwrap();
+    assert!(velocity.x > 0.0 && velocity.y < 0.0);
+    assert!((velocity.x - world.body_inverse_mass(body).unwrap()).abs() < 1e-5);
     let position = bevy_boxddd::to_bevy_pos(world.body_position(body).unwrap());
     assert!(position.y < 5.0);
     assert_eq!(
         app.world().get::<Transform>(entity).unwrap().translation,
         position
     );
+
+    app.update();
+    let next = physics_world(&app).body_linear_velocity(body).unwrap();
+    assert!((next.x - velocity.x).abs() < 1e-5);
 }
 
 #[test]
@@ -244,7 +255,7 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
     use bevy_ecs::message::Messages;
 
     let mut app = physics_app(BoxdddPhysicsSettings::default());
-    let [changed, removed] = std::array::from_fn(|_| {
+    let [changed, cancelled, removed] = std::array::from_fn(|_| {
         app.world_mut()
             .spawn((
                 RigidBody::Static,
@@ -253,12 +264,21 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
             .id()
     });
     run_fixed_frames(&mut app, 2);
-    for entity in [changed, removed] {
+    let removed_body = app.world().get::<BoxdddBody>(removed).unwrap().id();
+    let impulse = ExternalImpulse::at_center(Vec3::X);
+    for entity in [changed, cancelled, removed] {
         app.world_mut()
             .entity_mut(entity)
-            .insert(RigidBody::Dynamic);
+            .insert((RigidBody::Dynamic, impulse));
     }
+    // A premature force submission would emit an extra validation error.
+    app.world_mut()
+        .entity_mut(removed)
+        .insert(ExternalForce::at_center(Vec3::NAN));
     app.update();
+    for entity in [changed, cancelled, removed] {
+        assert_eq!(app.world().get::<ExternalImpulse>(entity), Some(&impulse));
+    }
     let mut errors = app
         .world_mut()
         .resource_mut::<Messages<BoxdddErrorMessage>>();
@@ -267,10 +287,13 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
             .drain()
             .filter(|msg| msg.operation == BoxdddOperation::ApplyBodyControl)
             .count(),
-        2
+        3
     );
 
     app.world_mut().despawn(removed);
+    app.world_mut()
+        .entity_mut(cancelled)
+        .insert(RigidBody::Static);
     app.world_mut()
         .entity_mut(changed)
         .insert((RigidBody::Kinematic, Collider::sphere(0.5)));
@@ -280,6 +303,14 @@ fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
         physics_world(&app).body_type(body).unwrap(),
         boxddd::BodyType::Kinematic
     );
+    let body = app.world().get::<BoxdddBody>(cancelled).unwrap().id();
+    assert_eq!(
+        physics_world(&app).body_type(body).unwrap(),
+        boxddd::BodyType::Static
+    );
+    assert!(app.world().get::<ExternalImpulse>(cancelled).is_none());
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.body_entity(removed_body), None);
     assert!(
         app.world()
             .resource::<Messages<BoxdddErrorMessage>>()
@@ -440,13 +471,37 @@ fn stationary_writeback_and_unchanged_kinematic_input_are_suppressed() {
     assert!(physics_world(&app).body_position(id).unwrap().x > position.x);
 }
 
+fn move_static_body_during_rejected_steps(
+    app: &mut bevy_app::App,
+    entity: bevy_ecs::entity::Entity,
+) -> boxddd::BodyId {
+    let body = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .unwrap()
+        .translation
+        .x = 5.0;
+    for _ in 0..4 {
+        app.update();
+        assert_eq!(physics_world(app).body_position(body).unwrap().x, 0.0);
+    }
+    body
+}
+
 #[test]
 fn rejected_steps_do_not_accumulate_force_or_consume_impulses() {
     let mut app = physics_app(BoxdddPhysicsSettings {
         gravity: Vec3::ZERO,
-        sub_step_count: 1025,
         ..Default::default()
     });
+    let ground = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::IDENTITY))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    app.world_mut()
+        .resource_mut::<BoxdddPhysicsSettings>()
+        .sub_step_count = 1025;
     let entity = app
         .world_mut()
         .spawn((
@@ -456,7 +511,7 @@ fn rejected_steps_do_not_accumulate_force_or_consume_impulses() {
             ExternalImpulse::at_center(Vec3::Y),
         ))
         .id();
-    run_fixed_frames(&mut app, 4);
+    let ground_id = move_static_body_during_rejected_steps(&mut app, ground);
     let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
     assert!(app.world().get::<ExternalImpulse>(entity).is_some());
     assert_eq!(
@@ -467,6 +522,7 @@ fn rejected_steps_do_not_accumulate_force_or_consume_impulses() {
         .resource_mut::<BoxdddPhysicsSettings>()
         .sub_step_count = 4;
     app.update();
+    assert_eq!(physics_world(&app).body_position(ground_id).unwrap().x, 5.0);
     assert!(app.world().get::<ExternalImpulse>(entity).is_none());
     let velocity = bevy_boxddd::to_bevy_vec3(physics_world(&app).body_linear_velocity(id).unwrap());
     assert!(
@@ -486,6 +542,10 @@ fn dirty_mass_step_rejection_does_not_accumulate_force_or_consume_impulses() {
         gravity: Vec3::ZERO,
         ..Default::default()
     });
+    let ground = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::IDENTITY))
+        .id();
     let entity = app
         .world_mut()
         .spawn((RigidBody::Dynamic, Collider::cube(0.5)))
@@ -514,7 +574,7 @@ fn dirty_mass_step_rejection_does_not_accumulate_force_or_consume_impulses() {
         ExternalImpulse::at_center(Vec3::Y),
     ));
 
-    run_fixed_frames(&mut app, 4);
+    let ground_id = move_static_body_during_rejected_steps(&mut app, ground);
     assert!(
         app.world().get::<ExternalImpulse>(entity).is_some(),
         "ExternalImpulse must stay pending when World::check_step_ready rejects the tick"
@@ -533,6 +593,7 @@ fn dirty_mass_step_rejection_does_not_accumulate_force_or_consume_impulses() {
         .apply_mass_from_shapes(id)
         .unwrap();
     run_fixed_frames(&mut app, 1);
+    assert_eq!(physics_world(&app).body_position(ground_id).unwrap().x, 5.0);
     assert!(app.world().get::<ExternalImpulse>(entity).is_none());
     let velocity = bevy_boxddd::to_bevy_vec3(physics_world(&app).body_linear_velocity(id).unwrap());
     assert!(velocity.x > 0.0 && velocity.y > 0.0, "{velocity:?}");

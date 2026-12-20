@@ -438,3 +438,34 @@ fn initial_tree_budget_checks_native_node_bytes() {
         })
     ));
 }
+
+#[test]
+fn zero_fraction_casts_continue_through_all_overlapping_proxies() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
+    let mut tree = DynamicTree::new()?;
+    tree.create_proxy(aabb(-1.0, 1.0), 1)?;
+    tree.create_proxy(aabb(-2.0, 2.0), 2)?;
+    let mut rays = Vec::new();
+    let mut boxes = Vec::new();
+    tree.visit_ray_cast(
+        RayCastInput::with_max_fraction(Vec3::ZERO, Vec3::X, 0.0)?,
+        DynamicTreeFilter::default(),
+        |hit| {
+            rays.push(hit.user_data);
+            DynamicTreeCastControl::Continue
+        },
+    )?;
+    tree.visit_box_cast(
+        BoxCastInput::with_max_fraction(aabb(-0.1, 0.1), Vec3::X, 0.0)?,
+        DynamicTreeFilter::default(),
+        |hit| {
+            boxes.push(hit.user_data);
+            DynamicTreeCastControl::Continue
+        },
+    )?;
+    rays.sort_unstable();
+    boxes.sort_unstable();
+    assert_eq!(rays, [1, 2]);
+    assert_eq!(boxes, [1, 2]);
+    Ok(())
+}
