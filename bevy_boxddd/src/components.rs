@@ -131,7 +131,8 @@ pub enum Collider {
         center: Vec3,
         /// Positive mesh extents before scaling.
         extent: Vec3,
-        /// Positive scale along the local mesh axes, clamped to at least 0.01.
+        /// Each axis must be at least `B3_MIN_SCALE` (`0.01`). Smaller values fail
+        /// validation and produce a [`crate::BoxdddOperation::CreateShape`] error.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
@@ -146,7 +147,8 @@ pub enum Collider {
         cell_width: f32,
         /// Number of surface-material slots in the generated mesh.
         material_count: i32,
-        /// Positive scale along the local mesh axes, clamped to at least 0.01.
+        /// Each axis must be at least `B3_MIN_SCALE` (`0.01`). Smaller values fail
+        /// validation and produce a [`crate::BoxdddOperation::CreateShape`] error.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
@@ -188,7 +190,7 @@ pub enum Collider {
         translation: Vec3,
         /// Additional local rotation before shape creation.
         rotation: bevy_math::Quat,
-        /// Positive local scale passed to Box3D for the hull shape.
+        /// Local hull scale. Each axis must be at least `B3_MIN_SCALE` (`0.01`).
         scale: Vec3,
     },
 }
@@ -427,9 +429,7 @@ impl Collider {
             } => {
                 validate_vec3("collider.mesh_box.center", center)?;
                 validate_positive_vec3("collider.mesh_box.extent", extent)?;
-                validate_positive_vec3("collider.mesh_box.scale", scale)?;
-                boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z))
-                    .map(|_| ())
+                validate_shape_scale("collider.mesh_box.scale", scale)
             }
             Self::MeshGrid {
                 x_count,
@@ -441,9 +441,7 @@ impl Collider {
             } => {
                 mesh_grid_counts(x_count, z_count, material_count, identify_edges)?;
                 validate_positive_scalar("collider.mesh_grid.cell_width", cell_width)?;
-                validate_positive_vec3("collider.mesh_grid.scale", scale)?;
-                boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z))
-                    .map(|_| ())
+                validate_shape_scale("collider.mesh_grid.scale", scale)
             }
             Self::HeightFieldGrid {
                 row_count,
@@ -478,11 +476,10 @@ impl Collider {
             } => {
                 hull.validate()?;
                 validate_vec3("collider.transformed_hull.translation", translation)?;
-                if rotation.is_finite() {
-                    validate_positive_vec3("collider.transformed_hull.scale", scale)
-                } else {
-                    Err(non_finite("collider.transformed_hull.rotation"))
+                if !rotation.is_finite() {
+                    return Err(non_finite("collider.transformed_hull.rotation"));
                 }
+                validate_shape_scale("collider.transformed_hull.scale", scale)
             }
         }
     }
@@ -856,6 +853,11 @@ fn validate_nonnegative_scalar(context: &'static str, value: f32) -> boxddd::Res
     } else {
         Err(out_of_range(context))
     }
+}
+
+fn validate_shape_scale(context: &'static str, scale: Vec3) -> boxddd::Result<()> {
+    validate_positive_vec3(context, scale)?;
+    boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z)).map(|_| ())
 }
 
 fn validate_positive_vec3(context: &'static str, value: Vec3) -> boxddd::Result<()> {

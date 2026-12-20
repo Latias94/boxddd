@@ -37,6 +37,7 @@ fn run_case(case: &str) {
 #[test]
 fn foundation_process_contract() {
     for case in [
+        "tiny_ray_units",
         "tls_world_exit",
         "uninitialized",
         "custom_config",
@@ -58,6 +59,56 @@ fn foundation_subprocess_case() {
     };
 
     match case.as_str() {
+        "tiny_ray_units" => {
+            let units = if cfg!(feature = "double-precision") {
+                1e-10
+            } else {
+                1e-6
+            };
+            let f = Foundation::initialize(FoundationConfig {
+                length_units_per_meter: units,
+            })
+            .unwrap();
+            let mut world = f.create_world(f.world_def()).unwrap();
+            let body = world.create_body(f.body_def()).unwrap();
+            let shape = world
+                .create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, units))
+                .unwrap();
+            let filter = boxddd::QueryFilter::default();
+            let origin = boxddd::Pos::ZERO;
+            let delta = Vec3::X;
+            let xf = world.body_transform(body).unwrap();
+            let errors = [
+                world
+                    .body_cast_ray(body, origin, delta, filter)
+                    .unwrap_err(),
+                world
+                    .body_cast_ray_with_transform(body, origin, delta, filter, xf)
+                    .unwrap_err(),
+                world.shape_cast_ray(shape, origin, delta).unwrap_err(),
+                world.cast_ray(origin, delta, filter).unwrap_err(),
+                world.cast_ray_static(origin, delta, filter).unwrap_err(),
+                world.cast_ray_closest(origin, delta, filter).unwrap_err(),
+                world
+                    .cast_ray_into(origin, delta, filter, &mut Vec::new())
+                    .unwrap_err(),
+                world
+                    .visit_cast_ray(origin, delta, filter, |_| panic!())
+                    .unwrap_err(),
+                world
+                    .visit_cast_ray_static(origin, delta, filter, |_| panic!())
+                    .unwrap_err(),
+            ];
+            for error in errors {
+                assert!(matches!(
+                    error,
+                    Error::InvalidValue {
+                        reason: InvalidValueReason::OutOfRange,
+                        ..
+                    }
+                ));
+            }
+        }
         "tls_world_exit" => {
             let foundation = Foundation::initialize_default().unwrap();
             std::thread::spawn(move || {
@@ -261,12 +312,8 @@ fn foundation_subprocess_case() {
         "owner_leases" => {
             let foundation = Foundation::initialize_default().unwrap();
             let recording = record_one_frame(foundation);
-            let replay_bytes = recording.to_vec().unwrap();
-            let replay_error = || {
-                foundation
-                    .create_replay_player(&replay_bytes, 1)
-                    .unwrap_err()
-            };
+
+            let replay_error = || foundation.create_replay_player(&recording, 1).unwrap_err();
             assert_eq!(foundation.activity(), FoundationActivity::default());
 
             let world = foundation.create_world(foundation.world_def()).unwrap();
@@ -308,12 +355,15 @@ fn foundation_subprocess_case() {
         "replay_exclusive" => {
             let foundation = Foundation::initialize_default().unwrap();
             let recording = record_one_frame(foundation);
+            // SAFETY: this empty scene has no scale-dependent operations.
+            // Only the valid header scale changes in the two raw player calls.
             let mut replay_bytes = recording.to_vec().unwrap();
             let offset = boxddd_sys::native_abi().recording_length_scale_offset;
             replay_bytes[offset..offset + 4].copy_from_slice(&2.0_f32.to_le_bytes());
             let detached_storage = Recording::new().unwrap();
 
-            let player = foundation.create_replay_player(&replay_bytes, 1).unwrap();
+            let player =
+                unsafe { foundation.create_replay_player_from_bytes(&replay_bytes, 1) }.unwrap();
             assert_eq!(
                 foundation.activity(),
                 FoundationActivity {
@@ -338,9 +388,7 @@ fn foundation_subprocess_case() {
             assert_eq!(recording.len().unwrap_err(), Error::FoundationBusy);
             assert_eq!(Recording::new().unwrap_err(), Error::FoundationBusy);
             assert_eq!(
-                foundation
-                    .create_replay_player(&replay_bytes, 1)
-                    .unwrap_err(),
+                foundation.create_replay_player(&recording, 1).unwrap_err(),
                 Error::FoundationBusy
             );
             assert_eq!(
@@ -356,7 +404,8 @@ fn foundation_subprocess_case() {
             );
             drop(DynamicTree::new().unwrap());
 
-            let player = foundation.create_replay_player(&replay_bytes, 1).unwrap();
+            let player =
+                unsafe { foundation.create_replay_player_from_bytes(&replay_bytes, 1) }.unwrap();
             drop(player);
             assert_eq!(foundation.activity(), FoundationActivity::default());
             assert_eq!(
@@ -375,10 +424,12 @@ fn foundation_subprocess_case() {
             let mut corrupt = recording.to_vec().unwrap();
             let offset = boxddd_sys::native_abi().recording_length_scale_offset;
             corrupt[offset..offset + 4].copy_from_slice(&2.0_f32.to_le_bytes());
+            // SAFETY: invalidating the snapshot magic stops loading before
+            // dispatch. The rest of this empty-scene recording is intact.
             corrupt[header_size..header_size + 16].fill(0);
 
             assert_eq!(
-                foundation.create_replay_player(&corrupt, 1).unwrap_err(),
+                unsafe { foundation.create_replay_player_from_bytes(&corrupt, 1) }.unwrap_err(),
                 Error::NativeFailure
             );
             assert_eq!(foundation.activity(), FoundationActivity::default());
@@ -386,7 +437,7 @@ fn foundation_subprocess_case() {
                 unsafe { ffi::b3GetLengthUnitsPerMeter() }.to_bits(),
                 foundation.config().length_units_per_meter.to_bits()
             );
-            assert!(!foundation.validate_replay(&corrupt, 1).unwrap());
+            assert!(!unsafe { foundation.validate_replay_bytes(&corrupt, 1) }.unwrap());
             assert_eq!(foundation.activity(), FoundationActivity::default());
             assert_eq!(
                 unsafe { ffi::b3GetLengthUnitsPerMeter() }.to_bits(),
@@ -411,18 +462,26 @@ fn replay_rejects_bad_step_and_broken_framing() -> boxddd::Result<()> {
         let [a, b, c] = original[step + 1..step + 4].try_into().unwrap();
         step += 4 + u32::from_le_bytes([a, b, c, 0]) as usize;
     }
+    // SAFETY: these specific framing errors are rejected by Rust preflight,
+    // before any native dispatch. No arbitrary native payload is exercised.
     let reject = |bytes: &[u8]| {
         let error = Error::InvalidValue {
             context: "recording.replay_bytes",
             reason: InvalidValueReason::Malformed,
         };
         assert_eq!(
-            foundation.create_replay_player(bytes, 1).unwrap_err(),
+            unsafe { foundation.create_replay_player_from_bytes(bytes, 1) }.unwrap_err(),
             error
         );
-        assert_eq!(foundation.validate_replay(bytes, 1).unwrap_err(), error);
+        assert_eq!(
+            unsafe { foundation.validate_replay_bytes(bytes, 1) }.unwrap_err(),
+            error
+        );
     };
     let mut bad = original.clone();
+    bad.push(0);
+    reject(&bad);
+    bad.clone_from(&original);
     bad[step + 12..step + 16].copy_from_slice(&5000_i32.to_le_bytes());
     reject(&bad);
     bad.clone_from(&original);

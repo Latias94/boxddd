@@ -52,10 +52,6 @@ pub struct NativeAbi {
     /// Upper bound on the per-shape AABB margin (`B3_MAX_AABB_MARGIN`).
     pub max_aabb_margin_per_meter: f32,
     pub huge_per_meter: f32,
-    /// Compatibility alias for `huge_per_meter`, always at one unit per meter.
-    /// Use `huge(units)` for a configured length scale.
-    #[doc(hidden)]
-    pub huge: f32,
     pub compiled_validation: u8,
     pub compiled_double_precision: u8,
 }
@@ -137,7 +133,6 @@ fn external_abi() -> NativeAbi {
         speculative_distance_per_meter: 4.0 * 0.005,
         max_aabb_margin_per_meter: 0.05,
         huge_per_meter,
-        huge: huge_per_meter,
         compiled_validation: u8::from(COMPILED_VALIDATION_ENABLED),
         compiled_double_precision: u8::from(double),
     }

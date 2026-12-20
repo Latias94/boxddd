@@ -3,13 +3,12 @@ use super::{
     DynamicTreeClosestResult, DynamicTreeFilter, DynamicTreeHit, DynamicTreeProxyId,
     DynamicTreeRayCastHit, ProxyEntry,
 };
-use crate::collision::{BoxCastInput, RayCastInput};
+use crate::collision::{BoxCastInput, RayCastInput, validated_ray};
 use crate::core::validation;
 use crate::core::{
     callback_state::{self, LocalCallbackState},
     provenance::OwnerToken,
 };
-use crate::error::InvalidValueReason;
 use crate::error::{Error, Result};
 use crate::query::TreeStats;
 use crate::types::{Aabb, Vec3};
@@ -172,8 +171,7 @@ impl DynamicTree {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         {
-            let input = input.validate()?;
-            let raw_input = input.raw();
+            let raw_input = validated_ray(input)?;
             let owner_call_frame = callback_state::OwnerCallFrame::enter();
             let inner = self.inner();
             let mut ctx = RayCastContext {
@@ -185,30 +183,20 @@ impl DynamicTree {
             let stats = {
                 let _call = self.enter_call()?;
                 super::check_traversal(&inner.raw)?;
-                if !unsafe { ffi::b3IsValidRay(&raw_input) } {
-                    None
-                } else {
-                    Some(unsafe {
-                        ffi::b3DynamicTree_RayCast(
-                            &inner.raw,
-                            &raw_input,
-                            filter.mask_bits,
-                            filter.require_all_bits,
-                            Some(ray_cast_trampoline::<F>),
-                            (&mut ctx as *mut RayCastContext<_>).cast(),
-                        )
-                    })
+                unsafe {
+                    ffi::b3DynamicTree_RayCast(
+                        &inner.raw,
+                        &raw_input,
+                        filter.mask_bits,
+                        filter.require_all_bits,
+                        Some(ray_cast_trampoline::<F>),
+                        (&mut ctx as *mut RayCastContext<_>).cast(),
+                    )
                 }
             };
             let callback_result = ctx.state.drain();
             drop(ctx);
             drop(owner_call_frame);
-            let Some(stats) = stats else {
-                return Err(validation::invalid(
-                    "ray_cast.max_fraction",
-                    InvalidValueReason::OutOfRange,
-                ));
-            };
             callback_result?;
             Ok(TreeStats::from_raw(stats))
         }

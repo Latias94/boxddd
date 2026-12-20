@@ -113,6 +113,15 @@ pub(crate) fn length_units_per_meter() -> Result<f32> {
         .length_units_per_meter)
 }
 
+/// Matches b3IsValidRay, including its strict upper bound at the active scale.
+pub(crate) fn ray_max_fraction(context: &'static str, fraction: f32) -> Result<()> {
+    nonnegative(context, fraction)?;
+    if fraction >= native_abi().huge(length_units_per_meter()?) {
+        return Err(invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
+}
+
 pub(crate) fn name_length(context: &'static str, len: usize) -> Result<()> {
     if len > 64 * 1024 {
         return Err(invalid(context, InvalidValueReason::OutOfRange));

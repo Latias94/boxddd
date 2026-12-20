@@ -1,3 +1,4 @@
+use super::convex::{Convex, MassChange};
 use super::*;
 use crate::error::InvalidValueReason;
 use crate::query::ShapeRayHit;
@@ -47,6 +48,11 @@ impl World {
             .state()
             .storage
             .resolve_body(unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) })?;
+        if update_body_mass
+            && unsafe { ffi::b3Body_GetType(body.into_raw()) } == BodyType::Dynamic.into_raw()
+        {
+            self.validate_mass_budget(body, MassChange::Remove(shape_id))?;
+        }
         unsafe { ffi::b3DestroyShape(shape_id.into_raw(), update_body_mass) };
         if update_body_mass {
             self.state_mut().storage.mass_from_shapes(body);
@@ -78,7 +84,8 @@ impl World {
         Ok(unsafe { ffi::b3Shape_IsSensor(shape_id.into_raw()) })
     }
 
-    /// Tries to set the shape name.
+    /// Sets the shape name. As with [`ShapeDef::name`], keep it within 255 bytes
+    /// for replay portability. This Box3D decoder truncates names longer than 256 bytes.
     pub fn set_shape_name(&mut self, shape_id: ShapeId, name: impl Into<Vec<u8>>) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let name = name.into();
@@ -118,10 +125,14 @@ impl World {
                 .state()
                 .storage
                 .resolve_body(unsafe { ffi::b3Shape_GetBody(raw) })?;
-            if unsafe { ffi::b3Shape_GetDensity(raw) } == density {
-                if !self.state().storage.dirty_mass_bodies.contains(&body) {
-                    return Ok(());
-                }
+            let unchanged = unsafe { ffi::b3Shape_GetDensity(raw) } == density;
+            if unchanged && !self.state().storage.dirty_mass_bodies.contains(&body) {
+                return Ok(());
+            }
+            if unsafe { ffi::b3Body_GetType(body.into_raw()) } == BodyType::Dynamic.into_raw() {
+                self.validate_mass_budget(body, MassChange::Density(shape_id, density))?;
+            }
+            if unchanged {
                 // SetDensity returns early on equality, even when mass is dirty.
                 unsafe { ffi::b3Body_ApplyMassFromShapes(body.into_raw()) };
             } else {
@@ -353,6 +364,7 @@ impl World {
         let origin = origin.into().validate()?;
         let translation = translation.into().validate()?;
         let _call = self.enter_shape_call(shape_id)?;
+        validation::ray_max_fraction("shape.cast_ray.max_fraction", 1.0)?;
         let raw = unsafe {
             ffi::b3Shape_RayCast(
                 shape_id.into_raw(),
@@ -554,9 +566,9 @@ impl World {
         sphere.validate()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
-        validate_replacement(shape_id, |xf| unsafe {
-            ffi::b3ComputeSphereAABB(sphere.raw(), xf)
-        })?;
+        ensure_mutable_material_shape(shape_id)?;
+        Convex::Sphere(*sphere.raw())
+            .validate_proxy(unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) })?;
         unsafe { ffi::b3Shape_SetSphere(shape_id.into_raw(), sphere.raw()) };
         self.state_mut()
             .storage
@@ -572,9 +584,9 @@ impl World {
         capsule.validate()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
-        validate_replacement(shape_id, |xf| unsafe {
-            ffi::b3ComputeCapsuleAABB(capsule.raw(), xf)
-        })?;
+        ensure_mutable_material_shape(shape_id)?;
+        Convex::Capsule(*capsule.raw())
+            .validate_proxy(unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) })?;
         unsafe { ffi::b3Shape_SetCapsule(shape_id.into_raw(), capsule.raw()) };
         self.state_mut()
             .storage
@@ -589,9 +601,9 @@ impl World {
         callback_state::check_not_in_callback()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
-        validate_replacement(shape_id, |xf| unsafe {
-            ffi::b3ComputeHullAABB(hull.as_ptr(), xf)
-        })?;
+        ensure_mutable_material_shape(shape_id)?;
+        Convex::Hull(hull.as_hull_data())
+            .validate_proxy(unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) })?;
         unsafe { ffi::b3Shape_SetHull(shape_id.into_raw(), hull.as_ptr()) };
         self.state_mut()
             .storage
@@ -624,7 +636,8 @@ impl World {
             }
             None => return Err(Error::NativeFailure),
         }
-        validate_replacement(shape_id, |xf| unsafe {
+        ensure_mutable_material_shape(shape_id)?;
+        validate_proxy(unsafe { ffi::b3Body_GetTransform(body) }, |xf| unsafe {
             ffi::b3ComputeMeshAABB(mesh_ptr, xf, scale.into_raw())
         })?;
         unsafe { ffi::b3Shape_SetMesh(shape_id.into_raw(), mesh_ptr, scale.into_raw()) };
@@ -640,7 +653,7 @@ impl World {
     }
 }
 
-fn native_shape_type(shape_id: ShapeId) -> Result<ShapeType> {
+pub(super) fn native_shape_type(shape_id: ShapeId) -> Result<ShapeType> {
     ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(shape_id.into_raw()) })
         .ok_or(Error::NativeFailure)
 }
@@ -663,16 +676,6 @@ fn ensure_mutable_material_shape(shape_id: ShapeId) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn validate_replacement(
-    shape_id: ShapeId,
-    bounds: impl FnOnce(ffi::b3Transform) -> ffi::b3AABB,
-) -> Result<()> {
-    // Native replacement also leaves the world's compound count unchanged.
-    ensure_mutable_material_shape(shape_id)?;
-    let transform = unsafe { ffi::b3Body_GetTransform(ffi::b3Shape_GetBody(shape_id.into_raw())) };
-    validate_proxy(transform, bounds)
 }
 
 /// Mirror b3ComputeFatShapeAABB, then allow for the largest margin used by

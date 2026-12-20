@@ -76,7 +76,6 @@ typedef struct BoxdddNativeAbi {
     float speculative_distance_per_meter;
     float max_aabb_margin_per_meter;
     float huge_per_meter;
-    float huge;
     uint8_t compiled_validation;
     uint8_t compiled_double_precision;
 } BoxdddNativeAbi;
@@ -115,7 +114,6 @@ BoxdddNativeAbi boxddd_sys_native_abi(void) {
         .speculative_distance_per_meter = 4.0f * 0.005f,
         .max_aabb_margin_per_meter = 0.05f,
         .huge_per_meter = BOXDDD_EXPECT_DOUBLE ? 1.0e9f : 1.0e5f,
-        .huge = BOXDDD_EXPECT_DOUBLE ? 1.0e9f : 1.0e5f,
         .compiled_validation = B3_ENABLE_VALIDATION != 0,
         .compiled_double_precision = sizeof(b3Pos) == 3 * sizeof(double),
     };

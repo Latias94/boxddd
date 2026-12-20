@@ -29,7 +29,7 @@ fn main() -> boxddd::Result<()> {
     session.finish()?;
     drop(world);
 
-    let mut player = foundation.create_replay_player(recording.bytes()?, 1)?;
+    let mut player = foundation.create_replay_player(&recording, 1)?;
     while player.step_frame()? {}
     let frame = player.frame()?;
     let diverged = player.has_diverged()?;

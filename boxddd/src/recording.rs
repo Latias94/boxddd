@@ -19,6 +19,11 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 /// Owning handle for a Box3D recording stream.
+///
+/// Populate it through [`World::record`] before replay. While attached, reads
+/// fail with [`Error::RecordingInUse`]. If the native recorder overflows, reads
+/// and finalization fail with [`Error::AllocationFailed`] until a new session
+/// resets the buffer.
 #[derive(Debug)]
 pub struct Recording {
     owner: Option<RecordingOwner>,
@@ -46,19 +51,28 @@ pub(crate) struct RecordingActivity {
     buffer: NonNull<ffi::b3Recording>,
 }
 
+// A negative size is the native recorder's latched growth or payload overflow.
+fn recording_size(buffer: NonNull<ffi::b3Recording>) -> Result<usize> {
+    let raw_size = unsafe { ffi::b3Recording_GetSize(buffer.as_ptr()) };
+    usize::try_from(raw_size).map_err(|_| Error::AllocationFailed)
+}
+
 impl RecordingActivity {
     fn is_active(&self) -> bool {
         self.state.get() != RecordingState::Detached
     }
 
+    pub(crate) fn check_step_ready(&self) -> Result<()> {
+        // Leave room for a full u24 payload before the signed capacity doubling limit.
+        if self.is_active() && recording_size(self.buffer)? > i32::MAX as usize / 2 - (1 << 24) {
+            return Err(Error::AllocationFailed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn begin_step(&self) -> Result<()> {
+        self.check_step_ready()?;
         if self.is_active() {
-            // An attached activity keeps the native buffer alive. Leave room for
-            // a full u24 payload before the signed capacity doubling limit.
-            let size = unsafe { ffi::b3Recording_GetSize(self.buffer.as_ptr()) };
-            if !(0..=i32::MAX / 2 - (1 << 24)).contains(&size) {
-                return Err(Error::AllocationFailed);
-            }
             self.state.set(RecordingState::Stepping);
         }
         Ok(())
@@ -113,7 +127,12 @@ impl Recording {
     }
 
     /// Loads a recording buffer from a file.
-    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
+    ///
+    /// # Safety
+    /// The file must contain an unmodified recording produced by a compatible
+    /// Box3D version and remain unchanged during loading. Replay dispatches
+    /// native calls whose preconditions cannot be verified from untrusted data.
+    pub unsafe fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
         callback_state::check_not_in_callback()?;
         let path = path_to_cstring(path)?;
         let _call = Foundation::enter_transient_call()?;
@@ -135,7 +154,7 @@ impl Recording {
         let bytes = {
             let _call = Foundation::enter_transient_call()?;
             self.check_inactive()?;
-            self.native_bytes().to_vec()
+            self.native_bytes()?.to_vec()
         };
 
         let mut file = File::create(path).map_err(|_| Error::RecordingIoFailed)?;
@@ -150,7 +169,7 @@ impl Recording {
     pub fn len(&self) -> Result<usize> {
         let _call = Foundation::enter_transient_call()?;
         self.check_inactive()?;
-        Ok(unsafe { ffi::b3Recording_GetSize(self.raw_ptr()) }.max(0) as usize)
+        recording_size(self.owner().raw)
     }
 
     /// Returns whether the recording buffer currently has no bytes.
@@ -164,7 +183,7 @@ impl Recording {
     pub fn bytes(&self) -> Result<&[u8]> {
         let _call = Foundation::enter_transient_call()?;
         self.check_inactive()?;
-        Ok(self.native_bytes())
+        self.native_bytes()
     }
 
     /// Copies the raw recording bytes into an owned vector.
@@ -173,14 +192,16 @@ impl Recording {
     }
 
     #[inline]
-    fn native_bytes(&self) -> &[u8] {
-        let size = unsafe { ffi::b3Recording_GetSize(self.raw_ptr()) }.max(0) as usize;
-        let data = unsafe { ffi::b3Recording_GetData(self.raw_ptr()) };
-        if data.is_null() || size == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(data, size) }
+    fn native_bytes(&self) -> Result<&[u8]> {
+        let size = recording_size(self.owner().raw)?;
+        if size == 0 {
+            return Ok(&[]);
         }
+        let data = unsafe { ffi::b3Recording_GetData(self.raw_ptr()) };
+        if data.is_null() {
+            return Err(Error::AllocationFailed);
+        }
+        Ok(unsafe { std::slice::from_raw_parts(data, size) })
     }
 
     fn check_inactive(&self) -> Result<()> {
@@ -281,7 +302,8 @@ impl RecordingSession<'_> {
             self.world.check_world_valid()?;
         }
         if self.activity.stop() {
-            Ok(())
+            // Stop writes the registry and may itself latch an overflow.
+            recording_size(self.activity.buffer).map(|_| ())
         } else {
             Err(Error::RecordingInUse)
         }
@@ -357,6 +379,48 @@ fn path_to_cstring(path: impl AsRef<Path>) -> Result<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_payload_overflow_reaches_all_recording_consumers() -> Result<()> {
+        unsafe extern "C" {
+            fn b3RecCommitRecord(
+                rec: *mut ffi::b3Recording,
+                opcode: u8,
+                payload: *const u8,
+                size: i32,
+            );
+        }
+        let f = Foundation::initialize_default()?;
+        let mut world = f.create_world(f.world_def())?;
+        let mut recording = Recording::with_capacity(16)?;
+        let mut session = world.record(&mut recording)?;
+        let payload = vec![0; 1 << 24];
+        // The recorder rejects this payload before any opcode can be appended.
+        unsafe {
+            b3RecCommitRecord(
+                session.activity.buffer.as_ptr(),
+                0,
+                payload.as_ptr(),
+                payload.len() as i32,
+            )
+        };
+        let error = Error::AllocationFailed;
+        assert_eq!(
+            session.world().check_step_ready(0.01, 1).unwrap_err(),
+            error
+        );
+        assert_eq!(session.world().step(0.01, 1).unwrap_err(), error);
+        assert_eq!(session.finish().unwrap_err(), error);
+        assert_eq!(recording.len().unwrap_err(), error);
+        assert_eq!(recording.bytes().unwrap_err(), error);
+        assert_eq!(recording.to_vec().unwrap_err(), error);
+        assert_eq!(recording.save_to_file("").unwrap_err(), error);
+        assert_eq!(f.create_replay_player(&recording, 1).unwrap_err(), error);
+        assert_eq!(f.validate_replay(&recording, 1).unwrap_err(), error);
+        world.record(&mut recording)?.finish()?;
+        assert!(!recording.is_empty()?);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

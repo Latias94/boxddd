@@ -212,11 +212,23 @@ pub(super) fn validate_joint_angle_range(
     bounded(context, upper, -LIMIT, LIMIT)
 }
 
+pub(super) fn validate_distance_length(length: f32) -> Result<()> {
+    let units = validation::length_units_per_meter()?;
+    let abi = validation::native_abi();
+    bounded(
+        "distance_joint.length",
+        length,
+        abi.linear_slop(units),
+        abi.huge(units),
+    )
+}
+
 pub(super) fn validate_distance_range(min: f32, max: f32) -> Result<()> {
     let context = "distance_joint.length_range";
     super::validate_length_range(context, min, max)?;
-    // Creation clamps only the minimum to linear slop, so reject an inverted result.
-    if max < validation::native_abi().linear_slop(validation::length_units_per_meter()?) {
+    let units = validation::length_units_per_meter()?;
+    let abi = validation::native_abi();
+    if min < abi.linear_slop(units) || max > abi.huge(units) {
         return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
     }
     Ok(())
@@ -375,7 +387,7 @@ impl DistanceJointDef {
 
     pub(super) fn validate(&self) -> Result<()> {
         self.common.validate()?;
-        validation::positive("distance_joint.length", self.length)?;
+        validate_distance_length(self.length)?;
         validation::ordered(
             "distance_joint.spring_force_range",
             self.lower_spring_force,
@@ -387,6 +399,9 @@ impl DistanceJointDef {
         if let Some(max_length) = self.max_length {
             validation::nonnegative("distance_joint.max_length", max_length)?;
             validate_distance_range(self.min_length, max_length)?;
+        } else if self.min_length != 0.0 {
+            // Zero with no explicit maximum selects the native default range.
+            validate_distance_length(self.min_length)?;
         }
         validation::nonnegative("distance_joint.max_motor_force", self.max_motor_force)?;
         validation::finite("distance_joint.motor_speed", self.motor_speed)
@@ -1111,6 +1126,7 @@ pub struct MotionLockJointDef {
     pub lock_linear_x: bool,
     pub lock_linear_y: bool,
     pub lock_linear_z: bool,
+    /// Locks rotation about joint frame A's X and Y axes, leaving Z rotation free.
     pub lock_angular_xy: bool,
 }
 impl MotionLockJointDef {

@@ -9,7 +9,7 @@ impl World {
     /// [`Error::ForeignHandle`], respectively.
     pub fn set_distance_joint_length(&mut self, joint_id: JointId, length: f32) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::positive("distance_joint.length", length)?;
+        validate_distance_length(length)?;
         family_method!(self, joint_id, JointType::Distance, {
             unsafe { ffi::b3DistanceJoint_SetLength(joint_id.into_raw(), length) };
         })

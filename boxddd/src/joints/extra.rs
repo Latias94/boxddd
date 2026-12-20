@@ -64,7 +64,7 @@ impl World {
         })
     }
 
-    /// Locks or unlocks angular motion.
+    /// Locks or unlocks rotation about joint frame A's X and Y axes. Z rotation stays free.
     pub fn enable_motion_lock_joint_angular_lock(
         &mut self,
         joint_id: JointId,
@@ -75,7 +75,7 @@ impl World {
         })
     }
 
-    /// Returns whether angular motion is locked.
+    /// Returns whether rotation about joint frame A's X and Y axes is locked. Z remains free.
     pub fn motion_lock_joint_angular_lock_enabled(&self, joint_id: JointId) -> Result<bool> {
         family_method!(self, joint_id, JointType::MotionLock, {
             unsafe { ffi::b3MotionLockJoint_IsAngularLockEnabled(joint_id.into_raw()) }

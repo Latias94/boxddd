@@ -497,6 +497,7 @@ pub(crate) enum ShapeResource {
 
 mod body_api;
 pub use body_api::BodyToiHit;
+mod convex;
 mod creation;
 pub(crate) mod creation_transaction;
 mod lifecycle;

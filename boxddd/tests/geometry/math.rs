@@ -273,8 +273,10 @@ fn assert_close(actual: f32, expected: f32) {
 
 #[test]
 fn bounds_follow_native_precision_and_position_keeps_world_precision() -> boxddd::Result<()> {
-    Foundation::initialize_default()?;
-    let limit = boxddd_sys::native_abi().huge;
+    let units = Foundation::initialize_default()?
+        .config()
+        .length_units_per_meter;
+    let limit = boxddd_sys::native_abi().huge(units);
     let mut aabb = Aabb {
         lower_bound: Vec3::ZERO,
         upper_bound: Vec3::new(limit, 0.0, 0.0),

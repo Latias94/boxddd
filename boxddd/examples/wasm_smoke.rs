@@ -97,7 +97,9 @@ fn assert_wasm_thread_guardrails() -> boxddd::Result<()> {
         Error::UnsupportedOnWasm
     );
     assert_eq!(
-        foundation.validate_replay(&[0], 2).unwrap_err(),
+        foundation
+            .validate_replay(&boxddd::Recording::new()?, 2)
+            .unwrap_err(),
         Error::UnsupportedOnWasm
     );
     Ok(())

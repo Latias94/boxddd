@@ -24,17 +24,89 @@ pub(crate) fn allocation(context: &'static str, count: usize, stride: usize) -> 
 }
 
 fn blob(context: &'static str, sections: &[usize]) -> Result<()> {
+    check_sections(context, sections.iter().copied())
+}
+
+fn check_sections(context: &'static str, sections: impl IntoIterator<Item = usize>) -> Result<()> {
     let mut total = 0usize;
-    for &size in sections {
-        let aligned = size
+    for size in sections {
+        total = size
             .checked_next_multiple_of(8)
-            .ok_or_else(|| range(context))?;
-        total = total
-            .checked_add(aligned)
+            .and_then(|aligned| total.checked_add(aligned))
             .filter(|&n| n <= LIMIT)
             .ok_or_else(|| range(context))?;
     }
     Ok(())
+}
+
+pub(super) fn hull_points(point_count: usize) -> Result<i32> {
+    const CONTEXT: &str = "hull.points";
+    if !(4..=LIMIT - 4).contains(&point_count) {
+        return Err(range(CONTEXT));
+    }
+    let vertex = validation::native_abi().qh_vertex_size;
+    let ptr = size_of::<usize>();
+    // b3ComputeHullWorkSizes caps every other array at the maximum live hull.
+    // A half-edge has five pointers and an int. A face includes the conflict
+    // sentinel vertex and the final index/flag pair, padded to pointer alignment.
+    let edge = 6 * ptr;
+    let face = 4 * ptr
+        + size_of::<ffi::b3Plane>()
+        + size_of::<ffi::b3Vec3>()
+        + 3 * size_of::<i32>()
+        + vertex
+        + (size_of::<i32>() + 1).next_multiple_of(ptr);
+    let m = ffi::B3_MAX_HULL_VERTICES as usize;
+    blob(
+        CONTEXT,
+        &[
+            allocation(CONTEXT, point_count + 4, vertex)?,
+            (24 * m - 48).max(48) * edge,
+            (5 * m - 10).max(16) * face,
+            (3 * m - 6).max(6) * ptr,     // horizon
+            (3 * m - 6).max(6) * ptr,     // cone
+            (2 * m - 4).max(4) * ptr,     // merged faces
+            (2 * m - 4).max(4) * 4 * ptr, // b3HorizonFrame
+            allocation(CONTEXT, point_count, size_of::<ffi::b3Vec3>())?,
+        ],
+    )?;
+    Ok(point_count as i32)
+}
+
+/// Checks a conservative bound on compound storage before cooking. Count every
+/// child material slot, but supply each shared hull or mesh byte count only once.
+pub fn validate_compound_layout(
+    child_count: usize,
+    material_slots: usize,
+    unique_materials: usize,
+    shared_geometry_bytes: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    if !(1..ffi::B3_MAX_CHILD_SHAPES as usize).contains(&child_count) {
+        return Err(range("compound.children"));
+    }
+    if material_slots < child_count
+        || !(1..=material_slots.min(u16::MAX as usize)).contains(&unique_materials)
+    {
+        return Err(range("compound.materials"));
+    }
+    let abi = validation::native_abi();
+    let bytes = |count, stride| allocation("compound.layout", count, stride);
+    // Staging uses the full slot count, even when the packed table is shared.
+    bytes(material_slots, size_of::<ffi::b3SurfaceMaterial>())?;
+    // Bound the dense tree and each instance by their largest native stride.
+    // Convex children store their material index inline. Counting it again
+    // here conservatively covers the separate mesh indirection array.
+    let sections = [
+        abi.compound_header_size,
+        bytes(2 * child_count, abi.compound_node_size)?,
+        bytes(unique_materials, size_of::<ffi::b3SurfaceMaterial>())?,
+        bytes(child_count, abi.compound_child_size)?,
+        bytes(material_slots, size_of::<u16>())?,
+    ];
+    check_sections(
+        "compound.layout",
+        sections.into_iter().chain(shared_geometry_bytes),
+    )
 }
 
 /// Checks the generated grid dimensions and material count, allowing for edge identification.
@@ -194,6 +266,40 @@ pub fn validate_mesh_scale(scale: Vec3) -> Result<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quickhull_budget_includes_fixed_workspace() -> Result<()> {
+        crate::Foundation::initialize_default()?;
+        let vertex = validation::native_abi().qh_vertex_size;
+        let variable_only = (LIMIT - 4 * vertex) / (vertex + size_of::<ffi::b3Vec3>());
+        assert_eq!(hull_points(4)?, 4);
+        for count in [
+            3,
+            variable_only,
+            100_000_000,
+            i32::MAX as usize - 2,
+            usize::MAX,
+        ] {
+            assert_eq!(hull_points(count), Err(range("hull.points")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compound_budget_checks_aligned_sections_and_unique_materials() -> Result<()> {
+        crate::Foundation::initialize_default()?;
+        validate_compound_layout(256, 65536, 65535, [128])?;
+        assert_eq!(
+            validate_compound_layout(256, 65536, 65536, [128]),
+            Err(range("compound.materials"))
+        );
+        assert_eq!(
+            validate_compound_layout(2, 2, 1, [LIMIT / 2, LIMIT / 2]),
+            Err(range("compound.layout"))
+        );
+        assert!(validate_compound_layout(1, 1, 1, [usize::MAX]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn indexed_mesh_budget_includes_optional_cooking_storage() -> Result<()> {

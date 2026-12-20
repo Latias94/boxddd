@@ -26,7 +26,7 @@ use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::hierarchy::ChildOf;
 use bevy_ecs::message::{Message, MessageWriter};
 use bevy_ecs::prelude::{
-    Changed, Commands, Entity, NonSend, NonSendMut, Or, Query, Res, With, Without,
+    Changed, Commands, Entity, Has, NonSend, NonSendMut, Or, Query, Res, With, Without,
 };
 use bevy_ecs::query::Allow;
 use bevy_ecs::system::SystemParam;
@@ -67,6 +67,7 @@ pub type MissingShapeQuery<'w, 's> = Query<
     's,
     (
         Entity,
+        Has<RigidBody>,
         Option<&'static ChildOf>,
         &'static Collider,
         Option<&'static PhysicsMaterial>,
@@ -233,7 +234,10 @@ pub type ChangedBodyTypes<'w, 's> = Query<
     'w,
     's,
     (Entity, &'static BoxdddBody, &'static RigidBody),
-    (Changed<RigidBody>, Allow<Disabled>),
+    (
+        Or<(Changed<RigidBody>, Changed<BoxdddBody>)>,
+        Allow<Disabled>,
+    ),
 >;
 
 /// Updates existing native bodies in place before applying inputs or stepping.
@@ -261,14 +265,17 @@ pub fn apply_body_types(
             registry.pending_body_types.remove(&entity);
         }
     }
-    registry
-        .pending_body_types
-        .retain(|&entity, &mut (id, kind)| {
-            let result = world.set_body_type(id, kind.into());
-            let retry = result.is_err();
-            apply_control_result(&settings, &mut errors, entity, result);
-            retry
-        });
+    let mut pending = std::mem::take(&mut registry.pending_body_types);
+    pending.retain(|&entity, &mut (id, kind)| {
+        let result = world.set_body_type(id, kind.into());
+        if result.is_ok() {
+            registry.invalidate_synced_pose(entity, id);
+            return false;
+        }
+        apply_control_result(&settings, &mut errors, entity, result);
+        true
+    });
+    registry.pending_body_types = pending;
 }
 
 /// Creates native Box3D shapes for entities with [`Collider`] but no [`BoxdddShape`].
@@ -285,26 +292,27 @@ pub fn create_missing_shapes(
         return;
     };
 
-    for (entity, parent, collider, material, transform) in &colliders {
+    for (entity, has_own_rigid_body, parent, collider, material, transform) in &colliders {
         if context.registry.shape_id(entity).is_some() {
             continue;
         }
         let own_body = context.registry.body_id(entity);
-        let body = match resolve_collider_body(own_body, parent, &context.registry) {
-            Ok(body) => body,
-            Err(error) => {
-                report_error(
-                    &settings,
-                    &mut errors,
-                    BoxdddErrorMessage {
-                        operation: BoxdddOperation::CreateShape,
-                        entity: Some(entity),
-                        error,
-                    },
-                );
-                continue;
-            }
-        };
+        let body =
+            match resolve_collider_body(has_own_rigid_body, own_body, parent, &context.registry) {
+                Ok(body) => body,
+                Err(error) => {
+                    report_error(
+                        &settings,
+                        &mut errors,
+                        BoxdddErrorMessage {
+                            operation: BoxdddOperation::CreateShape,
+                            entity: Some(entity),
+                            error,
+                        },
+                    );
+                    continue;
+                }
+            };
         let descriptor = shape_descriptor(own_body, *collider, material, transform);
         let result = collider.validate().and_then(|()| {
             create_shape(
@@ -401,12 +409,16 @@ fn shape_descriptor(
 }
 
 fn resolve_collider_body(
+    has_own_rigid_body: bool,
     own_body: Option<BodyId>,
     parent: Option<&ChildOf>,
     registry: &PhysicsRegistry,
 ) -> boxddd::Result<BodyId> {
-    own_body
-        .or_else(|| parent.and_then(|link| registry.body_id(link.parent())))
+    if has_own_rigid_body {
+        return own_body.ok_or_else(|| invalid_combination("collider.body"));
+    }
+    parent
+        .and_then(|link| registry.body_id(link.parent()))
         .ok_or_else(|| invalid_combination("collider.parent"))
 }
 
@@ -423,6 +435,10 @@ fn resolve_joint_bodies(
     Ok([body_a, body_b])
 }
 
+fn step_inputs_ready(world: &boxddd::World, time_step: f32, sub_step_count: i32) -> bool {
+    world.check_step_ready(time_step, sub_step_count).is_ok()
+}
+
 /// Applies velocity, force, and one-shot impulse components to native bodies.
 pub fn apply_body_controls(
     mut commands: Commands,
@@ -432,14 +448,13 @@ pub fn apply_body_controls(
     controls: BodyControlQuery,
     time: Res<Time<Fixed>>,
 ) {
-    // step_world reports the rejection. Leave all inputs pending for a valid tick.
-    let delta = time.delta_secs();
-    if !delta.is_finite() || delta < 0.0 || !(1..=1024).contains(&settings.sub_step_count) {
-        return;
-    }
     let Some((world, registry)) = context.world_and_registry_mut() else {
         return;
     };
+    // step_world reports the rejection. Leave all inputs pending for a valid tick.
+    if !step_inputs_ready(world, time.delta_secs(), settings.sub_step_count) {
+        return;
+    }
 
     for (entity, body, linear_velocity, angular_velocity, force, impulse) in &controls {
         if registry.body_id(entity) != Some(body.id()) {

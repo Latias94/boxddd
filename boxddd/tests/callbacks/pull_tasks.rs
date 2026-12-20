@@ -214,7 +214,7 @@ fn worker_filter_drop_releases_world_before_task_returns() {
             drop(world);
             assert_eq!(unsafe { ffi::b3GetWorldCount() }, count);
             assert_eq!(f.activity(), baseline);
-            let _player = f.create_replay_player(recording.bytes()?, 1)?;
+            let _player = f.create_replay_player(&recording, 1)?;
             Ok(())
         },
     );

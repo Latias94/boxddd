@@ -68,8 +68,13 @@ with pregenerated bindings. Normal builds need neither CMake nor libclang.
 | `serde` | Serialize and deserialize supported Rust value types. |
 | `mint`, `glam`, `nalgebra` | Enable conversions for mint 0.5, glam 0.34 or nalgebra 0.35. |
 
-The Bevy plugin has one optional feature, `debug-gizmos`. See the [Bevy guide](bevy_boxddd/README.md)
-for setup and examples.
+The Bevy plugin has no default features. See the [Bevy guide](bevy_boxddd/README.md) for setup and examples.
+
+| `bevy_boxddd` feature | Effect |
+| --- | --- |
+| `debug-gizmos` | Enable Bevy gizmo rendering for physics debug draw commands. |
+| `validate` | Forward `boxddd/validate` to enable native validation in optimized builds. |
+| `double-precision` | Forward `boxddd/double-precision` for `f64` world positions. Bevy transforms still use `f32`. |
 
 ## Run the examples
 

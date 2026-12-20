@@ -61,6 +61,8 @@ pub struct BodyDef {
     /// Non-negative speed threshold used for sleeping.
     pub sleep_threshold: f32,
     /// Optional UTF-8 debug name copied by Box3D during creation.
+    /// Keep names within 255 bytes for replay portability. This Box3D
+    /// decoder truncates names longer than 256 bytes, possibly mid-codepoint.
     pub name: Option<String>,
     /// Whether the body may sleep.
     pub enable_sleep: bool,
@@ -120,6 +122,9 @@ impl BodyDef {
         validation::nonnegative("body.angular_damping", self.angular_damping)?;
         validation::finite("body.gravity_scale", self.gravity_scale)?;
         validation::nonnegative("body.sleep_threshold", self.sleep_threshold)?;
+        if let Some(name) = &self.name {
+            validation::name_length("body.name", name.len())?;
+        }
         Ok(())
     }
 

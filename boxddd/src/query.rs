@@ -1,6 +1,6 @@
 use crate::collision::{ShapeCastInput, ShapeProxy};
-use crate::core::callback_state;
 use crate::core::callback_state::LocalCallbackState;
+use crate::core::{callback_state, validation};
 use crate::error::{Error, Result};
 use crate::shapes::Capsule;
 use crate::types::{Aabb, Plane, Pos, ShapeId, Vec3};
@@ -481,16 +481,10 @@ impl World {
         filter: QueryFilter,
     ) -> Result<Vec<RayHit>> {
         let mut out = Vec::new();
-        self.visit_cast_ray_filtered(
-            origin,
-            translation,
-            filter,
-            |hit| {
-                out.push(hit);
-                1.0
-            },
-            true,
-        )?;
+        self.visit_cast_ray_static(origin, translation, filter, |hit| {
+            out.push(hit);
+            1.0
+        })?;
         Ok(out)
     }
 
@@ -538,6 +532,20 @@ impl World {
     {
         self.visit_cast_ray_filtered(origin, translation, filter, visitor, false)
     }
+    /// Visits ray hits from the static broad-phase tree only.
+    pub fn visit_cast_ray_static<F>(
+        &self,
+        origin: impl Into<Pos>,
+        translation: impl Into<Vec3>,
+        filter: QueryFilter,
+        visitor: F,
+    ) -> Result<TreeStats>
+    where
+        F: FnMut(RayHit) -> f32,
+    {
+        self.visit_cast_ray_filtered(origin, translation, filter, visitor, true)
+    }
+
     fn visit_cast_ray_filtered<F>(
         &self,
         origin: impl Into<Pos>,
@@ -550,6 +558,7 @@ impl World {
         F: FnMut(RayHit) -> f32,
     {
         callback_state::check_not_in_callback()?;
+        validation::ray_max_fraction("world.cast_ray.max_fraction", 1.0)?;
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let result = (move || {
             let origin = origin.into().validate()?;
@@ -594,6 +603,7 @@ impl World {
         filter: QueryFilter,
     ) -> Result<Option<RayClosestHit>> {
         callback_state::check_not_in_callback()?;
+        validation::ray_max_fraction("world.cast_ray.max_fraction", 1.0)?;
         let origin = origin.into().validate()?;
         let translation = translation.into().validate()?;
         let _call = self.enter_world_call()?;

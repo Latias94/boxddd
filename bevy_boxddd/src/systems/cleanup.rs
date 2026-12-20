@@ -73,6 +73,16 @@ pub(crate) fn discard_joint(
     }
 }
 
+type Declared<'w, 's, Handle, Filter> =
+    Query<'w, 's, Option<&'static Handle>, (Allow<Disabled>, Filter)>;
+
+#[derive(SystemParam)]
+pub(crate) struct Declarations<'w, 's> {
+    bodies: Declared<'w, 's, BoxdddBody, With<RigidBody>>,
+    shapes: Declared<'w, 's, BoxdddShape, With<Collider>>,
+    joints: Declared<'w, 's, BoxdddJoint, (With<JointTarget>, With<Joint>)>,
+}
+
 // contains_* checks the native owner's records without making an FFI call.
 // Only a definite stale/foreign result should evict an owned handle.
 pub(crate) fn reconcile_stale_handles(
@@ -81,6 +91,8 @@ pub(crate) fn reconcile_stale_handles(
     bodies: Query<(Entity, &BoxdddBody), Allow<Disabled>>,
     shapes: Query<(Entity, &BoxdddShape), Allow<Disabled>>,
     joints: Query<(Entity, &BoxdddJoint), Allow<Disabled>>,
+    declarations: Declarations,
+    mut pending: ResMut<PendingRemovals>,
 ) {
     for (entity, handle) in &bodies {
         let id = handle.id();
@@ -117,6 +129,70 @@ pub(crate) fn reconcile_stale_handles(
             context.registry.remove_joint(id);
             commands.entity(entity).try_remove::<BoxdddJoint>();
         }
+    }
+
+    // A restored context can own objects whose handles disappeared while another
+    // context was active. Matching handles already passed the native checks above.
+    let Some((world, registry)) = context.world_and_registry_mut() else {
+        return;
+    };
+    let mut dead_bodies = Vec::new();
+    let mut restored_bodies = Vec::new();
+    for (entity, id) in registry.body_mappings() {
+        let declaration = declarations.bodies.get(entity);
+        if matches!(declaration, Ok(Some(handle)) if handle.id() == id) {
+            continue;
+        }
+        if world.contains_body(id) == Ok(false) {
+            dead_bodies.push(id);
+        } else if declaration.is_err() {
+            pending.bodies.push((entity, id));
+        } else {
+            restored_bodies.push((entity, id));
+        }
+    }
+    for id in dead_bodies {
+        registry.remove_body(id, &mut commands);
+    }
+    for (entity, id) in restored_bodies {
+        registry.invalidate_synced_pose(entity, id);
+        commands.entity(entity).insert(BoxdddBody(id));
+    }
+
+    let mut dead_shapes = Vec::new();
+    for (entity, id) in registry.shape_mappings() {
+        let declaration = declarations.shapes.get(entity);
+        if matches!(declaration, Ok(Some(handle)) if handle.id() == id) {
+            continue;
+        }
+        if world.contains_shape(id) == Ok(false) {
+            dead_shapes.push(id);
+        } else if declaration.is_err() {
+            pending.shapes.push((entity, id));
+        } else {
+            commands.entity(entity).insert(BoxdddShape(id));
+        }
+    }
+    for id in dead_shapes {
+        registry.remove_shape(id);
+    }
+
+    let mut dead_joints = Vec::new();
+    for (entity, id) in registry.joint_mappings() {
+        let declaration = declarations.joints.get(entity);
+        if matches!(declaration, Ok(Some(handle)) if handle.id() == id) {
+            continue;
+        }
+        if world.contains_joint(id) == Ok(false) {
+            dead_joints.push(id);
+        } else if declaration.is_err() {
+            pending.joints.push((entity, id));
+        } else {
+            commands.entity(entity).insert(BoxdddJoint(id));
+        }
+    }
+    for id in dead_joints {
+        registry.remove_joint(id);
     }
 }
 
@@ -166,6 +242,7 @@ type ChangedShapes<'w, 's> = Query<
     (
         Entity,
         &'static BoxdddShape,
+        Has<RigidBody>,
         &'static Collider,
         Option<&'static PhysicsMaterial>,
         Option<&'static Transform>,
@@ -174,7 +251,9 @@ type ChangedShapes<'w, 's> = Query<
     (
         Allow<Disabled>,
         Or<(
+            Changed<BoxdddShape>,
             Changed<Collider>,
+            Changed<RigidBody>,
             Changed<PhysicsMaterial>,
             Changed<ChildOf>,
             Changed<BoxdddBody>,
@@ -191,10 +270,10 @@ pub(crate) fn cleanup_removed_colliders(
     mut pending: ResMut<PendingRemovals>,
     shapes: ChangedShapes,
 ) {
-    for (entity, shape, collider, material, transform, parent) in &shapes {
+    for (entity, shape, has_own_rigid_body, collider, material, transform, parent) in &shapes {
         let own_body = context.registry.body_id(entity);
         let descriptor = shape_descriptor(own_body, *collider, material, transform);
-        if !resolve_collider_body(own_body, parent, &context.registry)
+        if !resolve_collider_body(has_own_rigid_body, own_body, parent, &context.registry)
             .is_ok_and(|body| context.registry.matches_shape(shape.id(), body, descriptor))
         {
             pending.shapes.push((entity, shape.id()));
@@ -240,7 +319,10 @@ type ChangedJoints<'w, 's> = Query<
         &'static JointTarget,
         &'static Joint,
     ),
-    (Allow<Disabled>, Or<(Changed<JointTarget>, Changed<Joint>)>),
+    (
+        Allow<Disabled>,
+        Or<(Changed<BoxdddJoint>, Changed<JointTarget>, Changed<Joint>)>,
+    ),
 >;
 
 pub(crate) fn cleanup_removed_joints(

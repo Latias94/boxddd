@@ -1,5 +1,5 @@
-use super::validate_mesh_scale;
 use super::{cleanup_local_owner, create_native_owner};
+use super::{layout, validate_mesh_scale};
 use crate::core::foundation::OrdinaryLease;
 use crate::core::{callback_state, validation};
 use crate::error::{Error, InvalidValueReason, Result};
@@ -37,13 +37,7 @@ impl Hull {
     pub fn from_points(points: impl AsRef<[Vec3]>, max_vertex_count: i32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
         let points = points.as_ref();
-        let point_count = validation::count_i32("hull.points", points.len())?;
-        if points.len() < 4 {
-            return Err(validation::invalid(
-                "hull.points",
-                InvalidValueReason::OutOfRange,
-            ));
-        }
+        let point_count = layout::hull_points(points.len())?;
         if max_vertex_count <= 0 {
             return Err(validation::invalid(
                 "hull.max_vertex_count",
@@ -142,8 +136,8 @@ impl Hull {
     /// Clones this hull with a transform and a scale accepted by [`validate_mesh_scale`].
     pub fn clone_transformed(&self, transform: Transform, scale: impl Into<Vec3>) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        let transform = transform.validate()?;
-        let scale = validate_mesh_scale(scale.into())?;
+        let scale = scale.into();
+        super::validate_transformed_hull(self, transform, scale)?;
         Self::from_native(|| unsafe {
             ffi::b3CloneAndTransformHull(self.as_ptr(), transform.into_raw(), scale.into_raw())
         })
@@ -175,6 +169,108 @@ impl Hull {
             .as_ref()
             .expect("live hull always owns its complete inner")
     }
+}
+
+/// Mirror b3CloneAndTransformHull's f32 rounding before it asserts on a collapsed face.
+pub(crate) fn validate_transformed_hull(
+    hull: &Hull,
+    transform: Transform,
+    scale: Vec3,
+) -> Result<()> {
+    validation::transform("transform", transform)?;
+    validate_mesh_scale(scale)?;
+
+    // These inline Box3D accessors are absent from bindgen. Only owned,
+    // native-cooked hulls reach here. Each offset points into the same live
+    // allocation and the length is the corresponding native element count.
+    let data = hull.as_hull_data();
+    let base = hull.as_ptr();
+    let (points, edges, faces) = unsafe {
+        (
+            std::slice::from_raw_parts(
+                base.byte_add(data.pointOffset as usize)
+                    .cast::<ffi::b3Vec3>(),
+                data.vertexCount as usize,
+            ),
+            std::slice::from_raw_parts(
+                base.byte_add(data.edgeOffset as usize)
+                    .cast::<ffi::b3HullHalfEdge>(),
+                data.edgeCount as usize,
+            ),
+            std::slice::from_raw_parts(
+                base.byte_add(data.faceOffset as usize)
+                    .cast::<ffi::b3HullFace>(),
+                data.faceCount as usize,
+            ),
+        )
+    };
+
+    // b3MakeMatrixFromQuat followed by b3MulMV, in the same operation order.
+    let Vec3 { x, y, z } = transform.q.v;
+    let w = transform.q.s;
+    let rows = [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ];
+    let mut transformed = [Vec3::ZERO; ffi::B3_MAX_HULL_VERTICES as usize];
+    for (i, p) in points.iter().enumerate() {
+        let (x, y, z) = (p.x * scale.x, p.y * scale.y, p.z * scale.z);
+        let [rx, ry, rz] = rows.map(|[a, b, c]| a * x + b * y + c * z);
+        let t = transform.p;
+        transformed[i] = Vec3::new(rx + t.x, ry + t.y, rz + t.z);
+        validation::vec3("hull.transformed_point", transformed[i])?;
+    }
+
+    // A reflection swaps each edge's endpoints and reverses each face ring.
+    let reflected = scale.x * scale.y * scale.z < 0.0;
+    let mut previous = [0u8; 2 * ffi::B3_MAX_HULL_EDGES as usize];
+    if reflected {
+        for (i, edge) in edges.iter().enumerate() {
+            previous[edge.next as usize] = i as u8;
+        }
+    }
+    let endpoints = |edge: &ffi::b3HullHalfEdge| {
+        let a = transformed[edge.origin as usize];
+        let b = transformed[edges[edge.twin as usize].origin as usize];
+        if reflected { (b, a) } else { (a, b) }
+    };
+    for face in faces {
+        let mut index = face.edge;
+        let origin = endpoints(&edges[index as usize]).0;
+        let local = |p: Vec3| Vec3::new(p.x - origin.x, p.y - origin.y, p.z - origin.z);
+        let mut n = Vec3::ZERO;
+        loop {
+            let edge = &edges[index as usize];
+            let (a, b) = endpoints(edge);
+            let (a, b) = (local(a), local(b));
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+            index = if reflected {
+                previous[index as usize]
+            } else {
+                edge.next
+            };
+            if index == face.edge {
+                break;
+            }
+        }
+        validation::positive("hull.face_area", (n.x * n.x + n.y * n.y + n.z * n.z).sqrt())?;
+    }
+    Ok(())
 }
 
 impl Drop for Hull {

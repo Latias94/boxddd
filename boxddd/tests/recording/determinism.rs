@@ -47,14 +47,8 @@ fn replay_validation_is_explicit_about_worker_count() {
     session.finish().unwrap();
     drop(world);
 
-    assert!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap()
-    );
-    let mut player = foundation
-        .create_replay_player(recording.bytes().unwrap(), 1)
-        .unwrap();
+    assert!(foundation.validate_replay(&recording, 1).unwrap());
+    let mut player = foundation.create_replay_player(&recording, 1).unwrap();
     assert_eq!(player.info().unwrap().worker_count, 1);
     player.set_worker_count(1).unwrap();
     player.restart().unwrap();

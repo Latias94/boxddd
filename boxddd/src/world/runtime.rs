@@ -20,12 +20,10 @@ impl World {
             ffi::b3World_Step(world, time_step, sub_step_count)
         })
     }
-    pub(super) fn drive_step(
-        &mut self,
-        time_step: f32,
-        sub_step_count: i32,
-        drive: impl FnOnce(ffi::b3WorldId, &callback_state::SharedCallbackState),
-    ) -> Result<StepOutcome> {
+
+    /// Checks step inputs, world health, deferred mass and recording capacity
+    /// without applying forces, advancing time or consuming events.
+    pub fn check_step_ready(&self, time_step: f32, sub_step_count: i32) -> Result<()> {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("world.step.time_step", time_step)?;
         // Leave headroom for multiple solver stages per sub-step in Box3D's
@@ -36,19 +34,33 @@ impl World {
                 InvalidValueReason::OutOfRange,
             ));
         }
+        let _call = self.enter_world_call()?;
+        for body in &self.state().storage.dirty_mass_bodies {
+            if unsafe { ffi::b3Body_IsEnabled(body.into_raw()) } {
+                return Err(validation::invalid(
+                    "world.step.dirty_mass",
+                    InvalidValueReason::InvalidCombination,
+                ));
+            }
+        }
+        if let Some(recording) = self.state().active_recording.as_deref() {
+            recording.check_step_ready()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drive_step(
+        &mut self,
+        time_step: f32,
+        sub_step_count: i32,
+        drive: impl FnOnce(ffi::b3WorldId, &callback_state::SharedCallbackState),
+    ) -> Result<StepOutcome> {
+        self.check_step_ready(time_step, sub_step_count)?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let invocation = callback_state::SharedCallbackState::default();
         {
-            let _call = self.enter_world_call()?;
-            for body in &self.state().storage.dirty_mass_bodies {
-                if unsafe { ffi::b3Body_IsEnabled(body.into_raw()) } {
-                    return Err(validation::invalid(
-                        "world.step.dirty_mass",
-                        InvalidValueReason::InvalidCombination,
-                    ));
-                }
-            }
+            let _call = self.enter_call()?;
             let _invocation_guard = self
                 .state()
                 .callbacks

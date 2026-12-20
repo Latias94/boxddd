@@ -1,6 +1,6 @@
 use super::{BoxHull, Capsule, Compound, HeightField, Hull, MeshData, Sphere};
 use crate::core::validation;
-use crate::error::Result;
+use crate::error::{InvalidValueReason, Result};
 use crate::types::{Filter, Transform, Vec3};
 use boxddd_sys::ffi;
 use std::ffi::CString;
@@ -81,8 +81,10 @@ impl SurfaceMaterial {
 /// Shared construction parameters used when attaching a shape to a body.
 pub struct ShapeDef {
     /// Optional UTF-8 debug name copied by Box3D during creation.
+    /// Keep names within 255 bytes for replay portability. This Box3D
+    /// decoder truncates names longer than 256 bytes, possibly mid-codepoint.
     pub name: Option<String>,
-    /// Per-triangle materials copied by Box3D during mesh creation.
+    /// Up to 256 materials addressed by byte-sized triangle or cell indices.
     pub materials: Vec<SurfaceMaterial>,
     /// Material used by convex shapes and as the mesh fallback.
     pub base_material: SurfaceMaterial,
@@ -156,7 +158,15 @@ impl ShapeDef {
         Ok(())
     }
     fn validate_fields(&self) -> Result<()> {
-        validation::count_i32("shape.materials", self.materials.len())?;
+        if self.materials.len() > u8::MAX as usize + 1 {
+            return Err(validation::invalid(
+                "shape.materials",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+        if let Some(name) = &self.name {
+            validation::name_length("shape.name", name.len())?;
+        }
         self.base_material.validate()?;
         for material in &self.materials {
             material.validate()?;

@@ -9,10 +9,11 @@ mod mesh;
 pub use compound::*;
 pub use geometry::*;
 pub use height_field::*;
-pub use hull::*;
+pub(crate) use hull::validate_transformed_hull;
+pub use hull::{Hull, ShapeHull};
 pub(crate) use layout::allocation;
 pub use layout::{
-    validate_grid_mesh_layout, validate_grid_mesh_layout_with_options,
+    validate_compound_layout, validate_grid_mesh_layout, validate_grid_mesh_layout_with_options,
     validate_height_field_layout, validate_mesh_scale,
 };
 pub use material::*;

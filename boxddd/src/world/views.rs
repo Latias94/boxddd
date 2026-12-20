@@ -11,8 +11,8 @@ use std::ops::{Deref, DerefMut};
 // handling. Shared operations are also available through an exclusive view.
 macro_rules! view {
     ($view:ident, $shared:ident, $exclusive:ident, $id:ident, $get:ident, $get_mut:ident, $enter:ident,
-        read { $($read:ident($($arg:ident:$ty:ty),*) -> $out:ty = $source:ident;)* }
-        write { $($write:ident($($param:ident:$input:ty),*) -> $result:ty = $target:ident;)* }
+        read { $($(#[$read_doc:meta])* $read:ident($($arg:ident:$ty:ty),*) -> $out:ty = $source:ident;)* }
+        write { $($(#[$write_doc:meta])* $write:ident($($param:ident:$input:ty),*) -> $result:ty = $target:ident;)* }
     ) => {
         #[derive(Debug)]
         pub struct $view<W> {
@@ -47,6 +47,7 @@ macro_rules! view {
 
             $(
                 #[doc = concat!("See [`World::", stringify!($source), "`].")]
+                $(#[$read_doc])*
                 pub fn $read(&self, $($arg: $ty),*) -> Result<$out> {
                     self.world.$source(self.id, $($arg),*)
                 }
@@ -57,6 +58,7 @@ macro_rules! view {
             $(
                 #[doc = concat!("See [`World::", stringify!($target), "`].")]
                 #[allow(clippy::too_many_arguments)]
+                $(#[$write_doc])*
                 pub fn $write(&mut self, $($param: $input),*) -> Result<$result> {
                     self.world.$target(self.id, $($param),*)
                 }
@@ -224,6 +226,7 @@ view! {
         distance_motor_force() -> f32 = distance_joint_motor_force;
         is_awake() -> bool = joint_is_awake;
         motion_lock_linear_lock_enabled(axis: Axis) -> bool = motion_lock_joint_linear_lock_enabled;
+        /// The angular lock constrains joint frame A's X and Y axes and leaves Z rotation free.
         motion_lock_angular_lock_enabled() -> bool = motion_lock_joint_angular_lock_enabled;
         mover_linear_velocity() -> Vec3 = mover_joint_linear_velocity;
         mover_max_velocity_force() -> f32 = mover_joint_max_velocity_force;
@@ -354,6 +357,7 @@ view! {
         set_distance_max_motor_force(force: f32) -> () = set_distance_joint_max_motor_force;
         enable_motion_lock_linear_lock(axis: Axis, enabled: bool) -> () = enable_motion_lock_joint_linear_lock;
         set_tire_contact(local_point_a: impl Into<Vec3>, normal: impl Into<Vec3>) -> () = set_tire_joint_contact;
+        /// The angular lock constrains joint frame A's X and Y axes and leaves Z rotation free.
         enable_motion_lock_angular_lock(value: bool) -> () = enable_motion_lock_joint_angular_lock;
         set_mover_linear_velocity(value: impl Into<Vec3>) -> () = set_mover_joint_linear_velocity;
         set_mover_max_velocity_force(value: f32) -> () = set_mover_joint_max_velocity_force;

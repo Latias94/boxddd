@@ -198,6 +198,8 @@ fn world_slot_and_replay_rebuild_race_without_lock_order_deadlock() {
     const ITERATIONS: usize = 32;
 
     let foundation = foundation();
+    // SAFETY: all raw replay calls below share an immutable, unmodified
+    // recording produced by this build. Recording itself is thread-local.
     let bytes = Arc::new(replay_fixture());
     let baseline = foundation.activity();
     let turn = Arc::new(Barrier::new(2));
@@ -241,7 +243,7 @@ fn world_slot_and_replay_rebuild_race_without_lock_order_deadlock() {
                     }
                     if iteration % 2 == 0 {
                         replay_validation_attempts.fetch_add(1, Ordering::SeqCst);
-                        match foundation.validate_replay(&bytes, 1) {
+                        match unsafe { foundation.validate_replay_bytes(&bytes, 1) } {
                             Ok(true) => {}
                             Ok(false) => panic!("replay fixture became invalid"),
                             Err(Error::FoundationBusy) => {}
@@ -249,7 +251,7 @@ fn world_slot_and_replay_rebuild_race_without_lock_order_deadlock() {
                         }
                     } else {
                         replay_creation_attempts.fetch_add(1, Ordering::SeqCst);
-                        match foundation.create_replay_player(&bytes, 1) {
+                        match unsafe { foundation.create_replay_player_from_bytes(&bytes, 1) } {
                             Ok(player) => {
                                 player.close().unwrap();
                             }
@@ -276,9 +278,8 @@ fn world_slot_and_replay_rebuild_race_without_lock_order_deadlock() {
 
     let world = foundation.create_world(foundation.world_def()).unwrap();
     drop(world);
-    assert!(foundation.validate_replay(&bytes, 1).unwrap());
-    foundation
-        .create_replay_player(&bytes, 1)
+    assert!(unsafe { foundation.validate_replay_bytes(&bytes, 1) }.unwrap());
+    unsafe { foundation.create_replay_player_from_bytes(&bytes, 1) }
         .unwrap()
         .close()
         .unwrap();

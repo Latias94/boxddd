@@ -642,6 +642,11 @@ fn mass_data_and_deferred_mass_are_checked_before_native_calls() -> boxddd::Resu
     let sphere = Sphere::new(Vec3::ZERO, 0.5);
     world.create_sphere_shape(body, &def, &sphere)?;
     assert_invalid(
+        world.check_step_ready(0.01, 2),
+        "world.step.dirty_mass",
+        InvalidValueReason::InvalidCombination,
+    );
+    assert_invalid(
         world.step(0.01, 2),
         "world.step.dirty_mass",
         InvalidValueReason::InvalidCombination,
@@ -749,5 +754,145 @@ fn joint_ranges_and_spring_torque_match_runtime_contracts() -> boxddd::Result<()
                 .is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn derived_mass_overflow_is_rejected_before_mutation() -> boxddd::Result<()> {
+    let (mut world, body, _) = body_pair();
+    let sphere = Sphere::new(Vec3::ZERO, 1.0);
+    let overflow = foundation().shape_def_builder().density(f32::MAX).build();
+    assert_invalid(
+        world.create_sphere_shape(body, &overflow, &sphere),
+        "body.mass",
+        InvalidValueReason::NonFinite,
+    );
+    assert!(world.body_shapes(body)?.is_empty());
+    let shape = world.create_sphere_shape(body, &foundation().shape_def(), &sphere)?;
+    let original = world.body_mass_data(body)?;
+    let density = world.shape_density(shape)?;
+    assert_invalid(
+        world.set_shape_density(shape, f32::MAX, true),
+        "body.mass",
+        InvalidValueReason::NonFinite,
+    );
+    assert_eq!(world.shape_density(shape)?, density);
+    let mut bad = original;
+    bad.mass = f32::MIN_POSITIVE * 1e-4;
+    assert_invalid(
+        world.set_body_mass_data(body, bad),
+        "body.inverse_mass",
+        InvalidValueReason::NonFinite,
+    );
+    bad = original;
+    bad.inertia = boxddd::Matrix3 {
+        cx: [1e-40, 0., 0.].into(),
+        cy: [0., 1e10, 0.].into(),
+        cz: [0., 0., 1e10].into(),
+    };
+    assert_invalid(
+        world.set_body_mass_data(body, bad),
+        "body.inverse_inertia",
+        InvalidValueReason::NonFinite,
+    );
+    world.set_shape_density(shape, f32::MAX, false)?;
+    assert_invalid(
+        world.apply_mass_from_shapes(body),
+        "body.mass",
+        InvalidValueReason::NonFinite,
+    );
+    assert_eq!(world.body_mass_data(body)?, original);
+    Ok(())
+}
+
+#[test]
+fn parallel_axis_shift_cannot_overflow_the_combined_inertia() -> boxddd::Result<()> {
+    let (mut world, body, _) = body_pair();
+    let def = foundation().shape_def_builder().density(1e10).build();
+    world.create_sphere_shape(body, &def, &Sphere::new([-10000., 0., 0.], 1.))?;
+    let original = world.body_mass_data(body)?;
+    assert_invalid(
+        world.create_sphere_shape(body, &def, &Sphere::new([10000., 0., 0.], 1.)),
+        "body.inertia",
+        InvalidValueReason::NonFinite,
+    );
+    assert_eq!(world.body_mass_data(body)?, original);
+    Ok(())
+}
+
+#[test]
+fn distance_joint_limits_are_inclusive_but_ray_upper_bound_is_exclusive() -> boxddd::Result<()> {
+    let (mut world, a, b) = body_pair();
+    let abi = boxddd_sys::native_abi();
+    let huge = abi.huge(1.0);
+    let slop = abi.linear_slop(1.0);
+    let joint = world.create_joint(
+        DistanceJointDef::new(a, b)
+            .length(huge)
+            .limit(true, slop, huge),
+    )?;
+    world.set_distance_joint_length(joint, slop)?;
+    world.set_distance_joint_length_range(joint, huge, huge)?;
+    for value in [slop.next_down(), huge.next_up()] {
+        assert!(
+            world
+                .create_joint(DistanceJointDef::new(a, b).length(value))
+                .is_err()
+        );
+        assert!(world.set_distance_joint_length(joint, value).is_err());
+        assert!(
+            world
+                .create_joint(DistanceJointDef::new(a, b).limit(true, value, value))
+                .is_err()
+        );
+        assert!(
+            world
+                .set_distance_joint_length_range(joint, value, value)
+                .is_err()
+        );
+    }
+    let xf = world.body_transform(a)?;
+    assert_invalid(
+        world.body_cast_ray_with_options(a, [0.; 3], Vec3::X, Default::default(), huge, xf),
+        "body.cast_ray.max_fraction",
+        InvalidValueReason::OutOfRange,
+    );
+    world.body_cast_ray_with_options(
+        a,
+        [0.; 3],
+        Vec3::X,
+        Default::default(),
+        huge.next_down(),
+        xf,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn body_name_and_closest_point_follow_native_contracts() -> boxddd::Result<()> {
+    let (mut world, body, _) = body_pair();
+    assert_invalid(
+        world.create_body(
+            foundation()
+                .body_def_builder()
+                .name("x".repeat(65537))
+                .build(),
+        ),
+        "body.name",
+        InvalidValueReason::OutOfRange,
+    );
+    assert_invalid(
+        world.body_closest_point(body, Vec3::ZERO),
+        "body.closest_point",
+        InvalidValueReason::InvalidCombination,
+    );
+    world.create_sphere_shape(
+        body,
+        &foundation().shape_def(),
+        &Sphere::new(Vec3::ZERO, 1.0),
+    )?;
+    let closest = world.body_closest_point(body, Vec3::ZERO)?;
+    assert_eq!(closest.point, Vec3::new(-0.5, 0.0, 0.0));
+    assert_eq!(closest.distance, 0.5);
     Ok(())
 }

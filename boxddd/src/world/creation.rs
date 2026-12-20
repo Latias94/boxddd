@@ -1,3 +1,4 @@
+use super::convex::{Convex, MassChange};
 use super::creation_transaction::{
     BodyNative, NativeCreationInput, ShapeNative, finish_native_creation, observed_shape_parent,
 };
@@ -116,7 +117,7 @@ impl World {
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Sphere),
+            def.density,
             ShapeCreation::Sphere(sphere),
         )
     }
@@ -137,7 +138,7 @@ impl World {
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::BoxHull(hull),
         )
     }
@@ -159,7 +160,7 @@ impl World {
             prepared,
             pending,
             None,
-            ExpectedShapeType::CapsuleOrSphere,
+            def.density,
             ShapeCreation::Capsule(capsule),
         )
     }
@@ -180,7 +181,7 @@ impl World {
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::Hull(hull),
         )
     }
@@ -198,15 +199,15 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         let transform = transform.into();
-        transform.validate()?;
-        let scale = scale.into().validate()?;
+        let scale = scale.into();
+        crate::shapes::validate_transformed_hull(hull, transform, scale)?;
         let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::TransformedHull {
                 hull,
                 transform,
@@ -239,7 +240,7 @@ impl World {
             prepared,
             pending,
             Some(ShapeResource::Mesh { _data: mesh }),
-            ExpectedShapeType::Exact(ShapeType::Mesh),
+            def.density,
             ShapeCreation::Mesh { scale },
         )
     }
@@ -268,7 +269,7 @@ impl World {
             Some(ShapeResource::HeightField {
                 _data: height_field,
             }),
-            ExpectedShapeType::Exact(ShapeType::HeightField),
+            def.density,
             ShapeCreation::HeightField,
         )
     }
@@ -301,7 +302,7 @@ impl World {
             prepared,
             pending,
             Some(ShapeResource::Compound { _data: compound }),
-            ExpectedShapeType::Exact(ShapeType::Compound),
+            def.density,
             ShapeCreation::Compound,
         )
     }
@@ -312,7 +313,7 @@ impl World {
         prepared: PreparedShapeDef<'_>,
         pending: PendingShape,
         backing: Option<ShapeResource>,
-        expected_type: ExpectedShapeType,
+        density: f32,
         creation: ShapeCreation<'_>,
     ) -> Result<ShapeId> {
         if backing.is_some() {
@@ -330,6 +331,46 @@ impl World {
                 .try_reserve(1)
                 .map_err(|_| Error::AllocationFailed)?;
         }
+        let raw_body = body_id.into_raw();
+        let validate_convex = |geometry: Convex<'_>| -> Result<()> {
+            geometry.validate_proxy(raw_body)?;
+            if update_body_mass
+                && unsafe { ffi::b3Body_GetType(raw_body) } == BodyType::Dynamic.into_raw()
+            {
+                self.validate_mass_budget(body_id, MassChange::Attach(geometry.mass(density)))?;
+            }
+            Ok(())
+        };
+        let expected_type = match creation {
+            ShapeCreation::Sphere(sphere) => {
+                validate_convex(Convex::Sphere(*sphere.raw()))?;
+                ExpectedShapeType::Exact(ShapeType::Sphere)
+            }
+            ShapeCreation::Capsule(capsule) => {
+                validate_convex(Convex::new_capsule(capsule)?)?;
+                ExpectedShapeType::CapsuleOrSphere
+            }
+            ShapeCreation::BoxHull(hull) => {
+                validate_convex(Convex::Hull(hull.hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::Hull(hull) => {
+                validate_convex(Convex::Hull(hull.as_hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::TransformedHull {
+                hull,
+                transform,
+                scale,
+            } => {
+                let baked = hull.clone_transformed(transform, scale)?;
+                validate_convex(Convex::Hull(baked.as_hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::Mesh { .. } => ExpectedShapeType::Exact(ShapeType::Mesh),
+            ShapeCreation::HeightField => ExpectedShapeType::Exact(ShapeType::HeightField),
+            ShapeCreation::Compound => ExpectedShapeType::Exact(ShapeType::Compound),
+        };
         let target_world = self.raw();
         let WorldState {
             poisoned,
@@ -338,56 +379,17 @@ impl World {
             ..
         } = self.state_mut();
         let mut backing = ShapeBackingGuard::new(backing, poisoned, backing_quarantine);
-        let raw_body = body_id.into_raw();
         let body_transform = unsafe { ffi::b3Body_GetTransform(raw_body) };
         let raw = match creation {
-            ShapeCreation::Sphere(sphere) => {
-                shape_api::validate_proxy(body_transform, |xf| unsafe {
-                    ffi::b3ComputeSphereAABB(sphere.raw(), xf)
-                })?;
-                prepared.create_sphere(raw_body, sphere)
-            }
-            ShapeCreation::BoxHull(hull) => {
-                shape_api::validate_proxy(body_transform, |xf| unsafe {
-                    ffi::b3ComputeHullAABB(hull.hull_data(), xf)
-                })?;
-                prepared.create_box_hull(raw_body, hull)
-            }
-            ShapeCreation::Capsule(capsule) => {
-                shape_api::validate_proxy(body_transform, |xf| unsafe {
-                    ffi::b3ComputeCapsuleAABB(capsule.raw(), xf)
-                })?;
-                prepared.create_capsule(raw_body, capsule)
-            }
-            ShapeCreation::Hull(hull) => {
-                shape_api::validate_proxy(body_transform, |xf| unsafe {
-                    ffi::b3ComputeHullAABB(hull.as_ptr(), xf)
-                })?;
-                prepared.create_hull(raw_body, hull)
-            }
+            ShapeCreation::Sphere(sphere) => prepared.create_sphere(raw_body, sphere),
+            ShapeCreation::BoxHull(hull) => prepared.create_box_hull(raw_body, hull),
+            ShapeCreation::Capsule(capsule) => prepared.create_capsule(raw_body, capsule),
+            ShapeCreation::Hull(hull) => prepared.create_hull(raw_body, hull),
             ShapeCreation::TransformedHull {
                 hull,
                 transform,
                 scale,
-            } => {
-                // Use Box3D's exact baked bounds, including safe scale and reflection.
-                let baked = unsafe {
-                    ffi::b3CloneAndTransformHull(
-                        hull.as_ptr(),
-                        transform.into_raw(),
-                        scale.into_raw(),
-                    )
-                };
-                if baked.is_null() {
-                    return Err(Error::NativeFailure);
-                }
-                let valid = shape_api::validate_proxy(body_transform, |xf| unsafe {
-                    ffi::b3ComputeHullAABB(baked, xf)
-                });
-                unsafe { ffi::b3DestroyHull(baked) };
-                valid?;
-                prepared.create_transformed_hull(raw_body, hull, transform, scale)
-            }
+            } => prepared.create_transformed_hull(raw_body, hull, transform, scale),
             ShapeCreation::Mesh { scale } => {
                 let Some(ShapeResource::Mesh { _data: mesh }) = backing.resource() else {
                     unreachable!("mesh creation requires mesh backing")

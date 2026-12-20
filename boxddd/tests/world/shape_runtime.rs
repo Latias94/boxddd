@@ -387,3 +387,139 @@ fn body_mover_returns_more_than_one_batch_of_planes() -> boxddd::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn tiny_height_field_overlaps_clip_to_the_only_cell() -> boxddd::Result<()> {
+    use boxddd::{HeightField, QueryFilter, ShapeProxy};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let field = HeightField::grid(2, 2, [1e-20, 1., 1.], false)?;
+    let shape = world.create_height_field_shape(body, &f.shape_def(), field)?;
+    let proxy = ShapeProxy::sphere(0.25)?;
+    let filter = QueryFilter::default();
+    for x in [0.0, -1000.0, 1000.0] {
+        let origin = [x, 0.0, 0.5];
+        let overlap = world.body_overlap_shape(body, origin, &proxy, filter)?;
+        let hits = world.overlap_shape(origin, &proxy, filter)?;
+        assert_eq!(overlap, x == 0.0);
+        assert_eq!(hits.len(), usize::from(overlap));
+        assert!(hits.iter().all(|hit| hit.shape_id == shape));
+    }
+    assert_eq!(
+        world.body_closest_point(body, [0.; 3]).unwrap_err(),
+        Error::InvalidValue {
+            context: "body.closest_point",
+            reason: InvalidValueReason::InvalidCombination,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn transformed_hull_rejects_clamping_and_collapsed_faces() -> boxddd::Result<()> {
+    use boxddd::{Quat, Transform};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let hull = Hull::cylinder(1., 1., 0., 8)?;
+    for (transform, scale) in [
+        (Transform::IDENTITY, [0.001; 3]),
+        (Transform::new([1e10; 3].into(), Quat::IDENTITY), [1.; 3]),
+    ] {
+        assert!(matches!(
+            world.create_transformed_hull_shape(body, &f.shape_def(), &hull, transform, scale),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+    assert!(world.body_shapes(body)?.is_empty());
+    world.create_transformed_hull_shape(
+        body,
+        &f.shape_def(),
+        &hull,
+        Transform::IDENTITY,
+        [-1., 1., 1.],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn tilted_capsule_requires_room_to_rotate_for_every_moving_body() -> boxddd::Result<()> {
+    use boxddd::{Quat, Vec3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let (sin, cos) = std::f32::consts::FRAC_PI_8.sin_cos();
+    let rotation = Quat::new([0., 0., sin].into(), cos);
+    let half = if cfg!(feature = "double-precision") {
+        600_000_000.0
+    } else {
+        60_000.0
+    };
+    let capsule = Capsule::new([-half, 0., 0.], [half, 0., 0.], 1.);
+    let invalid = Error::InvalidValue {
+        context: "shape.aabb",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    let fixed = world.create_body(f.body_def_builder().rotation(rotation).build())?;
+    world.create_capsule_shape(fixed, &f.shape_def(), &capsule)?;
+    for kind in [BodyType::Dynamic, BodyType::Kinematic] {
+        assert_eq!(world.set_body_type(fixed, kind).unwrap_err(), invalid);
+        assert_eq!(world.body_type(fixed)?, BodyType::Static);
+        let moving = world.create_body(
+            f.body_def_builder()
+                .body_type(kind)
+                .rotation(rotation)
+                .bullet(kind == BodyType::Dynamic)
+                .build(),
+        )?;
+        assert_eq!(
+            world
+                .create_capsule_shape(moving, &f.shape_def(), &capsule)
+                .unwrap_err(),
+            invalid
+        );
+        let shape =
+            world.create_sphere_shape(moving, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+        assert_eq!(
+            world.set_shape_capsule(shape, &capsule).unwrap_err(),
+            invalid
+        );
+        assert_eq!(world.shape_type(shape)?, boxddd::ShapeType::Sphere);
+    }
+    Ok(())
+}
+
+#[test]
+fn convex_mass_preflight_covers_hulls_capsules_and_type_changes() -> boxddd::Result<()> {
+    use boxddd::{BoxHull, Transform, Vec3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let dynamic = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    let def = f.shape_def_builder().density(f32::MAX).build();
+    let hull = Hull::cylinder(2., 1., 0., 8)?;
+    for result in [
+        world.create_hull_shape(dynamic, &def, &BoxHull::new(1., 1., 1.)?),
+        world.create_created_hull_shape(dynamic, &def, &hull),
+        world.create_transformed_hull_shape(dynamic, &def, &hull, Transform::IDENTITY, [2.; 3]),
+        world.create_capsule_shape(dynamic, &def, &Capsule::new(Vec3::ZERO, Vec3::Y, 1.)),
+        world.create_capsule_shape(dynamic, &def, &Capsule::new(Vec3::ZERO, Vec3::ZERO, 1.)),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::InvalidValue {
+                context: "body.mass",
+                reason: InvalidValueReason::NonFinite
+            })
+        ));
+    }
+    assert!(world.body_shapes(dynamic)?.is_empty());
+    let fixed = world.create_body(f.body_def())?;
+    let id = world.create_created_hull_shape(fixed, &def, &hull)?;
+    assert!(world.set_body_type(fixed, BodyType::Dynamic).is_err());
+    assert_eq!(world.body_type(fixed)?, BodyType::Static);
+    world.set_shape_density(id, 1., true)?;
+    world.set_body_type(fixed, BodyType::Dynamic)?;
+    assert!(world.set_shape_density(id, f32::MAX, true).is_err());
+    assert_eq!(world.shape_density(id)?, 1.);
+    Ok(())
+}

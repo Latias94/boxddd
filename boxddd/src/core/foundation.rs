@@ -297,6 +297,8 @@ impl Foundation {
     }
 
     /// Creates a scale-aware shape definition.
+    /// Keep [`ShapeDef::name`] within 255 bytes for replay portability. This
+    /// Box3D decoder truncates names longer than 256 bytes.
     pub fn shape_def(&self) -> ShapeDef {
         ShapeDef::with_length_units_per_meter(self.config.length_units_per_meter)
     }

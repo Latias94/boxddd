@@ -138,12 +138,16 @@ where
 }
 
 impl<K: Copy + Eq + Hash, S> ResourceRegistry<K, S> {
+    fn active_count(&self) -> usize {
+        self.entries.len() - self.pending.len() - self.visible.len()
+    }
+
     fn reserve<T>(&mut self) -> Result<PendingResource<T>> {
         self.entries
             .try_reserve(1)
             .map_err(|_| Error::AllocationFailed)?;
         // Retirement must not allocate after native destruction.
-        let live = self.entries.len() - self.pending.len() - self.visible.len();
+        let live = self.active_count();
         for keys in [&mut self.pending, &mut self.visible] {
             keys.try_reserve(live + 1)
                 .map_err(|_| Error::AllocationFailed)?;
@@ -378,6 +382,7 @@ pub(crate) struct WorldStorage {
     owner: OwnerToken,
     bodies: ResourceRegistry<BodyKey, BodyRelations>,
     shapes: ResourceRegistry<ShapeKey, ShapeState>,
+    max_shapes: usize,
     joints: ResourceRegistry<JointKey, JointState>,
     pub(super) dirty_mass_bodies: HashSet<BodyId>,
     pub(super) explicit_mass_bodies: HashSet<BodyId>,
@@ -393,6 +398,7 @@ impl WorldStorage {
             owner,
             bodies: ResourceRegistry::default(),
             shapes: ResourceRegistry::default(),
+            max_shapes: boxddd_sys::native_abi().max_shapes as usize,
             joints: ResourceRegistry::default(),
             dirty_mass_bodies: HashSet::new(),
             explicit_mass_bodies: HashSet::new(),
@@ -416,8 +422,16 @@ impl WorldStorage {
         self.bodies.reserve()
     }
 
+    #[cfg(test)]
+    fn set_max_shapes(&mut self, max_shapes: usize) {
+        self.max_shapes = max_shapes;
+    }
+
     pub(crate) fn reserve_shape(&mut self, body: BodyId) -> Result<PendingShape> {
         self.authorize_body(body)?;
+        if self.shapes.active_count() >= self.max_shapes {
+            return Err(Error::AllocationFailed);
+        }
         self.callback_index.reserve_shape()?;
         self.bodies
             .get_mut(body.key())
@@ -992,6 +1006,25 @@ mod tests {
         let _: fn(&mut WorldStorage, BoundJoint) -> JointId = WorldStorage::publish_joint;
         let _: fn(&mut WorldStorage, BoundShape, &mut Option<ShapeResource>) -> ShapeId =
             WorldStorage::publish_shape;
+    }
+
+    #[test]
+    fn shape_capacity_counts_only_live_shapes() {
+        let mut storage = WorldStorage::new(allocate_owner_token().unwrap());
+        storage.set_max_shapes(2);
+        let body = publish_body(&mut storage, body_raw());
+        let first = publish_shape(&mut storage, shape_raw(), body);
+        let mut raw = shape_raw();
+        raw.index1 += 1;
+        publish_shape(&mut storage, raw, body);
+        assert!(matches!(
+            storage.reserve_shape(body),
+            Err(Error::AllocationFailed)
+        ));
+        storage.retire_shape(first);
+        raw.index1 += 1;
+        publish_shape(&mut storage, raw, body);
+        assert_eq!(storage.shapes.active_count(), 2);
     }
 
     #[test]

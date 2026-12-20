@@ -89,15 +89,9 @@ fn recording_round_trips_and_player_controls_work() {
     assert!(!recording.is_empty().unwrap());
     assert!(recording.bytes().unwrap().len() > 128);
     let foundation = foundation();
-    assert!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap()
-    );
+    assert!(foundation.validate_replay(&recording, 1).unwrap());
 
-    let mut player = foundation
-        .create_replay_player(recording.bytes().unwrap(), 1)
-        .unwrap();
+    let mut player = foundation.create_replay_player(&recording, 1).unwrap();
     assert_eq!(player.frame().unwrap(), 0);
     assert!(player.frame_count().unwrap() >= 8);
     let info = player.info().unwrap();
@@ -190,14 +184,8 @@ fn replay_ccd_allows_missing_pre_solve_callback() {
     session.finish().unwrap();
     drop(world);
 
-    assert!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap()
-    );
-    let mut player = foundation
-        .create_replay_player(recording.bytes().unwrap(), 1)
-        .unwrap();
+    assert!(foundation.validate_replay(&recording, 1).unwrap());
+    let mut player = foundation.create_replay_player(&recording, 1).unwrap();
     assert!(player.step_frame().unwrap());
 }
 
@@ -207,6 +195,8 @@ fn invalid_recording_length_scales_are_rejected_before_native_entry() {
 
     let _guard = replay_test_lock();
     let recording = record_basic_scene(1);
+    // SAFETY: each invalid scale or short header fails Rust preflight
+    // before any operation could be dispatched.
     let valid_bytes = recording.to_vec().unwrap();
 
     for (length_units, reason) in [
@@ -227,19 +217,17 @@ fn invalid_recording_length_scales_are_rejected_before_native_entry() {
         };
 
         assert_eq!(
-            foundation().create_replay_player(&bytes, 1).unwrap_err(),
+            unsafe { foundation().create_replay_player_from_bytes(&bytes, 1) }.unwrap_err(),
             expected
         );
         assert_eq!(
-            foundation().validate_replay(&bytes, 1).unwrap_err(),
+            unsafe { foundation().validate_replay_bytes(&bytes, 1) }.unwrap_err(),
             expected
         );
     }
 
     assert_eq!(
-        foundation()
-            .create_replay_player(&valid_bytes[..47], 1)
-            .unwrap_err(),
+        unsafe { foundation().create_replay_player_from_bytes(&valid_bytes[..47], 1) }.unwrap_err(),
         Error::InvalidValue {
             context: "recording.replay_bytes",
             reason: InvalidValueReason::Malformed,
@@ -253,18 +241,16 @@ fn recording_can_be_saved_loaded_and_validated_from_bytes() {
     let foundation = foundation();
     let recording = record_basic_scene(4);
     let bytes = recording.to_vec().unwrap();
-    assert!(foundation.validate_replay(&bytes, 1).unwrap());
+    // SAFETY: bytes is an unmodified copy from this build's recorder.
+    assert!(unsafe { foundation.validate_replay_bytes(&bytes, 1) }.unwrap());
 
     let path = temp_recording_path("roundtrip");
     let _ = std::fs::remove_file(&path);
     recording.save_to_file(&path).unwrap();
-    let loaded = Recording::load_from_file(&path).unwrap();
+    // SAFETY: the file just saved contains the unmodified local recording.
+    let loaded = unsafe { Recording::load_from_file(&path) }.unwrap();
     assert_eq!(loaded.bytes().unwrap(), bytes.as_slice());
-    assert!(
-        foundation
-            .validate_replay(loaded.bytes().unwrap(), 1)
-            .unwrap()
-    );
+    assert!(foundation.validate_replay(&loaded, 1).unwrap());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -303,17 +289,11 @@ fn unfinished_session_stops_recording_before_world_drop() {
 
     assert!(!recording.bytes().unwrap().is_empty());
     assert_eq!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap_err(),
+        foundation.validate_replay(&recording, 1).unwrap_err(),
         Error::FoundationBusy
     );
     drop(world);
-    assert!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap()
-    );
+    assert!(foundation.validate_replay(&recording, 1).unwrap());
 }
 
 #[test]
@@ -326,6 +306,14 @@ fn forgotten_session_cannot_leave_a_dangling_native_recording() {
     std::mem::forget(session);
 
     assert_eq!(recording.bytes().unwrap_err(), Error::RecordingInUse);
+    assert_eq!(
+        foundation.create_replay_player(&recording, 1).unwrap_err(),
+        Error::RecordingInUse
+    );
+    assert_eq!(
+        foundation.validate_replay(&recording, 1),
+        Err(Error::RecordingInUse)
+    );
     let mut replacement = Recording::new().unwrap();
     assert_eq!(
         world.record(&mut replacement).unwrap_err(),
@@ -350,11 +338,7 @@ fn world_drop_detaches_a_forgotten_recording_session() {
     drop(world);
 
     assert!(!recording.is_empty().unwrap());
-    assert!(
-        foundation
-            .validate_replay(recording.bytes().unwrap(), 1)
-            .unwrap()
-    );
+    assert!(foundation.validate_replay(&recording, 1).unwrap());
 }
 
 #[test]
@@ -363,6 +347,8 @@ fn malformed_recordings_fail_without_panicking() {
 
     let _guard = replay_test_lock();
     foundation();
+    // SAFETY: invalid magic, missing headers and invalid worker counts are
+    // all rejected before native dispatch.
     let mut malformed = [0_u8; 64];
     malformed[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
     let expected_malformed = Error::InvalidValue {
@@ -370,26 +356,22 @@ fn malformed_recordings_fail_without_panicking() {
         reason: InvalidValueReason::Malformed,
     };
     assert_eq!(
-        foundation()
-            .create_replay_player(&malformed, 1)
-            .unwrap_err(),
+        unsafe { foundation().create_replay_player_from_bytes(&malformed, 1) }.unwrap_err(),
         expected_malformed
     );
     assert_eq!(
-        foundation().validate_replay(&malformed, 1).unwrap_err(),
+        unsafe { foundation().validate_replay_bytes(&malformed, 1) }.unwrap_err(),
         expected_malformed
     );
     assert_eq!(
-        foundation().validate_replay(&[], 1).unwrap_err(),
+        unsafe { foundation().validate_replay_bytes(&[], 1) }.unwrap_err(),
         Error::InvalidValue {
             context: "recording.replay_bytes",
             reason: InvalidValueReason::Malformed,
         }
     );
     assert_eq!(
-        foundation()
-            .create_replay_player(&malformed, 0)
-            .unwrap_err(),
+        unsafe { foundation().create_replay_player_from_bytes(&malformed, 0) }.unwrap_err(),
         Error::InvalidValue {
             context: "rec_player.worker_count",
             reason: InvalidValueReason::OutOfRange,
@@ -398,12 +380,11 @@ fn malformed_recordings_fail_without_panicking() {
 
     let recording = record_basic_scene(1);
     let mut corrupt_snapshot = recording.to_vec().unwrap();
-    // Box3D statically asserts that b3RecHeader is 48 bytes; corrupt the first snapshot instead.
+    // SAFETY: corrupt only the magic of the initial snapshot following the
+    // 48-byte header. Box3D rejects this before replay dispatch.
     corrupt_snapshot[RECORDING_HEADER_BYTES..64].fill(0);
     assert_eq!(
-        foundation()
-            .create_replay_player(&corrupt_snapshot, 1)
-            .unwrap_err(),
+        unsafe { foundation().create_replay_player_from_bytes(&corrupt_snapshot, 1) }.unwrap_err(),
         Error::NativeFailure
     );
 }
@@ -451,9 +432,7 @@ fn replay_exposes_recorded_queries_and_draws_them() {
     session.finish().unwrap();
     drop(world);
 
-    let mut player = foundation
-        .create_replay_player(recording.bytes().unwrap(), 1)
-        .unwrap();
+    let mut player = foundation.create_replay_player(&recording, 1).unwrap();
     player.seek_frame(1).unwrap();
     assert_eq!(player.frame_query_count().unwrap(), 1);
     let query = player.frame_query(0).unwrap();
@@ -533,6 +512,70 @@ fn swapped_session_stops_only_the_original_attachment() -> boxddd::Result<()> {
         original.record(&mut first)?.finish()?;
         drop(second);
         world.record(&mut first)?.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_clears_unused_hit_fields_on_first_use_and_after_a_cast() -> boxddd::Result<()> {
+    use boxddd::{Capsule, DebugDrawCommand, Pos, RecQueryType, ShapeProxy};
+    let _guard = replay_test_lock();
+    let f = foundation();
+    for first in [RecQueryType::OverlapAabb, RecQueryType::OverlapShape] {
+        let mut world = f.create_world(f.world_def())?;
+        let body = world.create_body(f.body_def())?;
+        let shape =
+            world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.0))?;
+        let bounds = world.shape_aabb(shape)?;
+        let proxy = ShapeProxy::sphere(0.25)?;
+        let filter = QueryFilter::default();
+        let mut recording = Recording::new()?;
+        let mut session = world.record(&mut recording)?;
+        let w = session.world();
+        let hits = if first == RecQueryType::OverlapShape {
+            w.overlap_shape(Pos::ZERO, &proxy, filter)?
+        } else {
+            w.overlap_aabb(bounds, filter)?
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(w.cast_ray([-2., 0., 0.], [4., 0., 0.], filter)?.len(), 1);
+        assert_eq!(w.overlap_aabb(bounds, filter)?.len(), 1);
+        let mover = Capsule::new([1.25, -1., 0.], [1.25, 1., 0.], 0.5);
+        let planes = w.collide_mover(Pos::ZERO, &mover, filter)?;
+        assert_eq!(planes.len(), 1);
+        w.step(1.0 / 60.0, 4)?.into_result()?;
+        session.finish()?;
+        drop(world);
+
+        let mut player = f.create_replay_player(&recording, 1)?;
+        assert!(player.step_frame()?);
+        assert_eq!(player.frame_query_count()?, 4);
+        let ray = player.frame_query_hit(1, 0)?;
+        assert_ne!(ray.point, Pos::ZERO);
+        assert_ne!(ray.normal, Vec3::ZERO);
+        assert!(ray.fraction > 0.0);
+        for (index, kind) in [
+            (0, first),
+            (2, RecQueryType::OverlapAabb),
+            (3, RecQueryType::CollideMover),
+        ] {
+            let query = player.frame_query(index)?;
+            assert_eq!(query.query_type, kind);
+            assert_eq!(query.hit_count, 1);
+            let hit = player.frame_query_hit(index, 0)?;
+            assert_eq!(hit.shape_id, ray.shape_id);
+            assert_eq!(hit.point, Pos::ZERO);
+            assert_eq!(hit.normal, Vec3::ZERO);
+            assert_eq!(hit.fraction, 0.0);
+        }
+        // The native hit accessor omits planes. Replay draws a 0.2-unit segment
+        // along each recorded plane normal, starting at the contact point.
+        let commands = player.draw_frame_queries_collect(Default::default(), Some(3), None)?;
+        assert_eq!(planes[0].plane.normal, Vec3::X);
+        assert_eq!(planes[0].plane.offset, 0.25);
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCommand::Segment {p1,p2,..} if *p1 == Pos::from(planes[0].point) && (p2.x - p1.x - 0.2).abs() < 1e-5 && p2.y == p1.y && p2.z == p1.z
+        )));
     }
     Ok(())
 }

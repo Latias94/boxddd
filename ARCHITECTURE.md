@@ -113,7 +113,11 @@ Apps in the same process must agree on the Foundation configuration.
 
 During `FixedUpdate`, the plugin runs seven ordered `BoxdddPhysicsSet` stages:
 
-1. `Reconcile`: cascade-clean removed bodies (and their attached shapes/joints), apply settings to existing bodies, create missing bodies, clean removed colliders and joints, apply `RigidBody` type changes (retrying failed transitions after incompatible colliders detach), then create missing shapes and joints.
+1. `Reconcile` checks ECS handles against the active registry and restores live mappings after a
+   context swap. It removes orphaned bodies and their attachments, creates missing bodies, then
+   applies body settings. It cleans up colliders and then joints before applying or retrying
+   `RigidBody` type changes so incompatible colliders can detach first. Finally, it creates
+   missing shapes and then joints.
 2. `Inputs`: apply velocity, force and impulse commands, then copy Bevy-driven transforms into the world.
 3. `Step`: advance the physics world once via `World::step`.
 4. `Events`: publish body movement, contact and sensor messages from borrowed event views.

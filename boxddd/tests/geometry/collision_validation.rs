@@ -243,3 +243,49 @@ fn advanced_collision_helpers_validate_inputs() {
         }
     );
 }
+
+#[test]
+fn ray_casts_require_fraction_strictly_below_native_limit() -> boxddd::Result<()> {
+    use boxddd::{
+        Compound, DynamicTree, RayCastInput, ray_cast_capsule, ray_cast_compound,
+        ray_cast_height_field, ray_cast_hollow_sphere, ray_cast_hull, ray_cast_mesh,
+        ray_cast_sphere,
+    };
+    let units = Foundation::initialize_default()?
+        .config()
+        .length_units_per_meter;
+    let limit = boxddd_sys::native_abi().huge(units);
+    let sphere = Sphere::new(Vec3::ZERO, 1.0);
+    let capsule = Capsule::new(Vec3::ZERO, Vec3::Y, 0.5);
+    let hull = Hull::cylinder(1.0, 1.0, 0.0, 8)?;
+    let mesh = MeshData::box_mesh(Vec3::ZERO, [1.0; 3], true)?;
+    let height = HeightField::grid(2, 2, [1.0; 3], false)?;
+    let compound = Compound::single_sphere(sphere, Default::default())?;
+    let tree = DynamicTree::new()?;
+    let ray = |fraction| RayCastInput::with_max_fraction(Vec3::ZERO, Vec3::Y, fraction);
+    ray_cast_sphere(&sphere, ray(limit.next_down())?)?;
+    for fraction in [limit, limit.next_up()] {
+        let input = ray(fraction)?;
+        let expected = Error::InvalidValue {
+            context: "ray_cast.max_fraction",
+            reason: InvalidValueReason::OutOfRange,
+        };
+        for cast in [
+            ray_cast_sphere(&sphere, input),
+            ray_cast_hollow_sphere(&sphere, input),
+            ray_cast_capsule(&capsule, input),
+            ray_cast_hull(&hull, input),
+            ray_cast_mesh(&mesh, [1.0; 3], input),
+            ray_cast_height_field(&height, input),
+            ray_cast_compound(&compound, input),
+        ] {
+            assert_eq!(cast.unwrap_err(), expected);
+        }
+        assert_eq!(
+            tree.visit_ray_cast(input, Default::default(), |_| unreachable!())
+                .unwrap_err(),
+            expected
+        );
+    }
+    Ok(())
+}

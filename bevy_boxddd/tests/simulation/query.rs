@@ -219,6 +219,26 @@ fn height_field_rejects_child_offsets_without_creating_misplaced_geometry() {
 }
 
 #[test]
+fn transformed_hull_enforces_the_native_minimum_scale() {
+    let hull = |x| {
+        Collider::transformed_hull(
+            HullDescriptor::rock(1.0),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::new(x, 1.0, 1.0),
+        )
+    };
+    assert_eq!(
+        hull(0.001).validate(),
+        Err(boxddd::Error::InvalidValue {
+            context: "shape.scale",
+            reason: boxddd::error::InvalidValueReason::OutOfRange,
+        })
+    );
+    assert_eq!(hull(0.01).validate(), Ok(()));
+}
+
+#[test]
 fn mesh_minimum_scale_is_enforced_consistently_for_root_and_child_colliders() {
     let sub_min = Vec3::new(0.001, 1.0, 1.0);
     for collider in [

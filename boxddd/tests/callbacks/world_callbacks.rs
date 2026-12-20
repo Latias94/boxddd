@@ -375,6 +375,15 @@ fn step_outcome_outer_error_means_native_was_not_called() {
         )
         .unwrap();
     let before = world.body_position(body).unwrap();
+    for (dt, count) in [(-1.0, 4), (f32::NAN, 4), (0.01, 0), (0.01, 1025)] {
+        assert_eq!(
+            world.check_step_ready(dt, count).unwrap_err(),
+            world.step(dt, count).unwrap_err()
+        );
+    }
+    world.check_step_ready(1.0 / 60.0, 4).unwrap();
+    world.check_step_ready(0.0, 1024).unwrap();
+    assert_eq!(world.body_position(body).unwrap(), before);
 
     assert!(matches!(
         world.step(-1.0, 4),
@@ -388,6 +397,10 @@ fn step_outcome_outer_error_means_native_was_not_called() {
     assert_eq!(world.body_position(body).unwrap(), before);
 
     crate::support::in_callback(|| {
+        assert_eq!(
+            world.check_step_ready(1.0 / 60.0, 4),
+            Err(Error::InCallback)
+        );
         assert_eq!(world.step(1.0 / 60.0, 4), Err(Error::InCallback));
     });
     assert_eq!(world.body_position(body).unwrap(), before);
@@ -665,5 +678,23 @@ fn simultaneous_material_mix_callbacks_exceed_the_old_slot_limit() -> boxddd::Re
         world.set_restitution_callback(|_, b| b.coefficient)?;
         worlds.push(world);
     }
+    Ok(())
+}
+
+#[test]
+fn invalid_friction_preserves_contacts_without_user_filter_or_pre_solve() -> boxddd::Result<()> {
+    let (mut world, _, sphere) = contact_world();
+    let body = world.shape_body(sphere)?;
+    world.set_friction_callback(|_, _| -1.0)?;
+    let mut reported = false;
+    for _ in 0..120 {
+        if let Some(error) = world.step(1.0 / 60.0, 4)?.post_step_error() {
+            assert_eq!(error, &Error::NativeFailure);
+            reported = true;
+        }
+        assert!(world.body_position(body)?.y > 0.0);
+    }
+    assert!(reported);
+    assert!((world.body_position(body)?.y - 0.5).abs() < 0.02);
     Ok(())
 }

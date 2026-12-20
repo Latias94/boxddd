@@ -1,6 +1,6 @@
 use super::{
     BoxHull, Capsule, Hull, MeshData, ShapeHull, ShapeMesh, ShapeType, Sphere, SurfaceMaterial,
-    validate_mesh_scale,
+    validate_compound_layout, validate_mesh_scale,
 };
 #[cfg(test)]
 use super::{ShapeDropEvent, record_shape_drop};
@@ -12,6 +12,7 @@ use crate::core::{callback_state, validation};
 use crate::error::{Error, InvalidValueReason, Result};
 use crate::types::{Aabb, Transform, Vec3};
 use boxddd_sys::ffi;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -573,13 +574,7 @@ impl<'a> CompoundBuilder<'a> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        self.validate_child_capacity()?;
-        if self.child_count() == 0 {
-            return Err(validation::invalid(
-                "compound.children",
-                InvalidValueReason::OutOfRange,
-            ));
-        }
+        self.validate_layout()?;
         let def = ffi::b3CompoundDef {
             capsules: self.capsules.as_mut_ptr(),
             capsuleCount: self.capsules.len() as i32,
@@ -597,15 +592,57 @@ impl<'a> CompoundBuilder<'a> {
         self.capsules.len() + self.hulls.len() + self.meshes.len() + self.spheres.len()
     }
 
-    fn validate_child_capacity(&self) -> Result<()> {
-        if self.child_count() < ffi::B3_MAX_CHILD_SHAPES as usize {
-            Ok(())
-        } else {
-            Err(validation::invalid(
-                "compound.children",
-                InvalidValueReason::OutOfRange,
-            ))
+    fn validate_layout(&self) -> Result<()> {
+        let materials = self
+            .capsules
+            .iter()
+            .map(|c| &c.material)
+            .chain(self.hulls.iter().map(|h| &h.material))
+            .chain(self.mesh_materials.iter().flatten())
+            .chain(self.spheres.iter().map(|s| &s.material));
+        let mut unique = HashSet::new();
+        let mut slots = 0;
+        for m in materials {
+            // b3CompareMaterials uses memcmp, including the sign of zero.
+            // SurfaceMaterial::into_raw always zeroes the explicit padding.
+            unique.insert((
+                m.friction.to_bits(),
+                m.restitution.to_bits(),
+                m.rollingResistance.to_bits(),
+                m.tangentVelocity.x.to_bits(),
+                m.tangentVelocity.y.to_bits(),
+                m.tangentVelocity.z.to_bits(),
+                m.userMaterialId,
+                m.customColor,
+            ));
+            if unique.len() > u16::MAX as usize {
+                return Err(validation::invalid(
+                    "compound.materials",
+                    InvalidValueReason::OutOfRange,
+                ));
+            }
+            slots += 1;
         }
+
+        // The builder borrows each owner until build completes. Equal pointers
+        // always share storage, even across different transforms or materials.
+        let mut geometry = HashMap::<*const c_void, usize>::new();
+        for child in &self.hulls {
+            geometry
+                .entry(child.hull.cast())
+                .or_insert_with(|| unsafe { (*child.hull).byteCount as usize });
+        }
+        for child in &self.meshes {
+            geometry
+                .entry(child.meshData.cast())
+                .or_insert_with(|| unsafe { (*child.meshData).byteCount as usize });
+        }
+        validate_compound_layout(
+            self.child_count(),
+            slots,
+            unique.len(),
+            geometry.into_values(),
+        )
     }
 
     fn validate_additional_child(&self) -> Result<()> {

@@ -1,3 +1,4 @@
+use super::convex::MassChange;
 use super::*;
 use crate::collision::{ShapeCastInput, ShapeProxy};
 use crate::error::InvalidValueReason;
@@ -130,23 +131,16 @@ impl World {
     pub fn set_body_type(&mut self, body_id: BodyId, body_type: BodyType) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
-        let shape_ids = self.state().storage.body_shapes(body_id)?;
         let _call = self.enter_body_call(body_id)?;
-        if body_type != BodyType::Static {
-            for shape_id in shape_ids {
-                match ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(shape_id.into_raw()) }) {
-                    Some(ShapeType::Compound | ShapeType::HeightField | ShapeType::Mesh) => {
-                        return Err(validation::invalid(
-                            "body.type",
-                            InvalidValueReason::InvalidCombination,
-                        ));
-                    }
-                    Some(_) => {}
-                    None => return Err(Error::NativeFailure),
-                }
+        let changed = unsafe { ffi::b3Body_GetType(body_id.into_raw()) } != body_type.into_raw();
+        if changed && body_type != BodyType::Static {
+            for shape_id in self.state().storage.attached_shapes(body_id)? {
+                self.attached_convex(shape_id)?.validate_rotation()?;
+            }
+            if body_type == BodyType::Dynamic {
+                self.validate_mass_budget(body_id, MassChange::Recompute)?;
             }
         }
-        let changed = unsafe { ffi::b3Body_GetType(body_id.into_raw()) } != body_type.into_raw();
         unsafe { ffi::b3Body_SetType(body_id.into_raw(), body_type.into_raw()) };
         if changed {
             self.state_mut().storage.mass_from_shapes(body_id);
@@ -158,7 +152,8 @@ impl World {
         Ok(())
     }
 
-    /// Tries to set the body name.
+    /// Sets the body name. Keep it within 255 bytes for replay portability.
+    /// This Box3D decoder truncates names longer than 256 bytes.
     pub fn set_body_name(&mut self, body_id: BodyId, name: impl Into<Vec<u8>>) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let name = name.into();
@@ -526,6 +521,9 @@ impl World {
     /// Tries to recompute body mass from attached shapes.
     pub fn apply_mass_from_shapes(&mut self, body_id: BodyId) -> Result<()> {
         let _call = self.enter_body_call(body_id)?;
+        if unsafe { ffi::b3Body_GetType(body_id.into_raw()) } == BodyType::Dynamic.into_raw() {
+            self.validate_mass_budget(body_id, MassChange::Recompute)?;
+        }
         unsafe { ffi::b3Body_ApplyMassFromShapes(body_id.into_raw()) };
         self.state_mut().storage.mass_from_shapes(body_id);
         Ok(())
@@ -682,7 +680,10 @@ impl World {
         }))
     }
 
-    /// Tries to find the closest point on the body to `target`.
+    /// Finds the closest point on the core geometry of attached convex shapes.
+    /// Box3D uses `useRadii = false`, so spheres contribute their centers and
+    /// capsules their axis segments. Meshes, height fields and compounds are
+    /// ignored. Returns an error if there is no sphere, capsule or hull.
     pub fn body_closest_point(
         &self,
         body_id: BodyId,
@@ -692,6 +693,22 @@ impl World {
         let target = target.into().validate()?;
         let mut point = Vec3::ZERO.into_raw();
         let _call = self.enter_body_call(body_id)?;
+        let mut convex = false;
+        for shape in self.state().storage.attached_shapes(body_id)? {
+            if matches!(
+                shape_api::native_shape_type(shape)?,
+                ShapeType::Sphere | ShapeType::Capsule | ShapeType::Hull
+            ) {
+                convex = true;
+                break;
+            }
+        }
+        if !convex {
+            return Err(validation::invalid(
+                "body.closest_point",
+                InvalidValueReason::InvalidCombination,
+            ));
+        }
         let distance = unsafe {
             ffi::b3Body_GetClosestPoint(body_id.into_raw(), &mut point, target.into_raw())
         };
@@ -738,7 +755,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         let origin = origin.into().validate()?;
         let translation = translation.into().validate()?;
-        validation::nonnegative("body.cast_ray.max_fraction", max_fraction)?;
+        validation::ray_max_fraction("body.cast_ray.max_fraction", max_fraction)?;
         validate_world_transform(body_transform)?;
         let _call = self.enter_body_call(body_id)?;
         let raw = unsafe {

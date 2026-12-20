@@ -1428,15 +1428,16 @@ fn ray_cast(
     Ok(CastOutput::from_raw(f(&raw)))
 }
 
-fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> {
-    let raw = input.validate()?.raw();
-    if !unsafe { ffi::b3IsValidRay(&raw) } {
+pub(crate) fn validated_ray(input: RayCastInput) -> Result<ffi::b3RayCastInput> {
+    let input = input.validate()?;
+    let units = validation::length_units_per_meter()?;
+    if input.max_fraction >= validation::native_abi().huge(units) {
         return Err(validation::invalid(
             "ray_cast.max_fraction",
             InvalidValueReason::OutOfRange,
         ));
     }
-    Ok(raw)
+    Ok(input.raw())
 }
 
 fn shape_cast(

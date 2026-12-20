@@ -6,16 +6,35 @@ use crate::core::validation;
 impl MassData {
     pub(crate) fn validate(self) -> Result<()> {
         validation::nonnegative("body.mass", self.mass)?;
+        if self.mass > 0.0 {
+            validation::finite("body.inverse_mass", 1.0 / self.mass)?;
+        }
         validation::vec3("body.mass_center", self.center)?;
         let Matrix3 { cx, cy, cz } = self.inertia;
         for column in [cx, cy, cz] {
             validation::vec3("body.inertia", column)?;
         }
-        // Match b3Det's dot(cx, cross(cy, cz)) in native precision.
-        let det = cx.x * (cy.y * cz.z - cy.z * cz.y)
-            + cx.y * (cy.z * cz.x - cy.x * cz.z)
-            + cx.z * (cy.x * cz.y - cy.y * cz.x);
-        validation::nonnegative("body.inertia", det)
+        // Keep b3Det and b3InvertT's operation order and singularity threshold.
+        let cross = |a: Vec3, b: Vec3| {
+            Vec3::new(
+                a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x,
+            )
+        };
+        let first = cross(cy, cz);
+        let det = cx.x * first.x + cx.y * first.y + cx.z * first.z;
+        validation::nonnegative("body.inertia", det)?;
+        if det > 1000.0 * f32::MIN_POSITIVE {
+            let inv_det = 1.0 / det;
+            for c in [first, cross(cz, cx), cross(cx, cy)] {
+                validation::vec3(
+                    "body.inverse_inertia",
+                    Vec3::new(c.x * inv_det, c.y * inv_det, c.z * inv_det),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

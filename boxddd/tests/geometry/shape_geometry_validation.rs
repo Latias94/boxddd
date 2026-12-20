@@ -358,3 +358,145 @@ fn mesh_scale_threshold_matches_across_queries_and_collision() -> boxddd::Result
     }
     Ok(())
 }
+
+#[test]
+fn shape_definition_limits_apply_before_native_creation() -> boxddd::Result<()> {
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    let sphere = Sphere::new(Vec3::ZERO, 1.0);
+    let mut def = foundation.shape_def();
+    def.materials = vec![SurfaceMaterial::default(); 256];
+    def.name = Some("é".repeat(32 * 1024));
+    def.validate()?;
+    def.materials.push(SurfaceMaterial::default());
+    let expected = Error::InvalidValue {
+        context: "shape.materials",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(def.validate().unwrap_err(), expected);
+    assert_eq!(
+        world.create_sphere_shape(body, &def, &sphere).unwrap_err(),
+        expected
+    );
+    def.materials.pop();
+    def.name.as_mut().unwrap().push('x');
+    let expected = Error::InvalidValue {
+        context: "shape.name",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(def.validate().unwrap_err(), expected);
+    assert_eq!(
+        world.create_sphere_shape(body, &def, &sphere).unwrap_err(),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn transformed_hull_rejects_collapsed_faces_and_overflow() -> boxddd::Result<()> {
+    use boxddd::Quat;
+    foundation();
+    let hull = Hull::cylinder(1.0, 1.0, 0.0, 8)?;
+    let translated = Transform::new([1e10; 3].into(), Quat::IDENTITY);
+    assert_eq!(
+        hull.clone_transformed(translated, [1.0; 3]).unwrap_err(),
+        Error::InvalidValue {
+            context: "hull.face_area",
+            reason: InvalidValueReason::OutOfRange,
+        }
+    );
+    for scale in [[1e15; 3], [-1e15; 3], [0.0; 3]] {
+        assert!(matches!(
+            hull.clone_transformed(Transform::IDENTITY, scale),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+    let rotated = Transform::new(Vec3::X, Quat::between_unit_vectors(Vec3::Y, Vec3::Z)?);
+    hull.clone_transformed(rotated, [-1.0, 2.0, 0.5])?;
+    Ok(())
+}
+
+#[test]
+fn compound_layout_includes_each_aligned_shared_blob() -> boxddd::Result<()> {
+    use boxddd::shapes::validate_compound_layout;
+    foundation();
+    let large = 1usize << 30;
+    validate_compound_layout(2, 512, 1, [large])?;
+    assert_eq!(
+        validate_compound_layout(2, 512, 1, [large, large - 1024]),
+        Err(Error::InvalidValue {
+            context: "compound.layout",
+            reason: InvalidValueReason::OutOfRange,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn compound_material_cap_counts_distinct_records_across_children() -> boxddd::Result<()> {
+    foundation();
+    let mesh = MeshData::from_triangles(
+        [Vec3::ZERO, Vec3::X, Vec3::Y],
+        [0, 1, 2],
+        Some(&[255]),
+        MeshDataOptions::new(),
+    )?;
+    assert_eq!(mesh.material_count(), 256);
+    let build = |restitution| -> boxddd::Result<Compound> {
+        let mut builder = Compound::builder();
+        for i in 0..256 {
+            let materials: [_; 256] = std::array::from_fn(|j| SurfaceMaterial {
+                // Repeat record zero in the final slot, leaving 65,535 unique records.
+                user_material_id: ((256 * i + j) % 65535) as u64,
+                ..Default::default()
+            });
+            let transform = Transform::new(Vec3::new(i as f32, 0.0, 0.0), boxddd::Quat::IDENTITY);
+            builder.add_mesh(&mesh, transform, [1.0; 3], materials)?;
+        }
+        builder.add_sphere(
+            Sphere::new(Vec3::ZERO, 1.0),
+            SurfaceMaterial {
+                restitution,
+                ..Default::default()
+            },
+        )?;
+        builder.build()
+    };
+    let compound = build(0.0)?;
+    assert_eq!(compound.material_count(), 65535);
+    assert_eq!(compound.shared_mesh_count(), 1);
+    // The native byte comparison distinguishes negative zero from positive zero.
+    assert_eq!(
+        build(-0.0).unwrap_err(),
+        Error::InvalidValue {
+            context: "compound.materials",
+            reason: InvalidValueReason::OutOfRange,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn vertex_ring_rejects_more_than_u16_boundary_entries() -> boxddd::Result<()> {
+    foundation();
+    // Separate spokes share only the center, so each triangle contributes two cliffs.
+    const TRIANGLES: i32 = 32_768;
+    let mut vertices = vec![Vec3::ZERO];
+    let mut indices = Vec::with_capacity(3 * TRIANGLES as usize);
+    for i in 0..2 * TRIANGLES {
+        let angle = i as f32 * std::f32::consts::PI / TRIANGLES as f32;
+        vertices.push(Vec3::new(angle.cos(), angle.sin(), 0.0));
+    }
+    for i in 0..TRIANGLES {
+        indices.extend([0, 2 * i + 1, 2 * i + 2]);
+    }
+    let options = MeshDataOptions::new()
+        .identify_edges(true)
+        .weld_vertices(false);
+    assert_eq!(
+        MeshData::from_triangles(vertices, indices, None, options).unwrap_err(),
+        Error::NativeFailure
+    );
+    Ok(())
+}

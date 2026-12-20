@@ -57,6 +57,29 @@ fn static_body_uses_bevy_authored_transform() {
 }
 
 #[test]
+fn kinematic_to_static_reapplies_the_unchanged_authored_pose() {
+    let mut app = physics_app(Default::default());
+    let pose = Transform::from_xyz(3.0, 1.0, 0.0);
+    let entity = app
+        .world_mut()
+        .spawn((RigidBody::Kinematic, pose, LinearVelocity(Vec3::X)))
+        .id();
+    run_fixed_frames(&mut app, 5);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    assert!(physics_world(&app).body_position(id).unwrap().x > 3.0);
+    assert_eq!(app.world().get::<Transform>(entity), Some(&pose));
+
+    app.world_mut().entity_mut(entity).insert(RigidBody::Static);
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(world.body_type(id).unwrap(), boxddd::BodyType::Static);
+    assert_eq!(
+        world.body_position(id).unwrap(),
+        boxddd::Pos::new(3.0, 1.0, 0.0)
+    );
+}
+
+#[test]
 fn linear_velocity_component_controls_body_before_sync() {
     let settings = BoxdddPhysicsSettings {
         gravity: Vec3::ZERO,
@@ -455,4 +478,62 @@ fn rejected_steps_do_not_accumulate_force_or_consume_impulses() {
         .insert(ExternalImpulse::at_center(Vec3::NAN));
     app.update();
     assert!(app.world().get::<ExternalImpulse>(entity).is_some());
+}
+
+#[test]
+fn dirty_mass_step_rejection_does_not_accumulate_force_or_consume_impulses() {
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let entity = app
+        .world_mut()
+        .spawn((RigidBody::Dynamic, Collider::cube(0.5)))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+
+    // Attach an extra shape through world_mut() with deferred mass update so
+    // World::check_step_ready rejects the next step before Inputs runs.
+    let mut shape_def = boxddd::Foundation::get().unwrap().shape_def();
+    shape_def.update_body_mass = false;
+    shape_def.density = 1.0;
+    app.world_mut()
+        .non_send_mut::<BoxdddPhysicsContext>()
+        .world_mut()
+        .unwrap()
+        .create_sphere_shape(
+            id,
+            &shape_def,
+            &boxddd::Sphere::new(boxddd::Vec3::ZERO, 0.25),
+        )
+        .unwrap();
+
+    app.world_mut().entity_mut(entity).insert((
+        ExternalForce::at_center(Vec3::X * 60.0),
+        ExternalImpulse::at_center(Vec3::Y),
+    ));
+
+    run_fixed_frames(&mut app, 4);
+    assert!(
+        app.world().get::<ExternalImpulse>(entity).is_some(),
+        "ExternalImpulse must stay pending when World::check_step_ready rejects the tick"
+    );
+    assert_eq!(
+        physics_world(&app).body_linear_velocity(id).unwrap(),
+        boxddd::Vec3::ZERO,
+        "ExternalForce must not accumulate across dirty-mass rejected ticks"
+    );
+
+    // Recompute mass and verify the pending impulse + single tick of force apply cleanly.
+    app.world_mut()
+        .non_send_mut::<BoxdddPhysicsContext>()
+        .world_mut()
+        .unwrap()
+        .apply_mass_from_shapes(id)
+        .unwrap();
+    run_fixed_frames(&mut app, 1);
+    assert!(app.world().get::<ExternalImpulse>(entity).is_none());
+    let velocity = bevy_boxddd::to_bevy_vec3(physics_world(&app).body_linear_velocity(id).unwrap());
+    assert!(velocity.x > 0.0 && velocity.y > 0.0, "{velocity:?}");
 }

@@ -173,6 +173,18 @@ struct JointEntry {
 }
 
 impl PhysicsRegistry {
+    pub fn body_mappings(&self) -> impl Iterator<Item = (Entity, BodyId)> + '_ {
+        self.entity_bodies.iter().map(|(&entity, &id)| (entity, id))
+    }
+
+    pub fn shape_mappings(&self) -> impl Iterator<Item = (Entity, ShapeId)> + '_ {
+        self.entity_shapes.iter().map(|(&entity, &id)| (entity, id))
+    }
+
+    pub fn joint_mappings(&self) -> impl Iterator<Item = (Entity, JointId)> + '_ {
+        self.entity_joints.iter().map(|(&entity, &id)| (entity, id))
+    }
+
     pub fn body_id(&self, entity: Entity) -> Option<BodyId> {
         self.entity_bodies.get(&entity).copied()
     }
@@ -213,6 +225,12 @@ impl PhysicsRegistry {
         self.bodies
             .get_mut(&id)
             .filter(|entry| entry.entity == entity)
+    }
+
+    pub fn invalidate_synced_pose(&mut self, entity: Entity, id: BodyId) {
+        if let Some(body) = self.body_mut(entity, id) {
+            body.synced_pose = None;
+        }
     }
 
     pub fn insert_body(&mut self, entity: Entity, id: BodyId, settings: BodySettings) {

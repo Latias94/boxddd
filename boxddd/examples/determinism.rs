@@ -28,7 +28,7 @@ fn main() -> boxddd::Result<()> {
     session.finish()?;
     drop(world);
 
-    let ok = foundation.validate_replay(recording.bytes()?, 1)?;
+    let ok = foundation.validate_replay(&recording, 1)?;
     println!("serial replay validation: {ok}");
     Ok(())
 }

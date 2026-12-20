@@ -220,11 +220,10 @@ unsafe extern "C" fn custom_filter_trampoline(
         return true;
     }
     let ctx = unsafe { &*(context as *const CustomFilterContext) };
+    let Some(callback) = ctx.callback.snapshot() else {
+        return true;
+    };
     ctx.failures.invoke_while_clear(false, || {
-        let Some(callback) = ctx.callback.snapshot() else {
-            return true;
-        };
-
         let Some(shape_id_a) = ctx.provenance.resolve_shape(shape_id_a) else {
             ctx.failures.record(CallbackFailure::InvalidHandle);
             return false;
@@ -252,11 +251,10 @@ unsafe extern "C" fn pre_solve_trampoline(
         return true;
     }
     let ctx = unsafe { &*(context as *const PreSolveContext) };
+    let Some(callback) = ctx.callback.snapshot() else {
+        return true;
+    };
     ctx.failures.invoke_while_clear(false, || {
-        let Some(callback) = ctx.callback.snapshot() else {
-            return true;
-        };
-
         let Some(shape_id_a) = ctx.provenance.resolve_shape(shape_id_a) else {
             ctx.failures.record(CallbackFailure::InvalidHandle);
             return false;

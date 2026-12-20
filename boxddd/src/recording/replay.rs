@@ -1,3 +1,4 @@
+use super::Recording;
 use crate::core::foundation::{Foundation, ReplayLease, validate_length_units};
 use crate::core::provenance::{
     OwnerToken, ResourceToken, allocate_owner_token, allocate_resource_token,
@@ -139,6 +140,9 @@ impl RecQueryInfo {
 }
 
 /// Hit recorded for a replay-frame query.
+///
+/// Overlaps and mover contacts have deterministic zero `point`, `normal` and
+/// `fraction` fields. Box3D stores mover planes separately for query drawing.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RecQueryHit {
     /// Shape associated with the result.
@@ -302,8 +306,33 @@ impl Drop for ReplayTransactionGuard<'_> {
 }
 
 impl Foundation {
-    /// Creates a replay player that owns exclusive Foundation activity until native destruction.
+    /// Creates a player from an inactive recording. The player owns a private copy
+    /// and holds exclusive Foundation activity until native destruction.
+    ///
+    /// ```compile_fail
+    /// # use boxddd::Foundation;
+    /// # fn play(f: &'static Foundation, untrusted: &[u8]) {
+    /// f.create_replay_player(untrusted, 1).unwrap();
+    /// # }
+    /// ```
     pub fn create_replay_player(
+        &'static self,
+        recording: &Recording,
+        worker_count: i32,
+    ) -> Result<RecPlayer> {
+        callback_state::check_not_in_callback()?;
+        // SAFETY: Recording admits only native output or a trusted file. The
+        // borrow rejects active and overflowed streams before replay.
+        unsafe { self.create_replay_player_from_bytes(recording.bytes()?, worker_count) }
+    }
+
+    /// Creates a replay player from trusted Box3D bytes.
+    ///
+    /// # Safety
+    /// The caller must guarantee that every dispatched operation meets Box3D's
+    /// native preconditions, as in an unmodified compatible recording. Structural
+    /// preflight cannot make arbitrary untrusted bytes safe for C replay dispatch.
+    pub unsafe fn create_replay_player_from_bytes(
         &'static self,
         bytes: &[u8],
         worker_count: i32,
@@ -354,8 +383,29 @@ impl Foundation {
         })
     }
 
-    /// Validates replay bytes while holding exclusive Foundation activity for the full native call.
-    pub fn validate_replay(&'static self, bytes: &[u8], worker_count: i32) -> Result<bool> {
+    /// Executes an inactive recording to check determinism while holding
+    /// exclusive Foundation activity for the full native call.
+    pub fn validate_replay(
+        &'static self,
+        recording: &Recording,
+        worker_count: i32,
+    ) -> Result<bool> {
+        callback_state::check_not_in_callback()?;
+        // SAFETY: The same provenance and inactivity checks apply as for player creation.
+        unsafe { self.validate_replay_bytes(recording.bytes()?, worker_count) }
+    }
+
+    /// Checks replay determinism by executing a trusted stream.
+    ///
+    /// # Safety
+    /// The caller must guarantee that every dispatched operation meets Box3D's
+    /// native preconditions, as in an unmodified compatible recording. Structural
+    /// preflight cannot make arbitrary untrusted bytes safe for C replay dispatch.
+    pub unsafe fn validate_replay_bytes(
+        &'static self,
+        bytes: &[u8],
+        worker_count: i32,
+    ) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         validate_replay_input(bytes, worker_count)?;
         let foundation_lease = self.acquire_replay()?;
@@ -750,10 +800,7 @@ fn validate_stream(bytes: &[u8], abi: &boxddd_sys::NativeAbi) -> Result<f32> {
         .len()
         .checked_add(snapshot)
         .ok_or_else(malformed_stream)?;
-    if registry
-        .checked_add(registry_bytes)
-        .is_none_or(|end| end > bytes.len())
-    {
+    if registry.checked_add(registry_bytes) != Some(bytes.len()) {
         return Err(malformed_stream());
     }
     let mut stream = bytes.get(start..registry).ok_or_else(malformed_stream)?;
@@ -899,9 +946,7 @@ fn replay_accessors_respect_callback_guard() {
         .unwrap();
     session.finish().unwrap();
     drop(world);
-    let player = f
-        .create_replay_player(recording.bytes().unwrap(), 1)
-        .unwrap();
+    let player = f.create_replay_player(&recording, 1).unwrap();
     let frame = callback_state::OwnerCallFrame::enter();
     let guard = callback_state::CallbackGuard::enter();
     assert_eq!(recording.len().unwrap_err(), Error::InCallback);

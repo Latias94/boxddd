@@ -3,6 +3,8 @@ use bevy_app::App;
 use bevy_boxddd::prelude::*;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
+use bevy_math::Vec3;
+use bevy_transform::components::Transform;
 
 fn scene() -> (App, Entity, Entity, Entity) {
     let mut app = physics_app(Default::default());
@@ -39,6 +41,18 @@ fn handles(
     assert_eq!(world.joint_body_b(joint_handle.id()), Ok(body_handle.id()));
     assert!(ecs.resource::<Messages<BoxdddErrorMessage>>().is_empty());
     (body_handle, shape_handle, joint_handle)
+}
+
+fn switch_to_fresh_context(app: &mut App) -> BoxdddPhysicsContext {
+    let previous = app
+        .world_mut()
+        .remove_non_send::<BoxdddPhysicsContext>()
+        .unwrap();
+    let fresh =
+        BoxdddPhysicsContext::new(previous.foundation().unwrap(), &Default::default()).unwrap();
+    app.insert_non_send(fresh);
+    app.update();
+    previous
 }
 
 #[test]
@@ -132,20 +146,146 @@ fn copied_handles_never_authorize_destruction_even_on_replacement() {
 fn replacing_context_rebuilds_the_full_graph_in_one_tick() {
     let (mut app, body, shape, joint) = scene();
     let (b, s, j) = handles(&app, body, shape, joint);
-    let foundation = app
-        .world()
-        .get_non_send::<BoxdddPhysicsContext>()
-        .unwrap()
-        .foundation()
-        .unwrap();
-    app.insert_non_send(BoxdddPhysicsContext::new(foundation, &Default::default()).unwrap());
-    app.update();
+    switch_to_fresh_context(&mut app);
     let (new_b, new_s, new_j) = handles(&app, body, shape, joint);
     assert_ne!(b, new_b);
     assert_ne!(s, new_s);
     assert_ne!(j, new_j);
     app.update();
     assert_eq!(handles(&app, body, shape, joint), (new_b, new_s, new_j));
+}
+
+#[test]
+fn restoring_context_reconnects_survivors_and_retires_offline_despawns() {
+    let (mut app, body, shape, joint) = scene();
+    let doomed = app
+        .world_mut()
+        .spawn((RigidBody::Dynamic, Collider::cube(0.2), Joint::Filter))
+        .id();
+    app.world_mut()
+        .entity_mut(doomed)
+        .insert(JointTarget::new(body, doomed));
+    app.update();
+    let original = handles(&app, body, shape, joint);
+    let (b, s, j) = handles(&app, doomed, doomed, doomed);
+    let before = physics_world(&app).body_position(original.0.id()).unwrap();
+    let context_a = switch_to_fresh_context(&mut app);
+    let replacement = handles(&app, body, shape, joint);
+    assert_ne!(replacement.0, original.0);
+    assert_ne!(replacement.1, original.1);
+    assert_ne!(replacement.2, original.2);
+    app.world_mut().despawn(doomed);
+    app.world_mut().entity_mut(shape).insert(Disabled);
+    app.world_mut().entity_mut(joint).insert(Disabled);
+    app.update();
+
+    app.insert_non_send(context_a);
+    app.update();
+    assert_eq!(handles(&app, body, shape, joint), original);
+    let world = physics_world(&app);
+    assert!(world.body_position(original.0.id()).unwrap().y < before.y);
+    assert_eq!(world.contains_body(b.id()), Ok(false));
+    assert_eq!(world.contains_shape(s.id()), Ok(false));
+    assert_eq!(world.contains_joint(j.id()), Ok(false));
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.body_entity(b.id()), None);
+    assert_eq!(context.shape_entity(s.id()), None);
+    assert_eq!(context.joint_entity(j.id()), None);
+    app.update();
+    assert_eq!(handles(&app, body, shape, joint), original);
+}
+
+#[test]
+fn restoring_context_retires_removed_declarations_and_resyncs_kinematic_pose() {
+    let (mut app, body, shape, joint) = scene();
+    app.world_mut().entity_mut(body).insert((
+        RigidBody::Kinematic,
+        Transform::IDENTITY,
+        LinearVelocity(Vec3::X),
+    ));
+    run_fixed_frames(&mut app, 3);
+    let (b, s, j) = handles(&app, body, shape, joint);
+    assert!(physics_world(&app).body_position(b.id()).unwrap().x > 0.0);
+
+    let context_a = switch_to_fresh_context(&mut app);
+    app.world_mut().entity_mut(shape).remove::<Collider>();
+    app.world_mut().entity_mut(joint).remove::<JointTarget>();
+    app.world_mut()
+        .entity_mut(body)
+        .insert(LinearVelocity(Vec3::ZERO));
+    app.update();
+    app.insert_non_send(context_a);
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(app.world().get::<BoxdddBody>(body), Some(&b));
+    assert_eq!(
+        world.body_position(b.id()).unwrap(),
+        boxddd::Pos::new(0.0, 0.0, 0.0)
+    );
+    assert_eq!(world.contains_shape(s.id()), Ok(false));
+    assert_eq!(world.contains_joint(j.id()), Ok(false));
+    assert!(app.world().get::<BoxdddShape>(shape).is_none());
+    assert!(app.world().get::<BoxdddJoint>(joint).is_none());
+}
+
+#[test]
+fn restoring_context_recreates_native_objects_destroyed_while_offline() {
+    let (mut app, body, shape, joint) = scene();
+    let (b, s, j) = handles(&app, body, shape, joint);
+    let mut context_a = switch_to_fresh_context(&mut app);
+    let world = context_a.world_mut().unwrap();
+    world.destroy_shape(s.id(), true).unwrap();
+    world.destroy_joint(j.id(), true).unwrap();
+    app.insert_non_send(context_a);
+    app.update();
+    let (same_b, next_s, next_j) = handles(&app, body, shape, joint);
+    assert_eq!(same_b, b);
+    assert_ne!(next_s, s);
+    assert_ne!(next_j, j);
+
+    let mut context_a = switch_to_fresh_context(&mut app);
+    context_a.world_mut().unwrap().destroy_body(b.id()).unwrap();
+    app.insert_non_send(context_a);
+    app.update();
+    let rebuilt = handles(&app, body, shape, joint);
+    assert_ne!(rebuilt.0, b);
+    assert_ne!(rebuilt.1, next_s);
+    assert_ne!(rebuilt.2, next_j);
+}
+
+#[test]
+fn failed_child_body_never_attaches_its_collider_to_the_parent() {
+    let mut app = physics_app(Default::default());
+    let parent = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Transform::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+        ))
+        .id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(parent),
+            RigidBody::Dynamic,
+            Collider::cuboid(0.5, 0.5, 0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(parent).unwrap().id();
+    assert!(app.world().get::<BoxdddBody>(child).is_none());
+    assert!(physics_world(&app).body_shapes(id).unwrap().is_empty());
+    assert!(app.world().get::<BoxdddShape>(child).is_none());
+
+    // A previously attached collider must also detach when the child requests its own body.
+    app.world_mut().entity_mut(child).remove::<RigidBody>();
+    app.update();
+    assert_eq!(physics_world(&app).body_shapes(id).unwrap().len(), 1);
+    app.world_mut().entity_mut(child).insert(RigidBody::Dynamic);
+    app.update();
+    assert!(physics_world(&app).body_shapes(id).unwrap().is_empty());
+    assert!(app.world().get::<BoxdddShape>(child).is_none());
 }
 
 #[test]
