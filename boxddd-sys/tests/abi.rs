@@ -23,16 +23,12 @@ fn runtime_abi_and_world_smoke() {
     assert!(unsafe { ffi::b3World_IsValid(world) });
 
     // Pull-model step smoke: BeginStep -> ContinueStep loop completes cleanly.
+    // Execute each task in `tasks` once; `joinTasks` names earlier deferred tasks to wait for
+    // (already complete on a synchronous driver) and must never be re-executed.
     let mut batch = unsafe { ffi::b3World_BeginStep(world, 1.0 / 60.0, 4) };
     while batch.count > 0 || batch.joinCount > 0 {
         for i in 0..batch.count {
             let task = unsafe { *batch.tasks.add(i as usize) };
-            if let Some(fcn) = task.fcn {
-                unsafe { fcn(task.context) };
-            }
-        }
-        for i in 0..batch.joinCount {
-            let task = unsafe { *batch.joinTasks.add(i as usize) };
             if let Some(fcn) = task.fcn {
                 unsafe { fcn(task.context) };
             }
