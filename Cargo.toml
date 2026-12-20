@@ -14,8 +14,6 @@ rust-version = "1.98"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/boxddd"
-homepage = "https://github.com/Latias94/boxddd"
-documentation = "https://docs.rs/boxddd"
 
 [workspace.dependencies]
 boxddd-sys = { version = "0.5.0", path = "boxddd-sys" }
@@ -23,7 +21,7 @@ boxddd = { version = "0.5.0", path = "boxddd" }
 
 # Build / FFI
 cc = "1.15"
-bindgen = { version = "0.73", default-features = false, features = ["prettyplease", "runtime"] }
+bindgen = { version = "0.72", default-features = false, features = ["prettyplease", "runtime"] }
 
 # Core / interop
 thiserror = "2"

@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Low-level FFI bindings for Box3D built from the upstream C17 submodule"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 links = "box3d"
 build = "build.rs"
@@ -46,3 +45,6 @@ validate = []
 [build-dependencies]
 cc.workspace = true
 bindgen = { workspace = true, optional = true }
+
+[dev-dependencies]
+cc.workspace = true

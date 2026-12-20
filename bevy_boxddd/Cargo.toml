@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Bevy 0.20 integration for the boxddd Rust bindings to Box3D"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/bevy_boxddd"
 readme = "README.md"
 keywords = ["box3d", "bevy", "physics", "game", "simulation"]

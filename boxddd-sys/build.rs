@@ -2,83 +2,69 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn write_if_changed(path: &Path, content: &[u8]) {
-    if matches!(fs::read(path), Ok(existing) if existing == content) {
-        return;
-    }
-    fs::write(path, content).unwrap_or_else(|error| {
-        panic!("failed to write {}: {error}", path.display());
-    });
-}
-
-#[allow(dead_code)]
-mod upstream_contract {
-    include!("src/upstream_contract.rs");
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WasmMode {
-    CompileOnly,
-    Source,
-    Provider,
-}
-
 #[derive(Debug)]
-struct BuildConfig {
+struct NativeConfig {
     manifest_dir: PathBuf,
-    #[cfg_attr(not(feature = "bindgen"), allow(dead_code))]
     out_dir: PathBuf,
-    target_env: String,
+    target_arch: String,
     target_os: String,
-    profile: String,
+    debug_assertions: bool,
+    double_precision: bool,
+    disable_simd: bool,
+    validate: bool,
     is_docsrs: bool,
     skip_cc: bool,
     force_bindgen: bool,
-    wasm_mode: Option<WasmMode>,
+    #[cfg(feature = "bindgen")]
+    write_bindings: Option<PathBuf>,
 }
 
-impl BuildConfig {
+impl NativeConfig {
     fn from_env() -> Self {
         let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        let is_docsrs = env::var("DOCS_RS").is_ok() || env::var("CARGO_CFG_DOCSRS").is_ok();
-        let skip_cc = parse_bool_env("BOXDDD_SYS_SKIP_CC");
-        let force_bindgen = parse_bool_env("BOXDDD_SYS_FORCE_BINDGEN");
-        let wasm_mode = (target_arch == "wasm32").then(|| {
-            env::var("BOXDDD_SYS_WASM_MODE")
-                .ok()
-                .map(|value| parse_wasm_mode(&value))
-                .unwrap_or_else(|| default_wasm_mode(&target_os))
-        });
+        let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
 
         Self {
             manifest_dir: PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()),
             out_dir: PathBuf::from(env::var("OUT_DIR").unwrap()),
-            target_env,
+            target_arch,
             target_os,
-            profile: env::var("PROFILE").unwrap_or_else(|_| "release".into()),
-            is_docsrs,
-            skip_cc,
-            force_bindgen,
-            wasm_mode,
+            debug_assertions,
+            double_precision: cfg!(feature = "double-precision"),
+            disable_simd: cfg!(feature = "disable-simd"),
+            validate: cfg!(feature = "validate"),
+            is_docsrs: env::var_os("DOCS_RS").is_some() || env::var_os("CARGO_CFG_DOCSRS").is_some(),
+            skip_cc: parse_bool_env("BOXDDD_SYS_SKIP_CC"),
+            force_bindgen: parse_bool_env("BOXDDD_SYS_FORCE_BINDGEN"),
+            #[cfg(feature = "bindgen")]
+            write_bindings: env::var_os("BOXDDD_SYS_WRITE_BINDINGS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         }
     }
 
-    fn is_debug(&self) -> bool {
-        self.profile == "debug"
+    fn box3d_root(&self) -> PathBuf {
+        self.manifest_dir.join("third-party").join("box3d")
     }
 
     fn pregenerated_bindings(&self) -> PathBuf {
-        if cfg!(feature = "double-precision") {
-            self.manifest_dir
-                .join("src")
-                .join("bindings_pregenerated_double.rs")
+        let file = if self.double_precision {
+            "bindings_pregenerated_double.rs"
         } else {
-            self.manifest_dir
-                .join("src")
-                .join("bindings_pregenerated.rs")
-        }
+            "bindings_pregenerated.rs"
+        };
+        self.manifest_dir.join("src").join(file)
+    }
+
+    /// Upstream `base.h` enables `B3_ENABLE_VALIDATION` only when `BOX3D_VALIDATE` is set AND
+    /// `NDEBUG` is NOT defined. Keep `NDEBUG` unset whenever `validate` or `debug_assertions` is on.
+    fn define_ndebug(&self) -> bool {
+        !self.debug_assertions && !self.validate
+    }
+
+    fn is_wasm32(&self) -> bool {
+        self.target_arch == "wasm32"
     }
 }
 
@@ -92,38 +78,29 @@ fn parse_bool_env(key: &str) -> bool {
     }
 }
 
-fn parse_wasm_mode(value: &str) -> WasmMode {
-    match value {
-        "compile-only" => WasmMode::CompileOnly,
-        "source" => WasmMode::Source,
-        "provider" => WasmMode::Provider,
-        other => panic!(
-            "unsupported BOXDDD_SYS_WASM_MODE={other:?}; expected compile-only, source, or provider"
-        ),
+fn write_if_changed(path: &Path, content: &[u8]) {
+    if matches!(fs::read(path), Ok(existing) if existing == content) {
+        return;
     }
-}
-
-fn default_wasm_mode(target_os: &str) -> WasmMode {
-    if target_os == "wasi" {
-        WasmMode::Source
-    } else {
-        WasmMode::CompileOnly
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|err| {
+            panic!("failed to create directory {}: {err}", parent.display());
+        });
     }
+    fs::write(path, content).unwrap_or_else(|err| {
+        panic!("failed to write {}: {err}", path.display());
+    });
 }
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_pregenerated)");
     println!("cargo:rustc-check-cfg=cfg(force_bindgen)");
-    println!("cargo:rustc-check-cfg=cfg(boxddd_sys_wasm_provider)");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=box3d-upstream.toml");
-    println!("cargo:rerun-if-changed=patches");
-    println!("cargo:rerun-if-changed=src/upstream_contract.rs");
-    println!("cargo:rerun-if-changed=third-party/box3d/include/box3d/box3d.h");
-    println!("cargo:rerun-if-changed=third-party/box3d");
+    println!("cargo:rerun-if-changed=third-party/box3d/include");
+    println!("cargo:rerun-if-changed=third-party/box3d/src");
     println!("cargo:rerun-if-env-changed=BOXDDD_SYS_SKIP_CC");
     println!("cargo:rerun-if-env-changed=BOXDDD_SYS_FORCE_BINDGEN");
-    println!("cargo:rerun-if-env-changed=BOXDDD_SYS_WASM_MODE");
+    println!("cargo:rerun-if-env-changed=BOXDDD_SYS_WRITE_BINDINGS");
     println!("cargo:rerun-if-env-changed=BOXDDD_SYS_LINK_LIB");
     println!("cargo:rerun-if-env-changed=BOXDDD_SYS_LINK_SEARCH");
     println!("cargo:rerun-if-env-changed=WASI_SYSROOT");
@@ -131,116 +108,73 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_DOCSRS");
 
-    let config = BuildConfig::from_env();
+    let config = NativeConfig::from_env();
+
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_DOUBLE_PRECISION={}",
+        if config.double_precision { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_VALIDATION_ENABLED={}",
+        if config.validate { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_SIMD_DISABLED={}",
+        if config.disable_simd { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_NDEBUG={}",
+        if config.define_ndebug() { "1" } else { "0" }
+    );
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_TARGET={}",
+        env::var("TARGET").unwrap_or_default()
+    );
+    println!(
+        "cargo:rustc-env=BOXDDD_SYS_HOST={}",
+        env::var("HOST").unwrap_or_default()
+    );
+
     let pregenerated = config.pregenerated_bindings();
     let has_pregenerated = pregenerated.exists();
-    validate_build_config(&config);
     if config.force_bindgen {
         println!("cargo:rustc-cfg=force_bindgen");
     } else if has_pregenerated {
         println!("cargo:rustc-cfg=has_pregenerated");
     }
-    if config.wasm_mode == Some(WasmMode::Provider) {
-        if cfg!(feature = "double-precision")
-            && !upstream_contract::PROVIDER_SUPPORTS_DOUBLE_PRECISION
-        {
-            panic!(
-                "BOXDDD_SYS_WASM_MODE=provider does not support double-precision in provider ABI revision {}",
-                upstream_contract::PROVIDER_BRIDGE_REVISION
-            );
-        }
-        println!("cargo:rustc-cfg=boxddd_sys_wasm_provider");
-        if config.force_bindgen {
-            panic!(
-                "BOXDDD_SYS_WASM_MODE=provider cannot be combined with BOXDDD_SYS_FORCE_BINDGEN=1 yet"
-            );
-        }
-        if !has_pregenerated {
-            panic!("BOXDDD_SYS_WASM_MODE=provider requires checked-in pregenerated bindings");
-        }
-        generate_wasm_provider_bindings(&pregenerated, &config.out_dir);
-    }
 
     if config.force_bindgen || (!has_pregenerated && !config.is_docsrs) {
         #[cfg(feature = "bindgen")]
-        generate_bindings(&config.manifest_dir, &config.out_dir);
+        generate_bindings(&config);
         #[cfg(not(feature = "bindgen"))]
         {
             if config.force_bindgen {
                 panic!("BOXDDD_SYS_FORCE_BINDGEN=1 requires the `bindgen` feature");
             }
             panic!(
-                "pregenerated Box3D bindings are missing for the selected ABI mode; enable `bindgen` or refresh checked-in bindings"
+                "pregenerated Box3D bindings are missing at {}; enable `bindgen` or run `cargo run -p xtask -- bindgen`",
+                pregenerated.display()
             );
         }
     }
 
     if config.is_docsrs || config.skip_cc {
-        if config.is_docsrs {
-            println!("cargo:warning=DOCS_RS detected: skipping native Box3D C build");
-        } else {
-            println!("cargo:warning=Skipping native Box3D C build due to BOXDDD_SYS_SKIP_CC");
-        }
         return;
     }
 
-    if handle_wasm_build(&config) {
+    if config.is_wasm32() && config.target_os != "wasi" {
+        println!(
+            "cargo:warning=boxddd-sys skips native C build on wasm32-unknown-unknown (use wasm32-wasip1 for C-backed WASM)"
+        );
         return;
     }
 
     if !cfg!(feature = "build-from-source") {
         emit_external_link_directives();
-        println!(
-            "cargo:warning=build-from-source disabled: not compiling vendored Box3D C sources"
-        );
         return;
     }
 
     build_box3d_from_source(&config);
-}
-
-fn validate_build_config(config: &BuildConfig) {
-    if config.skip_cc && config.wasm_mode == Some(WasmMode::Source) {
-        panic!(
-            "BOXDDD_SYS_SKIP_CC=1 cannot be combined with BOXDDD_SYS_WASM_MODE=source; \
-             source mode is the runtime-capable WASM path and must compile Box3D C sources"
-        );
-    }
-}
-
-fn handle_wasm_build(config: &BuildConfig) -> bool {
-    let Some(mode) = config.wasm_mode else {
-        return false;
-    };
-
-    match mode {
-        WasmMode::CompileOnly => {
-            println!(
-                "cargo:warning=boxddd-sys is using compile-only WASM mode; Box3D C sources are not linked"
-            );
-            true
-        }
-        WasmMode::Provider => {
-            println!(
-                "cargo:warning=boxddd-sys WASM provider mode is opt-in scaffold only; Box3D symbols are expected from the provider module"
-            );
-            true
-        }
-        WasmMode::Source => {
-            if config.target_os != "wasi" {
-                panic!(
-                    "BOXDDD_SYS_WASM_MODE=source currently supports wasm32-wasip1 only; use provider mode for wasm32-unknown-unknown browser builds"
-                );
-            }
-            if !cfg!(feature = "build-from-source") {
-                panic!(
-                    "BOXDDD_SYS_WASM_MODE=source requires the default `build-from-source` feature"
-                );
-            }
-            build_box3d_from_source(config);
-            true
-        }
-    }
 }
 
 fn emit_external_link_directives() {
@@ -256,79 +190,36 @@ fn emit_external_link_directives() {
     }
 }
 
-fn generate_wasm_provider_bindings(pregenerated: &Path, out_dir: &Path) {
-    let import_module = upstream_contract::PROVIDER_MODULE;
-    let source = fs::read_to_string(pregenerated).unwrap_or_else(|err| {
-        panic!(
-            "failed to read pregenerated bindings at {}: {err}",
-            pregenerated.display()
-        )
-    });
-    let rewritten = source.replace(
-        "unsafe extern \"C\" {",
-        &format!("#[link(wasm_import_module = \"{import_module}\")]\nunsafe extern \"C\" {{"),
-    );
-    if rewritten == source {
-        panic!(
-            "failed to generate WASM provider bindings from {}; no extern blocks were found",
-            pregenerated.display()
-        );
-    }
-    let bridge = format!(
-        r#"
-#[link(wasm_import_module = "{import_module}")]
-unsafe extern "C" {{
-    pub fn boxddd_provider_abi_revision() -> u32;
-    pub fn boxddd_provider_install_default_pre_solve(world_id: b3WorldId);
-    pub fn boxddd_provider_debug_install_world_def(def: *mut b3WorldDef, token: u32);
-    pub fn boxddd_provider_debug_init_draw(draw: *mut b3DebugDraw, token: u32);
-    pub fn boxddd_provider_debug_take_error(token: u32) -> i32;
-    pub fn boxddd_provider_query_take_error(token: u32) -> i32;
-    pub fn boxddd_provider_world_overlap_aabb(
-        world_id: b3WorldId,
-        aabb: b3AABB,
-        filter: b3QueryFilter,
-        token: u32,
-    ) -> b3TreeStats;
-    pub fn boxddd_provider_world_cast_ray(
-        world_id: b3WorldId,
-        origin: b3Pos,
-        translation: b3Vec3,
-        filter: b3QueryFilter,
-        token: u32,
-    ) -> b3TreeStats;
-}}
-"#
-    );
-    let output = out_dir.join("wasm_provider_bindings.rs");
-    write_if_changed(&output, format!("{rewritten}{bridge}").as_bytes());
-}
-
 #[cfg(feature = "bindgen")]
-fn generate_bindings(manifest_dir: &Path, out_dir: &Path) {
-    let include_root = manifest_dir
-        .join("third-party")
-        .join("box3d")
-        .join("include");
+fn generate_bindings(config: &NativeConfig) {
+    let include_root = config.box3d_root().join("include");
     let header = include_root.join("box3d").join("box3d.h");
+    assert!(
+        header.is_file(),
+        "Box3D submodule header missing at {}; run `git submodule update --init --recursive`",
+        header.display()
+    );
+
     let mut builder = bindgen::Builder::default()
         .header(header.to_string_lossy())
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .formatter(bindgen::Formatter::Prettyplease)
         .clang_args(["-x", "c", "-std=c17"])
         .clang_arg(format!("-I{}", include_root.display()))
-        .clang_args(double_precision_clang_args())
         .allowlist_function("b3.*")
         .allowlist_type("b3.*")
         .allowlist_var("B3_.*")
         .blocklist_item("^B3_DEFAULT_CATEGORY_BITS$")
         .blocklist_item("^B3_DEFAULT_MASK_BITS$")
+        // Depends on build-time BOX3D_VALIDATE + NDEBUG; exposed via boxddd_sys::COMPILED_VALIDATION_ENABLED.
+        .blocklist_item("^B3_ENABLE_VALIDATION$")
         .raw_line("pub const B3_DEFAULT_CATEGORY_BITS: u64 = u64::MAX;")
         .raw_line("pub const B3_DEFAULT_MASK_BITS: u64 = u64::MAX;")
         .layout_tests(false);
 
-    if cfg!(feature = "double-precision") {
+    if config.double_precision {
         builder = builder
+            .clang_arg("-DBOX3D_DOUBLE_PRECISION")
             .blocklist_function("^b3CreateWorldDoublePrecision$")
             .raw_line(
                 "unsafe extern \"C\" {\n    pub fn b3CreateWorldDoublePrecision(\n        def: *const b3WorldDef,\n    ) -> b3WorldId;\n}",
@@ -338,103 +229,156 @@ fn generate_bindings(manifest_dir: &Path, out_dir: &Path) {
     let bindings = builder
         .generate()
         .expect("failed to generate Box3D bindings");
+    let rendered = bindings.to_string();
 
-    bindings
-        .write_to_file(out_dir.join("bindings.rs"))
-        .expect("failed to write Box3D bindings");
-}
-
-#[cfg(feature = "bindgen")]
-fn double_precision_clang_args() -> Vec<&'static str> {
-    if cfg!(feature = "double-precision") {
-        vec!["-DBOX3D_DOUBLE_PRECISION"]
-    } else {
-        Vec::new()
+    write_if_changed(&config.out_dir.join("bindings.rs"), rendered.as_bytes());
+    if let Some(dest) = &config.write_bindings {
+        write_if_changed(dest, rendered.as_bytes());
     }
 }
 
-#[cfg(not(feature = "bindgen"))]
-#[allow(dead_code)]
-fn generate_bindings(_manifest_dir: &Path, _out_dir: &Path) {
-    unreachable!("generate_bindings is only available with the `bindgen` feature enabled");
-}
-
-fn add_msvc_c_standard_flag(build: &mut cc::Build) {
-    match build.is_flag_supported("/std:c17") {
-        Ok(true) => {
-            build.flag("/std:c17");
-        }
-        Ok(false) | Err(_) => {
-            build.flag_if_supported("/std:c11");
-        }
-    }
-}
-
-fn build_box3d_from_source(config: &BuildConfig) {
-    let box3d_root = config.manifest_dir.join("third-party").join("box3d");
-    let box3d_include = box3d_root.join("include");
-    let box3d_src = box3d_root.join("src");
-
-    let mut build = cc::Build::new();
-    build.include(&box3d_include);
-    build.include(&box3d_src);
-
-    for relative in upstream_contract::BOX3D_C_SOURCES {
-        let file = box3d_root.join(relative);
-        if !file.is_file() {
+fn collect_c_sources(src_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(src_dir)
+        .unwrap_or_else(|err| {
             panic!(
-                "manifest-declared Box3D source is missing: {}",
-                file.display()
-            );
-        }
-        build.file(file);
+                "Box3D submodule sources missing at {} ({err}); run `git submodule update --init --recursive`",
+                src_dir.display()
+            )
+        })
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension().and_then(|e| e.to_str()) == Some("c")).then_some(path)
+        })
+        .collect();
+    files.sort();
+    assert!(
+        !files.is_empty(),
+        "no Box3D C sources found in {}; run `git submodule update --init --recursive`",
+        src_dir.display()
+    );
+    files
+}
+
+/// Upstream `src/solver.c` currently invokes `world->preSolveFcn(...)` in CCD without checking
+/// `world->preSolveFcn != NULL` (unlike discrete contacts in `src/contact.c`). Keep the git
+/// submodule untouched by compiling a guarded copy in `OUT_DIR` until upstream merges the check.
+fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
+    let source = fs::read_to_string(original)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
+    if source.contains("world->preSolveFcn != NULL") || source.contains("world->preSolveFcn &&") {
+        return original.to_path_buf();
     }
 
-    if config.target_env == "msvc" {
+    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    if !source.contains(needle) {
+        return original.to_path_buf();
+    }
+
+    let patched = source.replacen(needle, replacement, 1);
+    let out_path = out_dir.join("solver_pre_solve_guarded.c");
+    write_if_changed(&out_path, patched.as_bytes());
+    out_path
+}
+
+fn configure_common_cc(build: &mut cc::Build, config: &NativeConfig, include_dir: &Path, src_dir: &Path) {
+    build.include(include_dir);
+    build.include(src_dir);
+    build.warnings(false);
+
+    let compiler = build.get_compiler();
+    if compiler.is_like_msvc() {
         let use_static_crt = env::var("CARGO_CFG_TARGET_FEATURE")
             .unwrap_or_default()
             .split(',')
             .any(|feature| feature == "crt-static");
         build.static_crt(use_static_crt);
-        build.debug(config.is_debug());
-        build.opt_level(if config.is_debug() { 0 } else { 2 });
-        add_msvc_c_standard_flag(&mut build);
+        build.flag_if_supported("/std:c17");
+        if compiler.is_like_clang() {
+            // clang-cl defaults to FP contraction on and ignores GNU -ffp-contract=off
+            build.flag_if_supported("/clang:-ffp-contract=off");
+        }
     } else {
         build.flag_if_supported("-std=c17");
         build.flag_if_supported("-ffp-contract=off");
-        build.debug(config.is_debug());
-        build.opt_level(if config.is_debug() { 0 } else { 2 });
         if config.target_os == "linux" {
             build.define("_POSIX_C_SOURCE", Some("199309L"));
             build.flag_if_supported("-pthread");
-            println!("cargo:rustc-link-lib=pthread");
-            println!("cargo:rustc-link-lib=m");
         }
-        if config.wasm_mode == Some(WasmMode::Source) {
-            configure_wasi_sysroot(&mut build);
+        if config.is_wasm32() && config.target_os == "wasi" {
+            configure_wasi_sysroot(build);
         }
     }
 
-    if cfg!(feature = "disable-simd") {
+    if config.define_ndebug() {
+        build.define("NDEBUG", None);
+    }
+    if config.disable_simd {
         build.define("BOX3D_DISABLE_SIMD", None);
     }
-    if cfg!(feature = "validate") {
+    if config.validate {
         build.define("BOX3D_VALIDATE", None);
     }
-    if cfg!(feature = "double-precision") {
+    if config.double_precision {
         build.define("BOX3D_DOUBLE_PRECISION", None);
     }
+}
 
-    build.compile("box3d");
+fn build_box3d_from_source(config: &NativeConfig) {
+    let box3d_root = config.box3d_root();
+    let box3d_include = box3d_root.join("include");
+    let box3d_src = box3d_root.join("src");
+    let sources = collect_c_sources(&box3d_src);
+
+    let mut main_build = cc::Build::new();
+    configure_common_cc(&mut main_build, config, &box3d_include, &box3d_src);
+
+    let compiler = main_build.get_compiler();
+    let msvc_separate_wide8 = compiler.is_like_msvc()
+        && !compiler.is_like_clang()
+        && !config.disable_simd
+        && matches!(config.target_arch.as_str(), "x86" | "x86_64");
+
+    let mut wide8_path: Option<PathBuf> = None;
+    for path in sources {
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some("solver.c") => {
+                main_build.file(prepare_solver_c(&path, &config.out_dir));
+            }
+            Some("wide8.c") if msvc_separate_wide8 => {
+                wide8_path = Some(path);
+            }
+            _ => {
+                main_build.file(path);
+            }
+        }
+    }
+
+    main_build.compile("box3d");
+
+    if let Some(wide8) = wide8_path {
+        let mut avx2_build = cc::Build::new();
+        configure_common_cc(&mut avx2_build, config, &box3d_include, &box3d_src);
+        avx2_build.flag("/arch:AVX2");
+        avx2_build.file(wide8);
+        avx2_build.compile("box3d_wide8");
+    }
+
+    if config.target_os == "linux" {
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=m");
+    }
 }
 
 fn configure_wasi_sysroot(build: &mut cc::Build) {
     let sysroot = env::var_os("WASI_SYSROOT")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("WASI_SDK_PATH").map(|path| PathBuf::from(path).join("share/wasi-sysroot")))
+        .or_else(|| {
+            env::var_os("WASI_SDK_PATH").map(|path| PathBuf::from(path).join("share/wasi-sysroot"))
+        })
         .unwrap_or_else(|| {
             panic!(
-                "wasm32-wasip1 source builds require WASI_SYSROOT or WASI_SDK_PATH so clang can find WASI libc headers"
+                "wasm32-wasip1 builds require WASI_SYSROOT or WASI_SDK_PATH so clang can find WASI libc headers"
             )
         });
 
@@ -444,12 +388,11 @@ fn configure_wasi_sysroot(build: &mut cc::Build) {
             .join("wasm32-wasi")
             .join("math.h")
             .exists();
-    if !has_libc_headers {
-        panic!(
-            "WASI sysroot at {} does not contain WASI libc headers",
-            sysroot.display()
-        );
-    }
+    assert!(
+        has_libc_headers,
+        "WASI sysroot at {} does not contain WASI libc headers",
+        sysroot.display()
+    );
 
     build.flag(format!("--sysroot={}", sysroot.display()));
 }

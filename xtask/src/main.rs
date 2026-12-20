@@ -45,7 +45,10 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
     ];
 
     for (label, features, dest) in modes {
-        let out_file = env::temp_dir().join(format!("boxddd-sys-bindgen-{label}.rs"));
+        let out_file = env::temp_dir().join(format!(
+            "boxddd-sys-bindgen-{label}-{}.rs",
+            std::process::id()
+        ));
         if out_file.exists() {
             let _ = fs::remove_file(&out_file);
         }
