@@ -36,7 +36,11 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
     let root = repo_root();
     let sys_src = root.join("boxddd-sys/src");
     let modes = [
-        ("default", "bindgen", sys_src.join("bindings_pregenerated.rs")),
+        (
+            "default",
+            "bindgen",
+            sys_src.join("bindings_pregenerated.rs"),
+        ),
         (
             "double",
             "bindgen,double-precision",

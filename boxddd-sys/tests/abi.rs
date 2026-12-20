@@ -204,7 +204,9 @@ int main(void) {
         cmd.arg(&src_path);
     }
 
-    let compile_out = cmd.output().expect("failed to invoke C compiler for ABI probe");
+    let compile_out = cmd
+        .output()
+        .expect("failed to invoke C compiler for ABI probe");
     assert!(
         compile_out.status.success(),
         "ABI probe C compilation failed:\nstdout:\n{}\nstderr:\n{}",

@@ -34,7 +34,8 @@ impl NativeConfig {
             double_precision: cfg!(feature = "double-precision"),
             disable_simd: cfg!(feature = "disable-simd"),
             validate: cfg!(feature = "validate"),
-            is_docsrs: env::var_os("DOCS_RS").is_some() || env::var_os("CARGO_CFG_DOCSRS").is_some(),
+            is_docsrs: env::var_os("DOCS_RS").is_some()
+                || env::var_os("CARGO_CFG_DOCSRS").is_some(),
             skip_cc: parse_bool_env("BOXDDD_SYS_SKIP_CC"),
             force_bindgen: parse_bool_env("BOXDDD_SYS_FORCE_BINDGEN"),
             #[cfg(feature = "bindgen")]
@@ -281,7 +282,12 @@ fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
     out_path
 }
 
-fn configure_common_cc(build: &mut cc::Build, config: &NativeConfig, include_dir: &Path, src_dir: &Path) {
+fn configure_common_cc(
+    build: &mut cc::Build,
+    config: &NativeConfig,
+    include_dir: &Path,
+    src_dir: &Path,
+) {
     build.include(include_dir);
     build.include(src_dir);
     build.warnings(false);
