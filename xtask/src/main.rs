@@ -13,29 +13,40 @@ fn main() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CommandAction {
+    Help,
+    Bindgen { check_only: bool },
+}
+
+fn parse_args(args: &[&str]) -> std::result::Result<CommandAction, String> {
+    match args {
+        [] | ["help" | "-h" | "--help"] => Ok(CommandAction::Help),
+        ["help" | "-h" | "--help", extra, ..] => Err(format!(
+            "unknown or unexpected help argument: {extra}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+        )),
+        ["bindgen"] => Ok(CommandAction::Bindgen { check_only: false }),
+        ["bindgen", "--check"] => Ok(CommandAction::Bindgen { check_only: true }),
+        ["bindgen", "-h" | "--help"] => Ok(CommandAction::Help),
+        ["bindgen", "--check" | "-h" | "--help", extra, ..] => Err(format!(
+            "unknown or unexpected bindgen argument: {extra}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+        )),
+        ["bindgen", other, ..] => Err(format!(
+            "unknown or unexpected bindgen argument: {other}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+        )),
+        [other, ..] => Err(format!("unknown xtask command: {other}")),
+    }
+}
+
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        [] | ["help" | "-h" | "--help"] => {
+    match parse_args(&refs).map_err(|msg| -> Box<dyn Error> { msg.into() })? {
+        CommandAction::Help => {
             eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
             Ok(())
         }
-        ["bindgen"] => refresh_bindings(false),
-        ["bindgen", "--check"] => refresh_bindings(true),
-        ["bindgen", "-h" | "--help"] => {
-            eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
-            Ok(())
-        }
-        ["bindgen", "--check" | "-h" | "--help", extra, ..] => Err(format!(
-            "unknown or unexpected bindgen argument: {extra}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
-        )
-        .into()),
-        ["bindgen", other, ..] => Err(format!(
-            "unknown or unexpected bindgen argument: {other}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
-        )
-        .into()),
-        [other, ..] => Err(format!("unknown xtask command: {other}").into()),
+        CommandAction::Bindgen { check_only } => refresh_bindings(check_only),
     }
 }
 
@@ -125,4 +136,42 @@ fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
     }
     fs::write(path, content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_handles_valid_and_unexpected_options() {
+        assert_eq!(parse_args(&[]), Ok(CommandAction::Help));
+        assert_eq!(parse_args(&["help"]), Ok(CommandAction::Help));
+        assert_eq!(parse_args(&["-h"]), Ok(CommandAction::Help));
+        assert_eq!(parse_args(&["--help"]), Ok(CommandAction::Help));
+        assert_eq!(
+            parse_args(&["bindgen"]),
+            Ok(CommandAction::Bindgen { check_only: false })
+        );
+        assert_eq!(
+            parse_args(&["bindgen", "--check"]),
+            Ok(CommandAction::Bindgen { check_only: true })
+        );
+        assert_eq!(parse_args(&["bindgen", "--help"]), Ok(CommandAction::Help));
+
+        for (argv, expected) in [
+            (&["help", "unexpected"][..], "unexpected"),
+            (&["--help", "extra"][..], "extra"),
+            (&["-h", "extra"][..], "extra"),
+            (&["bindgen", "--check", "--typo"][..], "--typo"),
+            (&["bindgen", "--help", "extra"][..], "extra"),
+            (&["bindgen", "--chek"][..], "--chek"),
+            (&["unknown"][..], "unknown"),
+        ] {
+            let err = parse_args(argv).unwrap_err();
+            assert!(
+                err.contains(expected),
+                "expected {expected:?} in error {err:?} for {argv:?}"
+            );
+        }
+    }
 }

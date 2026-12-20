@@ -131,10 +131,36 @@ pub fn prepare_solver_c(original: &Path, source: &str) -> String {
 
 static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 {
+	if ( !( maxSpeed > 0.0f ) )
+	{
+		if ( v.x != 0.0f || v.y != 0.0f || v.z != 0.0f || !b3IsValidVec3( v ) )
+		{
+			*capped = true;
+		}
+		return b3Vec3_zero;
+	}
 	float lenSq = b3Dot( v, v );
-	if ( isfinite( lenSq ) && lenSq <= maxSpeed * maxSpeed )
+	if ( isfinite( lenSq ) && isfinite( maxSpeed ) && lenSq <= maxSpeed * maxSpeed )
 	{
 		return v;
+	}
+	float safeLimit = isfinite( maxSpeed ) ? maxSpeed : FLT_MAX;
+	if ( b3IsValidVec3( v ) )
+	{
+		float maxAbs = b3MaxFloat( fabsf( v.x ), b3MaxFloat( fabsf( v.y ), fabsf( v.z ) ) );
+		if ( !( maxAbs > 0.0f ) )
+		{
+			return b3Vec3_zero;
+		}
+		b3Vec3 scaled = b3MulSV( 1.0f / maxAbs, v );
+		double trueLen = (double)maxAbs * (double)b3Length( scaled );
+		if ( trueLen <= (double)maxSpeed )
+		{
+			return v;
+		}
+		*capped = true;
+		float scale = (float)( (double)safeLimit / trueLen );
+		return b3MulSV( scale, v );
 	}
 	b3Vec3 dir = v;
 	if ( isinf( dir.x ) || isinf( dir.y ) || isinf( dir.z ) )
@@ -143,23 +169,14 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 		dir.y = isinf( dir.y ) ? ( dir.y > 0.0f ? 1.0f : -1.0f ) : 0.0f;
 		dir.z = isinf( dir.z ) ? ( dir.z > 0.0f ? 1.0f : -1.0f ) : 0.0f;
 	}
-	else if ( !b3IsValidVec3( dir ) )
+	else
 	{
 		*capped = true;
 		return b3Vec3_zero;
 	}
-	else
-	{
-		float maxAbs = b3MaxFloat( fabsf( dir.x ), b3MaxFloat( fabsf( dir.y ), fabsf( dir.z ) ) );
-		if ( !( maxAbs > 0.0f ) )
-		{
-			return b3Vec3_zero;
-		}
-		dir = b3MulSV( 1.0f / maxAbs, dir );
-	}
 	*capped = true;
 	float len = b3Length( dir );
-	return len > 0.0f ? b3MulSV( maxSpeed / len, dir ) : b3Vec3_zero;
+	return len > 0.0f ? b3MulSV( safeLimit / len, dir ) : b3Vec3_zero;
 }"#;
     patch_c_source(
         original,
@@ -256,6 +273,32 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 				state->flags |= b3_isSpeedCapped;
 			}
 		}"#,
+            ),
+            (
+                r#"		state->linearVelocity = v;
+		state->angularVelocity = w;
+		state->deltaPosition = b3MulAdd( state->deltaPosition, h, v );
+		state->deltaRotation = b3IntegrateRotation( state->deltaRotation, b3MulSV( h, w ) );"#,
+                r#"		state->linearVelocity = v;
+		state->angularVelocity = w;
+		b3Vec3 nextDeltaPosition = b3MulAdd( state->deltaPosition, h, v );
+		if ( !b3IsValidVec3( nextDeltaPosition ) )
+		{
+			float posLimit = FLT_MAX * 0.25f;
+			nextDeltaPosition.x = isfinite( nextDeltaPosition.x ) ? b3ClampFloat( nextDeltaPosition.x, -posLimit, posLimit ) : ( nextDeltaPosition.x > 0.0f ? posLimit : -posLimit );
+			nextDeltaPosition.y = isfinite( nextDeltaPosition.y ) ? b3ClampFloat( nextDeltaPosition.y, -posLimit, posLimit ) : ( nextDeltaPosition.y > 0.0f ? posLimit : -posLimit );
+			nextDeltaPosition.z = isfinite( nextDeltaPosition.z ) ? b3ClampFloat( nextDeltaPosition.z, -posLimit, posLimit ) : ( nextDeltaPosition.z > 0.0f ? posLimit : -posLimit );
+			state->flags |= b3_isSpeedCapped;
+		}
+		state->deltaPosition = nextDeltaPosition;
+		b3Vec3 angleDelta = b3MulSV( h, w );
+		if ( !b3IsValidVec3( angleDelta ) )
+		{
+			bool rotCapped = false;
+			angleDelta = b3ClampSpeedSafe( angleDelta, B3_MAX_ROTATION, &rotCapped );
+			state->flags |= b3_isSpeedCapped;
+		}
+		state->deltaRotation = b3IntegrateRotation( state->deltaRotation, angleDelta );"#,
             ),
             (
                 "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
@@ -518,6 +561,72 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
 		lowerHeightBound = b3MinFloat( lowerHeightBound, decompressedHeights[i] );
 		upperHeightBound = b3MaxFloat( upperHeightBound, decompressedHeights[i] );
 	}"#),
+        (r#"b3AABB b3ComputeHeightFieldAABB( const b3HeightFieldData* shape, b3Transform transform )
+{
+	return b3AABB_Transform( transform, shape->aabb );
+}"#,
+        r#"b3AABB b3ComputeHeightFieldAABB( const b3HeightFieldData* shape, b3Transform transform )
+{
+	b3AABB local = shape->aabb;
+	if ( transform.p.x == 0.0f && transform.p.y == 0.0f && transform.p.z == 0.0f &&
+		 transform.q.v.x == 0.0f && transform.q.v.y == 0.0f && transform.q.v.z == 0.0f &&
+		 ( transform.q.s == 1.0f || transform.q.s == -1.0f ) )
+	{
+		return local;
+	}
+	double qx = (double)transform.q.v.x;
+	double qy = (double)transform.q.v.y;
+	double qz = (double)transform.q.v.z;
+	double qs = (double)transform.q.s;
+	double r00 = 1.0 - 2.0 * ( qy * qy + qz * qz );
+	double r01 = 2.0 * ( qx * qy - qz * qs );
+	double r02 = 2.0 * ( qx * qz + qy * qs );
+	double r10 = 2.0 * ( qx * qy + qz * qs );
+	double r11 = 1.0 - 2.0 * ( qx * qx + qz * qz );
+	double r12 = 2.0 * ( qy * qz - qx * qs );
+	double r20 = 2.0 * ( qx * qz - qy * qs );
+	double r21 = 2.0 * ( qy * qz + qx * qs );
+	double r22 = 1.0 - 2.0 * ( qx * qx + qy * qy );
+	double lx[2] = { (double)local.lowerBound.x, (double)local.upperBound.x };
+	double ly[2] = { (double)local.lowerBound.y, (double)local.upperBound.y };
+	double lz[2] = { (double)local.lowerBound.z, (double)local.upperBound.z };
+	double px = (double)transform.p.x;
+	double py = (double)transform.p.y;
+	double pz = (double)transform.p.z;
+	double minX = HUGE_VAL, minY = HUGE_VAL, minZ = HUGE_VAL;
+	double maxX = -HUGE_VAL, maxY = -HUGE_VAL, maxZ = -HUGE_VAL;
+	for ( int ix = 0; ix < 2; ++ix )
+	{
+		for ( int iy = 0; iy < 2; ++iy )
+		{
+			for ( int iz = 0; iz < 2; ++iz )
+			{
+				double x = r00 * lx[ix] + r01 * ly[iy] + r02 * lz[iz] + px;
+				double y = r10 * lx[ix] + r11 * ly[iy] + r12 * lz[iz] + py;
+				double z = r20 * lx[ix] + r21 * ly[iy] + r22 * lz[iz] + pz;
+				if ( x < minX ) minX = x;
+				if ( y < minY ) minY = y;
+				if ( z < minZ ) minZ = z;
+				if ( x > maxX ) maxX = x;
+				if ( y > maxY ) maxY = y;
+				if ( z > maxZ ) maxZ = z;
+			}
+		}
+	}
+	float loX = (float)minX;
+	if ( (double)loX > minX ) loX = nextafterf( loX, -INFINITY );
+	float loY = (float)minY;
+	if ( (double)loY > minY ) loY = nextafterf( loY, -INFINITY );
+	float loZ = (float)minZ;
+	if ( (double)loZ > minZ ) loZ = nextafterf( loZ, -INFINITY );
+	float hiX = (float)maxX;
+	if ( (double)hiX < maxX ) hiX = nextafterf( hiX, INFINITY );
+	float hiY = (float)maxY;
+	if ( (double)hiY < maxY ) hiY = nextafterf( hiY, INFINITY );
+	float hiZ = (float)maxZ;
+	if ( (double)hiZ < maxZ ) hiZ = nextafterf( hiZ, INFINITY );
+	return (b3AABB){ { loX, loY, loZ }, { hiX, hiY, hiZ } };
+}"#),
         (r#"int columnStart = (int)floorf( clampedStart.x / scale.x );
 	int columnEnd = (int)floorf( clampedEnd.x / scale.x );
 	int rowStart = (int)floorf( clampedStart.z / scale.z );
