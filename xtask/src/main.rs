@@ -88,7 +88,7 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
 
         if check_only {
             let existing = fs::read_to_string(&dest).unwrap_or_default();
-            if existing != generated {
+            if existing.replace("\r\n", "\n") != generated.replace("\r\n", "\n") {
                 return Err(format!(
                     "checked-in bindings at {} are out of date; run `cargo run -p xtask -- bindgen`",
                     dest.display()
@@ -97,7 +97,8 @@ fn refresh_bindings(check_only: bool) -> Result<()> {
             }
             eprintln!("ok: {} matches upstream headers", dest.display());
         } else {
-            write_if_changed(&dest, generated.as_bytes())?;
+            let normalized = generated.replace("\r\n", "\n");
+            write_if_changed(&dest, normalized.as_bytes())?;
             eprintln!("updated: {}", dest.display());
         }
     }

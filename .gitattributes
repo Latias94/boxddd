@@ -1,3 +1,4 @@
-# Vendored Box3D bytes and nested patches are protected by manifest fingerprints.
+# Preserve vendored Box3D bytes verbatim and keep pregenerated bindings on LF.
 boxddd-sys/third-party/box3d/** -whitespace
-boxddd-sys/patches/*.patch -whitespace
+boxddd-sys/src/bindings_pregenerated.rs text eol=lf
+boxddd-sys/src/bindings_pregenerated_double.rs text eol=lf

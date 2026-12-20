@@ -14,8 +14,9 @@ The 0.5.0 rebirth moves all three crates to Rust 1.98 and adopts the latest pinn
   `World::step` now returns `Result<StepOutcome>`. Use `step(dt, substeps)?.into_result()?` to
   propagate both input and post-step errors. The joint API now covers 13 types, including
   mover, pogo, motion lock and tire. `DebugAssetStore` manages reusable debug geometry.
-- `bevy_boxddd` moves to Bevy 0.20 and reconciles ECS state in `FixedUpdate`. Its only optional
-  feature is `debug-gizmos`. The core `glam` integration targets glam 0.34.
+- `bevy_boxddd` moves to Bevy 0.20 and reconciles ECS state in `FixedUpdate`. Its optional
+  features are `debug-gizmos`, plus `validate` and `double-precision` (forwarded to `boxddd`).
+  The core `glam` integration targets glam 0.34.
 - Removed the legacy browser runtime and example-only feature switches. The WebAssembly smoke
   test links the C engine for `wasm32-wasip1` and runs under Wasmtime.
 

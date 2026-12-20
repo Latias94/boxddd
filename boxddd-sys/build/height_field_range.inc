@@ -11,12 +11,13 @@ static bool b3ClampHeightFieldRange( float lo, float hi, float scale, int cellCo
 	double dMin = floor( (double)lo / (double)scale );
 	double dMax = floor( (double)hi / (double)scale );
 	double dLast = (double)( cellCount - 1 );
-	if ( !isfinite( dMin ) || !isfinite( dMax ) || dMax < 0.0 || dMin > dLast )
+	double maxCoord = fmax( (double)cellCount * (double)scale, (double)( (float)cellCount * scale ) );
+	if ( !isfinite( dMin ) || !isfinite( dMax ) || (double)hi < 0.0 || (double)lo > maxCoord )
 	{
 		return false;
 	}
-	*outMin = dMin < 0.0 ? 0 : (int)dMin;
-	*outMax = dMax > dLast ? cellCount - 1 : (int)dMax;
+	*outMin = dMin < 0.0 ? 0 : ( dMin > dLast ? cellCount - 1 : (int)dMin );
+	*outMax = dMax < 0.0 ? 0 : ( dMax > dLast ? cellCount - 1 : (int)dMax );
 	return *outMin <= *outMax;
 }
 

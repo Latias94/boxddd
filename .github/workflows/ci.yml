@@ -125,9 +125,26 @@ jobs:
       - name: Exercise native build switches and core integrations
         if: runner.os == 'Linux'
         run: |
-          cargo nextest run --locked -p boxddd-sys --features validate --profile ci
-          cargo nextest run --locked -p boxddd-sys --features disable-simd --profile ci
+          cargo nextest run --locked -p boxddd-sys -p boxddd -p bevy_boxddd --features validate --profile ci
+          cargo nextest run --locked -p boxddd-sys -p boxddd --features disable-simd --profile ci
+          cargo nextest run --locked -p bevy_boxddd --features double-precision --profile ci
           cargo nextest run --locked -p boxddd --all-features --profile ci
+          cargo nextest run --locked --release -p boxddd-sys -p boxddd --features validate --profile ci
+          # Link boxddd-sys externally against a standalone Box3D archive built from the pinned submodule.
+          ext_dir="$RUNNER_TEMP/box3d-external"
+          mkdir -p "$ext_dir"
+          (
+            cd "$ext_dir"
+            cc -std=c17 -O2 -ffp-contract=off -DNDEBUG -D_POSIX_C_SOURCE=199309L -pthread \
+              -I"$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/include" \
+              -I"$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/src" \
+              -c "$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/src"/*.c
+            ar rcs "$ext_dir/libbox3d.a" "$ext_dir"/*.o
+          )
+          BOXDDD_SYS_LINK_SEARCH="$ext_dir" BOXDDD_SYS_LINK_LIB=static=box3d \
+            cargo nextest run --locked -p boxddd-sys --no-default-features --test abi \
+            -E 'test(=native_abi_matches_bindings_and_recording_format) | test(=runtime_abi_and_world_smoke)' \
+            --profile ci
 
   wasm-wasi:
     runs-on: ubuntu-latest

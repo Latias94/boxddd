@@ -175,14 +175,14 @@ fn main() {
     }
 
     if !cfg!(feature = "build-from-source") {
-        emit_external_link_directives();
+        emit_external_link_directives(&config);
         return;
     }
 
     build_box3d_from_source(&config);
 }
 
-fn emit_external_link_directives() {
+fn emit_external_link_directives(config: &NativeConfig) {
     if let Ok(path) = env::var("BOXDDD_SYS_LINK_SEARCH")
         && !path.is_empty()
     {
@@ -192,6 +192,11 @@ fn emit_external_link_directives() {
     let lib = env::var("BOXDDD_SYS_LINK_LIB").unwrap_or_else(|_| "box3d".into());
     if !lib.is_empty() {
         println!("cargo:rustc-link-lib={lib}");
+    }
+
+    if config.target_os == "linux" {
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=m");
     }
 }
 
@@ -268,24 +273,6 @@ fn collect_c_sources(src_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn apply_c_overlay(
-    original: &Path,
-    out_dir: &Path,
-    out_name: &str,
-    already_patched: &[&str],
-    replacements: &[(&str, &str)],
-) -> PathBuf {
-    let source = fs::read_to_string(original)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
-    let Some(patched) = overlay::patch_c_source(original, &source, already_patched, replacements)
-    else {
-        return original.to_path_buf();
-    };
-    let output = out_dir.join(out_name);
-    write_if_changed(&output, patched.as_bytes());
-    output
-}
-
 fn prepare_checked_source(
     original: &Path,
     out_dir: &Path,
@@ -296,64 +283,6 @@ fn prepare_checked_source(
     let output = out_dir.join(original.file_name().unwrap());
     write_if_changed(&output, prepare(original, &source).as_bytes());
     output
-}
-
-/// Guard the optional pre-solve callback in CCD just as discrete contacts do.
-fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
-    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    apply_c_overlay(
-        original,
-        out_dir,
-        "solver_pre_solve_guarded.c",
-        &[replacement],
-        &[(needle, replacement)],
-    )
-}
-
-/// Keep the Windows thread-name lookup local to avoid racing on static state.
-fn prepare_timer_c(original: &Path, out_dir: &Path) -> PathBuf {
-    let needle = "\tstatic b3SetThreadDescriptionFn pfn = NULL;\n\tstatic int resolved = 0;\n\n\tif ( resolved == 0 )";
-    let replacement =
-        "\tb3SetThreadDescriptionFn pfn = NULL;\n\tint resolved = 0;\n\n\tif ( resolved == 0 )";
-    apply_c_overlay(
-        original,
-        out_dir,
-        "timer_win_thread_name_safe.c",
-        &[replacement],
-        &[(needle, replacement)],
-    )
-}
-
-/// Subtract world positions before narrowing to float in the sensor frame.
-fn prepare_sensor_c(original: &Path, out_dir: &Path) -> PathBuf {
-    let context = "b3WorldTransform transform;\n} b3SensorQueryContext;";
-    let transform = "b3WorldTransform transform = b3GetBodyTransformQuick( world, body );";
-    let overlap = concat!(
-        "b3Transform sensorTransform = { b3Vec3_zero, queryContext->transform.q };\n",
-        "\tb3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), queryContext->transform.p );\n\n",
-        "\tbool overlap = b3OverlapSensor( sensorShape, sensorTransform, otherShape, otherTransform );",
-    );
-    apply_c_overlay(
-        original,
-        out_dir,
-        "sensor_relative.c",
-        &[context, transform, overlap],
-        &[
-            ("b3Transform transform;\n} b3SensorQueryContext;", context),
-            (
-                "b3Transform transform = b3ToRelativeTransform( b3GetBodyTransformQuick( world, body ), b3Pos_zero );",
-                transform,
-            ),
-            (
-                concat!(
-                    "b3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), b3Pos_zero );\n\n",
-                    "\tbool overlap = b3OverlapSensor( sensorShape, queryContext->transform, otherShape, otherTransform );",
-                ),
-                overlap,
-            ),
-        ],
-    )
 }
 
 fn configure_common_cc(
@@ -441,13 +370,15 @@ fn build_box3d_from_source(config: &NativeConfig) {
     for path in sources {
         let checked = |prepare| prepare_checked_source(&path, &config.out_dir, prepare);
         let source = match path.file_name().and_then(|n| n.to_str()) {
+            Some("body.c") => checked(overlay::prepare_body_c),
             Some("height_field.c") => checked(overlay::prepare_height_field_c),
+            Some("joint.c") => checked(overlay::prepare_joint_c),
             Some("mesh.c") => checked(overlay::prepare_mesh_c),
             Some("recording.c") => checked(overlay::prepare_recording_c),
             Some("replay.c") => checked(overlay::prepare_replay_c),
-            Some("sensor.c") => prepare_sensor_c(&path, &config.out_dir),
-            Some("solver.c") => prepare_solver_c(&path, &config.out_dir),
-            Some("timer.c") => prepare_timer_c(&path, &config.out_dir),
+            Some("sensor.c") => checked(overlay::prepare_sensor_c),
+            Some("solver.c") => checked(overlay::prepare_solver_c),
+            Some("timer.c") => checked(overlay::prepare_timer_c),
             Some("wide8.c") if msvc_separate_wide8 => {
                 wide8_path = Some(path);
                 continue;

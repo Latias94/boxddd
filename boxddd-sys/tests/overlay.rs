@@ -45,11 +45,16 @@ fn partial_upstream_fix_is_drift() {
 #[test]
 fn vendored_overlays_accept_lf_and_crlf() {
     type Prepare = fn(&Path, &str) -> String;
-    let cases: [(&str, Prepare); 4] = [
+    let cases: [(&str, Prepare); 9] = [
+        ("body.c", overlay::prepare_body_c),
         ("height_field.c", overlay::prepare_height_field_c),
+        ("joint.c", overlay::prepare_joint_c),
         ("mesh.c", overlay::prepare_mesh_c),
         ("recording.c", overlay::prepare_recording_c),
         ("replay.c", overlay::prepare_replay_c),
+        ("sensor.c", overlay::prepare_sensor_c),
+        ("solver.c", overlay::prepare_solver_c),
+        ("timer.c", overlay::prepare_timer_c),
     ];
     for (name, prepare) in cases {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

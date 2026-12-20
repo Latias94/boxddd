@@ -33,6 +33,127 @@ pub fn patch_c_source(
     Some(source)
 }
 
+pub fn prepare_solver_c(original: &Path, source: &str) -> String {
+    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
+    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
+        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+}
+
+pub fn prepare_timer_c(original: &Path, source: &str) -> String {
+    let needle = "\tstatic b3SetThreadDescriptionFn pfn = NULL;\n\tstatic int resolved = 0;\n\n\tif ( resolved == 0 )";
+    let replacement =
+        "\tb3SetThreadDescriptionFn pfn = NULL;\n\tint resolved = 0;\n\n\tif ( resolved == 0 )";
+    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
+        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+}
+
+pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
+    let context = "b3WorldTransform transform;\n} b3SensorQueryContext;";
+    let transform = "b3WorldTransform transform = b3GetBodyTransformQuick( world, body );";
+    let overlap = concat!(
+        "b3Transform sensorTransform = { b3Vec3_zero, queryContext->transform.q };\n",
+        "\tb3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), queryContext->transform.p );\n\n",
+        "\tbool overlap = b3OverlapSensor( sensorShape, sensorTransform, otherShape, otherTransform );",
+    );
+    patch_c_source(
+        original,
+        source,
+        &[context, transform, overlap],
+        &[
+            ("b3Transform transform;\n} b3SensorQueryContext;", context),
+            (
+                "b3Transform transform = b3ToRelativeTransform( b3GetBodyTransformQuick( world, body ), b3Pos_zero );",
+                transform,
+            ),
+            (
+                concat!(
+                    "b3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), b3Pos_zero );\n\n",
+                    "\tbool overlap = b3OverlapSensor( sensorShape, queryContext->transform, otherShape, otherTransform );",
+                ),
+                overlap,
+            ),
+        ],
+    )
+    .unwrap_or_else(|| source.replace("\r\n", "\n"))
+}
+
+/// Sync world center and awake velocity when removing the last shape zeroes `localCenter`.
+pub fn prepare_body_c(original: &Path, source: &str) -> String {
+    let needle = r#"	if ( body->headShapeId == B3_NULL_INDEX )
+	{
+		return;
+	}"#;
+    let replacement = r#"	if ( body->headShapeId == B3_NULL_INDEX )
+	{
+		b3Pos oldCenter = bodySim->center;
+		bodySim->center = bodySim->transform.p;
+		bodySim->center0 = bodySim->center;
+
+		b3BodyState* state = b3GetBodyState( world, body );
+		if ( state != NULL )
+		{
+			b3Vec3 deltaLinear = b3Cross( state->angularVelocity, b3SubPos( bodySim->center, oldCenter ) );
+			state->linearVelocity = b3Add( state->linearVelocity, deltaLinear );
+		}
+		return;
+	}"#;
+    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
+        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+}
+
+/// Account for joint local frames and full 3D perpendicular distance in separation queries.
+pub fn prepare_joint_c(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                r#"		case b3_prismaticJoint:
+		{
+			b3PrismaticJoint* prismaticJoint = &base->prismaticJoint;
+			b3Vec3 axisA = b3RotateVector( xfA.q, b3Vec3_axisX );
+			b3Vec3 perpA = b3Perp( axisA );
+			float perpendicularSeparation = b3AbsFloat( b3Dot( perpA, dp ) );"#,
+                r#"		case b3_prismaticJoint:
+		{
+			b3PrismaticJoint* prismaticJoint = &base->prismaticJoint;
+			b3Vec3 axisA = b3RotateVector( b3MulQuat( xfA.q, base->localFrameA.q ), b3Vec3_axisX );
+			b3Vec3 perpDelta = b3Sub( dp, b3MulSV( b3Dot( axisA, dp ), axisA ) );
+			float perpendicularSeparation = b3Length( perpDelta );"#,
+            ),
+            (
+                r#"		case b3_wheelJoint:
+		{
+			b3WheelJoint* wheelJoint = &base->wheelJoint;
+			b3Vec3 axisA = b3RotateVector( xfA.q, b3Vec3_axisX );
+			b3Vec3 perpA = b3Perp( axisA );
+			float perpendicularSeparation = b3AbsFloat( b3Dot( perpA, dp ) );"#,
+                r#"		case b3_wheelJoint:
+		{
+			b3WheelJoint* wheelJoint = &base->wheelJoint;
+			b3Vec3 axisA = b3RotateVector( b3MulQuat( xfA.q, base->localFrameA.q ), b3Vec3_axisX );
+			b3Vec3 perpDelta = b3Sub( dp, b3MulSV( b3Dot( axisA, dp ), axisA ) );
+			float perpendicularSeparation = b3Length( perpDelta );"#,
+            ),
+            (
+                r#"	b3WorldTransform xfA = b3GetBodyTransform( world, joint->edges[0].bodyId );
+	b3WorldTransform xfB = b3GetBodyTransform( world, joint->edges[1].bodyId );
+
+	b3Quat relQ = b3InvMulQuat( xfA.q, xfB.q );"#,
+                r#"	b3WorldTransform xfA = b3GetBodyTransform( world, joint->edges[0].bodyId );
+	b3WorldTransform xfB = b3GetBodyTransform( world, joint->edges[1].bodyId );
+
+	b3Quat qA = b3MulQuat( xfA.q, base->localFrameA.q );
+	b3Quat qB = b3MulQuat( xfB.q, base->localFrameB.q );
+	b3Quat relQ = b3InvMulQuat( qA, qB );"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
 pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
     let patched = patch_c_source(original, source, &[], &[
         ("#include <stddef.h>", concat!("#include <stddef.h>\n", include_str!("height_field_range.inc"))),
@@ -127,6 +248,108 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
                 "rdr->hits[total + i].plane = b3RecR_PLANERESULT( rdr );",
                 r#"memset( &rdr->hits[total + i], 0, sizeof( b3RecRecordedHit ) );
 			rdr->hits[total + i].plane = b3RecR_PLANERESULT( rdr );"#,
+            ),
+            (
+                r#"bool b3RecPlayer_StepFrame( b3RecPlayer* player )
+{
+	// This is never true when full stepping
+	player->atPreStep = false;
+
+	if ( player->atEnd )
+	{
+		return false;
+	}
+
+	// Reset the per-frame query store before this frame's records are dispatched.
+	player->frameQueryCount = 0;
+	player->frameHitCount = 0;"#,
+                r#"bool b3RecPlayer_StepFrame( b3RecPlayer* player )
+{
+	bool wasAtPreStep = player->atPreStep;
+	// This is never true when full stepping
+	player->atPreStep = false;
+
+	if ( player->atEnd )
+	{
+		return false;
+	}
+
+	// Reset the per-frame query store only when starting a new frame.
+	if ( wasAtPreStep == false )
+	{
+		player->frameQueryCount = 0;
+		player->frameHitCount = 0;
+	}"#,
+            ),
+            (
+                r#"	player->atPreStep = false;
+
+	if ( targetFrame < 0 )
+	{
+		targetFrame = 0;
+	}
+
+	// Find the best keyframe strictly before the target.
+	const b3RecKeyframe* best = NULL;
+	for ( int i = 0; i < player->keyframeCount; ++i )
+	{
+		const b3RecKeyframe* kf = player->keyframes + i;
+		if ( kf->frame < targetFrame && ( best == NULL || kf->frame > best->frame ) )
+		{
+			best = kf;
+		}
+	}
+
+	if ( targetFrame < player->frame )
+	{
+		// Backward seek: restore keyframe or restart from frame 0.
+		if ( best != NULL )
+		{
+			b3RecPlayerRestoreKeyframe( player, best );
+		}
+		else
+		{
+			b3RecPlayer_Restart( player );
+		}
+	}
+	else if ( best != NULL && best->frame > player->frame )
+	{
+		// Forward seek that can skip ahead via a keyframe.
+		b3RecPlayerRestoreKeyframe( player, best );
+	}"#,
+                r#"	if ( targetFrame < 0 )
+	{
+		targetFrame = 0;
+	}
+
+	// Find the best keyframe strictly before the target.
+	const b3RecKeyframe* best = NULL;
+	for ( int i = 0; i < player->keyframeCount; ++i )
+	{
+		const b3RecKeyframe* kf = player->keyframes + i;
+		if ( kf->frame < targetFrame && ( best == NULL || kf->frame > best->frame ) )
+		{
+			best = kf;
+		}
+	}
+
+	if ( targetFrame < player->frame || ( player->atPreStep && targetFrame == player->frame ) )
+	{
+		// Backward seek or rollback from mid-frame pre-step: restore keyframe or restart from frame 0.
+		if ( best != NULL )
+		{
+			b3RecPlayerRestoreKeyframe( player, best );
+		}
+		else
+		{
+			b3RecPlayer_Restart( player );
+		}
+	}
+	else if ( best != NULL && best->frame > player->frame )
+	{
+		// Forward seek that can skip ahead via a keyframe.
+		b3RecPlayerRestoreKeyframe( player, best );
+	}"#,
             ),
         ],
     )

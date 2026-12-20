@@ -118,11 +118,13 @@ jobs:
           }
 
           # Check every existing archive before publishing any part of a resumed release.
-          pending=()
-          for crate in boxddd-sys boxddd bevy_boxddd; do
+          declare -A crate_state=()
+          crates=(boxddd-sys boxddd bevy_boxddd)
+          for crate in "${crates[@]}"; do
             state=$(publication_state "$crate") || exit 1
+            crate_state["$crate"]="$state"
             if [[ "$state" == missing ]]; then
-              pending+=("$crate")
+              :
             elif [[ "$state" == published ]]; then
               archive="https://static.crates.io/crates/$crate/$crate-$VERSION.crate"
               if ! published_commit=$(
@@ -144,8 +146,12 @@ jobs:
             fi
           done
 
-          for crate in "${pending[@]}"; do
-            cargo publish -p "$crate" --locked --registry crates-io
+          # Walk in full dependency order so resumed runs still wait for already-published
+          # upstream crates to appear in the sparse index before publishing dependents.
+          for crate in "${crates[@]}"; do
+            if [[ "${crate_state[$crate]}" == missing ]]; then
+              cargo publish -p "$crate" --locked --registry crates-io
+            fi
             deadline=$((SECONDS + 300))
             until index_visible "$crate"; do
               if (( SECONDS >= deadline )); then
