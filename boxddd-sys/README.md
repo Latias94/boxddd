@@ -1,122 +1,53 @@
 # boxddd-sys
 
-Low-level Rust FFI for the vendored [Box3D](https://github.com/erincatto/box3d) C API.
+`boxddd-sys` 0.5.0 exposes the raw [Box3D C API](https://github.com/erincatto/box3d) through
+`boxddd_sys::ffi`. Most applications should start with the [safe Rust API](https://docs.rs/boxddd).
+Raw callers must keep pointers and callback contexts alive, validate native IDs and prevent Rust
+panics from crossing the C boundary.
 
-Most users should depend on [`boxddd`](https://crates.io/crates/boxddd) instead. Use `boxddd-sys` directly when you need raw C symbols, custom native linking, or binding-generation maintenance.
+## Build from source
 
-Direct FFI use bypasses `boxddd`'s owned-definition lowering, opaque handle
-provenance, owner-before-FFI authorization, world ledger and transaction
-finalizers, lifetime guards, callback/task protocols, and Result-first typed
-errors. A caller that chooses this layer owns all native aliasing,
-synchronization, callback, and destruction invariants and must not mutate native
-objects that are simultaneously owned by a live safe wrapper.
+Install Rust 1.98 or later and a C17 compiler. A crates.io package includes the C sources,
+headers and pregenerated bindings for both precisions. In a Git checkout, run the following
+from the workspace root.
 
-## Build Contract
-
-Default builds compile the vendored Box3D C sources with the Rust `cc` crate and link the resulting static library into `boxddd-sys`.
-
-Normal users need a platform C compiler, such as MSVC Build Tools on Windows, Clang on macOS, or GCC/Clang on Linux. Normal users do not need CMake, LLVM, libclang, or bindgen because checked-in pregenerated bindings are used by default.
-
-The vendored source, exact upstream commit, declarative local patches, generated
-bindings, browser provider v2 ABI, and artifact fingerprints are declared in
-`box3d-upstream.toml`. Build and provider tooling consume the generated Rust
-contract derived from that manifest rather than maintaining independent source,
-patch, or ABI version strings.
-
-## Features
-
-- `build-from-source`: compile vendored Box3D C sources. Enabled by default.
-- `bindgen`: allow regenerating bindings when `BOXDDD_SYS_FORCE_BINDGEN=1` is set.
-- `double-precision`: build Box3D with `BOX3D_DOUBLE_PRECISION` and use matching pregenerated bindings.
-- `disable-simd`: define `BOX3D_DISABLE_SIMD`.
-- `validate`: define `BOX3D_VALIDATE`.
-
-## Native Linking
-
-Disable default features to skip vendored C compilation and link an external `box3d` library:
-
-```toml
-boxddd-sys = { version = "0.3", default-features = false }
+```sh
+git submodule update --init --recursive
+cargo build --locked -p boxddd-sys
 ```
 
-Optional environment variables:
+[build.rs](build.rs) compiles the pinned [Box3D revision](https://github.com/erincatto/box3d/commit/804557eb957ae77454c33f09b34a23bd4ffb0708)
+with `cc`. On x86 and x86-64 with MSVC, only `wide8.c` needs `/arch:AVX2` when SIMD is enabled.
+The continuous collision pre-solve guard is applied to a copy of `solver.c` in `OUT_DIR`.
+The submodule stays clean.
 
-- `BOXDDD_SYS_LINK_LIB`: external library name. Defaults to `box3d`.
-- `BOXDDD_SYS_LINK_SEARCH`: native library search directory.
+| Feature | Effect |
+| --- | --- |
+| `build-from-source` (default) | Compile Box3D as part of the Cargo build. |
+| `double-precision` | Define `BOX3D_DOUBLE_PRECISION` and select the matching position ABI. |
+| `disable-simd` | Define `BOX3D_DISABLE_SIMD` for scalar execution. |
+| `validate` | Define `BOX3D_VALIDATE` and leave `NDEBUG` unset. |
+| `bindgen` | Allow generation when bindings are missing or `BOXDDD_SYS_FORCE_BINDGEN=1` is set. |
 
-## Upstream And Binding Maintenance
+With default features disabled, supply a matching native library. `BOXDDD_SYS_LINK_SEARCH` adds
+a library directory and `BOXDDD_SYS_LINK_LIB` selects the library (default `box3d`). Match the
+header revision and precision exactly. `COMPILED_DOUBLE_PRECISION`, `COMPILED_SIMD_DISABLED`
+and `COMPILED_VALIDATION_ENABLED` describe the Rust build's feature selections.
 
-Pregenerated bindings are ABI-mode specific. The default build uses `bindings_pregenerated.rs`; `double-precision` uses `bindings_pregenerated_double.rs`.
+For `wasm32-wasip1`, point `CC_wasm32_wasip1` at the WASI SDK's Clang and set `WASI_SDK_PATH`
+or `WASI_SYSROOT` so it can find libc headers. The build skips C compilation for `wasm32-unknown-unknown`.
 
-Regenerate both checked-in binding modes only when maintaining this crate:
+## Update the bindings
 
-```bash
-python tools/update_box3d_and_bindings.py generate --mode both
+Install LLVM and libclang for regeneration. Set `LIBCLANG_PATH` to the directory containing the
+shared library if automatic discovery fails. The workspace helper processes both precisions.
+
+```sh
+cargo run --locked -p xtask -- bindgen --check
+# After an intentional upstream update, regenerate and review both Rust files.
+cargo run --locked -p xtask -- bindgen
 ```
 
-Given a local clone that contains the manifest's exact upstream commit object,
-verify the vendored subset, declared patches, generated sample and capability
-inventories, Rust contract, and both binding modes without rewriting checked-in
-artifacts:
-
-```bash
-python tools/update_box3d_and_bindings.py check --source repo-ref/box3d --mode both
-```
-
-This check proves source and patch provenance, generated-artifact
-reproducibility, ABI-mode agreement, and provider capability classification. It
-does not prove the semantic safety of APIs built above the raw bindings; that is
-the responsibility of `boxddd`'s ownership, provenance, lifetime, callback, and
-typed-error tests.
-
-The direct forced-bindgen checks remain useful diagnostics:
-
-```bash
-BOXDDD_SYS_FORCE_BINDGEN=1 cargo check -p boxddd-sys --features bindgen
-BOXDDD_SYS_FORCE_BINDGEN=1 cargo check -p boxddd-sys --features "bindgen double-precision"
-```
-
-See [Upstream Conformance](https://github.com/Latias94/boxddd/blob/main/docs/development/upstream-conformance.md)
-for the source synchronization contract, read-only check semantics, patch
-workflow, and upgrade procedure.
-
-## WASM
-
-WASM support uses a manifest-driven provider v2 contract with an explicitly
-classified capability subset.
-
-| Target | Status |
-|---|---|
-| `wasm32-unknown-unknown` | Compile-only by default. Provider mode imports Box3D symbols from the manifest-driven module `box3d-sys-v2`. |
-| `wasm32-wasip1` | Runtime-capable source build when a WASI SDK sysroot is configured. |
-| Browser visual demos | Not a `boxddd-sys` public API contract. The workspace builds Bevy Web examples through provider mode for the demo hub. |
-
-The v2 provider exports `boxddd_provider_abi_revision`; Node and browser loaders
-must match that sentinel to the manifest's bridge revision before instantiating
-the Rust application. This catches a stale provider even if it is accidentally
-published under the current asset name.
-
-Provider mode currently supports only the default single-precision ABI.
-Combining `BOXDDD_SYS_WASM_MODE=provider` with `double-precision` is rejected at
-build time. Native and WASI source builds continue to support the
-`double-precision` feature.
-
-Useful environment variables:
-
-- `BOXDDD_SYS_WASM_MODE`: `compile-only`, `source`, or `provider`.
-- `WASI_SYSROOT`: WASI libc sysroot for `wasm32-wasip1` source builds.
-- `WASI_SDK_PATH`: WASI SDK root. Used as `$WASI_SDK_PATH/share/wasi-sysroot` when `WASI_SYSROOT` is unset.
-
-Detailed WASM commands live in the workspace documentation: <https://github.com/Latias94/boxddd/blob/main/docs/platforms/wasm.md>.
-
-## Check-Only Builds
-
-`BOXDDD_SYS_SKIP_CC=1` skips native C compilation for check-only workflows. Do not use it for normal runnable native builds.
-
-```bash
-BOXDDD_SYS_SKIP_CC=1 cargo check -p boxddd-sys
-```
-
-## License
-
-This crate is licensed as MIT OR Apache-2.0. Vendored Box3D is MIT-licensed.
+The [ABI tests](tests/abi.rs) compare C and Rust sizes, alignments, offsets and mesh bitfields
+on native hosts. They also exercise world creation, pull-model stepping and continuous collision
+with a null pre-solve callback.

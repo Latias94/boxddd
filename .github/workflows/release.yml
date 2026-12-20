@@ -1,78 +1,139 @@
-name: GitHub Release
+name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v0.1.0"
+        description: Existing release tag (for example v0.5.0)
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: github-release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
 jobs:
-  release:
-    name: Create GitHub release
+  verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
-      - name: Resolve tag
-        id: tag
-        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', inputs.tag) }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Match the release tag to the workspace version
+        id: release
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            release_tag="${{ inputs.tag }}"
-          else
-            release_tag="${GITHUB_REF_NAME}"
-          fi
-          if [[ "$release_tag" != v* ]]; then
-            echo "::error::Release tag '$release_tag' must start with v."
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Expected the workspace release tag v$version"
             exit 1
           fi
-          version="${release_tag#v}"
-          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@v7
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          ref: ${{ steps.tag.outputs.tag }}
-          fetch-depth: 0
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - run: cargo fmt --all -- --check
+      - name: Install Linux dependencies for Bevy
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --locked --workspace --profile ci
 
-      - name: Verify Cargo workspace version matches tag
+  publish-crates:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: crates.io
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      version: ${{ needs.verify.outputs.version }}
+      commit: ${{ needs.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish in dependency order and wait for the registry index
         shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          cargo_version="$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/' | tr -d ' ')"
-          if [ "$cargo_version" != "${{ steps.tag.outputs.version }}" ]; then
-            echo "::error::Cargo workspace version '$cargo_version' does not match tag ${{ steps.tag.outputs.version }}"
-            exit 1
+          # Outside the workspace, cargo info cannot resolve a local package.
+          visible() {
+            (cd "$RUNNER_TEMP" && cargo info "$1@$VERSION" --registry crates-io >/dev/null 2>&1)
+          }
+
+          for crate in boxddd-sys boxddd bevy_boxddd; do
+            if visible "$crate"; then
+              echo "$crate@$VERSION is already published"
+              continue
+            fi
+            cargo publish -p "$crate" --locked --registry crates-io
+            deadline=$((SECONDS + 300))
+            until visible "$crate"; do
+              if (( SECONDS >= deadline )); then
+                echo "::error::$crate@$VERSION did not appear in the crates.io index within five minutes"
+                exit 1
+              fi
+              sleep 10
+            done
+          done
+
+  github-release:
+    needs: publish-crates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.publish-crates.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Extract the matching changelog entry when available
+        env:
+          VERSION: ${{ needs.publish-crates.outputs.version }}
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          touch "$notes"
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v header="[$VERSION]" '/^## / { show = ($2 == header); next } show' CHANGELOG.md > "$notes"
           fi
-
-      - name: Extract release notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tools/changelog.py check-soft-wrap \
-            --version "${{ steps.tag.outputs.version }}"
-          python3 tools/changelog.py extract \
-            --version "${{ steps.tag.outputs.version }}" \
-            --output release-notes.md
-          test -s release-notes.md
-
-      - name: Create or update release
-        uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: ${{ steps.tag.outputs.tag }}
-          body_path: release-notes.md
-          make_latest: true
-          prerelease: ${{ contains(steps.tag.outputs.version, '-') }}
+          tag_name: v${{ needs.publish-crates.outputs.version }}
+          target_commitish: ${{ needs.publish-crates.outputs.commit }}
+          body_path: ${{ runner.temp }}/notes.md
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.publish-crates.outputs.version, '-') }}
