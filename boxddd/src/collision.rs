@@ -1,5 +1,3 @@
-#![cfg_attr(all(target_arch = "wasm32", boxddd_wasm_provider), allow(dead_code))]
-
 use crate::Foundation;
 use crate::core::{callback_state, validation};
 #[cfg(test)]
@@ -1315,17 +1313,10 @@ pub fn collide_triangle_and_capsule(
 pub fn collide_triangle_and_hull(
     triangle_a: [Vec3; 3],
     hull_b: &Hull,
-    triangle_flags: i32,
     enable_speculative: bool,
 ) -> Result<LocalManifold> {
     callback_state::check_not_in_callback()?;
     validate_triangle("collide_triangle_and_hull.triangle_a", triangle_a)?;
-    if triangle_flags < 0 {
-        return Err(validation::invalid(
-            "collide_triangle_and_hull.triangle_flags",
-            InvalidValueReason::OutOfRange,
-        ));
-    }
     let mut cache: ffi::b3SATCache = unsafe { std::mem::zeroed() };
     collide(Transform::IDENTITY, |manifold, capacity| unsafe {
         ffi::b3CollideTriangleAndHull(
@@ -1334,7 +1325,6 @@ pub fn collide_triangle_and_hull(
             triangle_a[0].into_raw(),
             triangle_a[1].into_raw(),
             triangle_a[2].into_raw(),
-            triangle_flags,
             hull_b.as_ptr(),
             &mut cache,
             enable_speculative,
@@ -1439,6 +1429,90 @@ fn triangle_area_squared(a: Vec3, b: Vec3, c: Vec3) -> f32 {
         ab.x * ac.y - ab.y * ac.x,
     );
     cross.x * cross.x + cross.y * cross.y + cross.z * cross.z
+}
+
+fn mesh_manifolds(
+    mesh: &MeshData,
+    scale: Vec3,
+    transform: Transform,
+    call: impl FnOnce(*mut ffi::b3Manifold, i32, &ffi::b3Mesh, ffi::b3Transform) -> i32,
+) -> Result<Vec<crate::Manifold>> {
+    let _call = Foundation::enter_transient_call()?;
+    let mesh = ffi::b3Mesh {
+        data: mesh.as_ptr(),
+        scale: validate_mesh_scale(scale)?.into_raw(),
+    };
+    let mut output: [ffi::b3Manifold; ffi::B3_MAX_MANIFOLDS as usize] =
+        unsafe { std::mem::zeroed() };
+    let count = call(
+        output.as_mut_ptr(),
+        output.len() as i32,
+        &mesh,
+        transform.validate()?.into_raw(),
+    );
+    let hits = output
+        .get(..count as usize)
+        .ok_or(crate::Error::NativeFailure)?;
+    Ok(hits
+        .iter()
+        .copied()
+        .map(crate::Manifold::from_raw)
+        .collect())
+}
+/// Returns contact manifolds for a scaled mesh and a hull in mesh space.
+pub fn collide_mesh_and_hull(
+    mesh: &MeshData,
+    scale: impl Into<Vec3>,
+    hull: &Hull,
+    transform: Transform,
+    enable_speculative: bool,
+    handle_ghosts: bool,
+) -> Result<Vec<crate::Manifold>> {
+    callback_state::check_not_in_callback()?;
+    mesh_manifolds(
+        mesh,
+        scale.into(),
+        transform,
+        |out, cap, raw, transform| unsafe {
+            ffi::b3CollideMeshAndHull(
+                out,
+                cap,
+                raw,
+                hull.as_ptr(),
+                transform,
+                enable_speculative,
+                handle_ghosts,
+            )
+        },
+    )
+}
+/// Returns contact manifolds for a scaled mesh and a sphere in mesh space.
+pub fn collide_mesh_and_sphere(
+    mesh: &MeshData,
+    scale: impl Into<Vec3>,
+    sphere: &Sphere,
+    transform: Transform,
+    enable_speculative: bool,
+    handle_ghosts: bool,
+) -> Result<Vec<crate::Manifold>> {
+    callback_state::check_not_in_callback()?;
+    sphere.validate()?;
+    mesh_manifolds(
+        mesh,
+        scale.into(),
+        transform,
+        |out, cap, raw, transform| unsafe {
+            ffi::b3CollideMeshAndSphere(
+                out,
+                cap,
+                raw,
+                sphere.raw(),
+                transform,
+                enable_speculative,
+                handle_ghosts,
+            )
+        },
+    )
 }
 
 #[cfg(test)]

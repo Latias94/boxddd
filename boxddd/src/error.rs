@@ -121,7 +121,7 @@ pub enum Error {
     #[error("the Box3D owner is poisoned")]
     OwnerPoisoned,
 
-    /// Native code or a native-provider protocol failed without an input error.
+    /// Native code failed without an input error.
     #[error("native Box3D operation failed")]
     NativeFailure,
 
@@ -152,10 +152,6 @@ pub enum Error {
     /// The process-wide provenance token space has been consumed permanently.
     #[error("provenance token space is exhausted")]
     ProvenanceExhausted,
-
-    /// A provider-mode callback bridge failed while collecting debug draw data.
-    #[error("provider callback bridge failed")]
-    ProviderCallbackFailed,
 }
 
 #[cfg(test)]

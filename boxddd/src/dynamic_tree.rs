@@ -1,5 +1,3 @@
-#![cfg_attr(all(target_arch = "wasm32", boxddd_wasm_provider), allow(dead_code))]
-
 use crate::collision::{BoxCastInput, RayCastInput};
 use crate::core::{
     callback_state,
@@ -12,13 +10,14 @@ use crate::query::TreeStats;
 use crate::types::Aabb;
 #[cfg(test)]
 use crate::types::Vec3;
+use crate::world::creation_transaction::{CreationGuard, CreationPhase};
+#[cfg(test)]
 use crate::world::creation_transaction::{
     CreationStage, force_compensation_mismatch, inject_creation_failure,
 };
 use boxddd_sys::ffi;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -217,7 +216,6 @@ struct DynamicTreeInner {
     raw: ffi::b3DynamicTree,
     owner: OwnerToken,
     proxies: HashMap<i32, ProxyEntry>,
-    has_enlarged_nodes: bool,
     poisoned: Cell<bool>,
     _foundation_lease: OrdinaryLease,
     _not_send_sync: PhantomData<Rc<()>>,
@@ -255,7 +253,6 @@ impl DynamicTree {
                 raw,
                 owner,
                 proxies: HashMap::new(),
-                has_enlarged_nodes: false,
                 poisoned: Cell::new(false),
                 _foundation_lease: foundation_lease,
                 _not_send_sync: PhantomData,
@@ -332,16 +329,43 @@ impl DynamicTree {
             return Err(Error::OwnerPoisoned);
         }
 
-        let candidate = ClaimedProxyCreation::new(raw, proxy_id, baseline_proxy_count, poisoned);
+        let mut candidate = CreationGuard::new(
+            (raw, proxy_id, baseline_proxy_count, poisoned),
+            |(tree, id, count, poison), phase| {
+                unsafe { ffi::b3DynamicTree_DestroyProxy(*tree, *id) };
+                #[cfg(test)]
+                if force_compensation_mismatch() {
+                    poison.set(true);
+                }
+                if phase == CreationPhase::Publishing
+                    || !proxy_compensation_is_verified(tree, *id, *count)
+                {
+                    poison.set(true);
+                }
+            },
+        );
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterClaim)?;
-        let candidate = candidate.bind(entry);
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterBind)?;
-        if !candidate.verify_postflight(aabb, category_bits, user_data) {
+        let tree = &*candidate.value.0;
+        let node = trusted_proxy_node(tree, proxy_id).ok_or(Error::NativeFailure)?;
+        let proxy = unsafe { &*tree.proxies.add(proxy_id as usize) };
+        if proxy.categoryBits != category_bits
+            || proxy.userData != user_data
+            || Aabb::from_raw(node.aabb) != aabb
+        {
             return Err(Error::NativeFailure);
         }
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterPostflight)?;
+        #[cfg(test)]
         inject_creation_failure(CreationStage::BeforePublish)?;
-        candidate.commit(proxies, *owner)
+        candidate.commit(|_| {
+            let resource = entry.resource;
+            proxies.insert(proxy_id, entry);
+            DynamicTreeProxyId::new(proxy_id, *owner, resource)
+        })
     }
 
     /// Removes a proxy from the tree.
@@ -353,9 +377,7 @@ impl DynamicTree {
         let inner = self.inner_mut();
         unsafe { ffi::b3DynamicTree_DestroyProxy(&mut inner.raw, proxy_index) };
         inner.proxies.remove(&proxy_index);
-        if inner.proxies.is_empty() {
-            inner.has_enlarged_nodes = false;
-        }
+
         Ok(())
     }
 
@@ -379,8 +401,7 @@ impl DynamicTree {
 
     /// Enlarges an existing proxy AABB without rebuilding the tree.
     ///
-    /// The new AABB must strictly contain the current one; call [`Self::rebuild`] before
-    /// [`Self::validate_no_enlarged`] if enlarged nodes should be eliminated.
+    /// The new AABB must strictly contain the current one.
     pub fn enlarge_proxy(&mut self, proxy_id: DynamicTreeProxyId, aabb: Aabb) -> Result<()> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
@@ -408,7 +429,6 @@ impl DynamicTree {
             .expect("proxy index validated")
             .proxy
             .aabb = aabb;
-        inner.has_enlarged_nodes = true;
         Ok(())
     }
 
@@ -521,7 +541,6 @@ impl DynamicTree {
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
         let count = unsafe { ffi::b3DynamicTree_Rebuild(&mut inner.raw, full_build) };
-        inner.has_enlarged_nodes = false;
         usize::try_from(count).map_err(|_| Error::NativeFailure)
     }
 
@@ -531,24 +550,6 @@ impl DynamicTree {
         self.check_owner_healthy()?;
         let _call = self.enter_call()?;
         unsafe { ffi::b3DynamicTree_Validate(&self.inner().raw) };
-        Ok(())
-    }
-
-    /// Runs Box3D validation that asserts no enlarged nodes remain.
-    ///
-    /// This returns [`Error::InvalidValue`] if [`Self::enlarge_proxy`] has been called and the
-    /// tree has not subsequently been rebuilt.
-    pub fn validate_no_enlarged(&self) -> Result<()> {
-        callback_state::check_not_in_callback()?;
-        self.check_owner_healthy()?;
-        if self.inner().has_enlarged_nodes {
-            return Err(validation::invalid(
-                "dynamic_tree.enlarged_nodes",
-                InvalidValueReason::InvalidCombination,
-            ));
-        }
-        let _call = self.enter_call()?;
-        unsafe { ffi::b3DynamicTree_ValidateNoEnlarged(&self.inner().raw) };
         Ok(())
     }
 
@@ -612,111 +613,6 @@ impl DynamicTree {
     }
 }
 
-struct ClaimedProxyCreation<'a> {
-    transaction: ProxyCreationTransaction<'a>,
-}
-
-impl<'a> ClaimedProxyCreation<'a> {
-    fn new(
-        tree: *mut ffi::b3DynamicTree,
-        proxy_id: i32,
-        baseline_proxy_count: i32,
-        poisoned: &'a Cell<bool>,
-    ) -> Self {
-        Self {
-            transaction: ProxyCreationTransaction {
-                tree,
-                proxy_id,
-                baseline_proxy_count,
-                poisoned,
-                armed: true,
-                publishing: false,
-            },
-        }
-    }
-
-    fn bind(self, entry: ProxyEntry) -> BoundProxyCreation<'a> {
-        BoundProxyCreation {
-            transaction: self.transaction,
-            entry,
-        }
-    }
-}
-
-struct BoundProxyCreation<'a> {
-    transaction: ProxyCreationTransaction<'a>,
-    entry: ProxyEntry,
-}
-
-impl BoundProxyCreation<'_> {
-    fn verify_postflight(&self, aabb: Aabb, category_bits: u64, user_data: u64) -> bool {
-        let tree = unsafe { &*self.transaction.tree };
-        let expected_proxy_count = self.transaction.baseline_proxy_count.checked_add(1);
-        if expected_proxy_count != Some(unsafe { ffi::b3DynamicTree_GetProxyCount(tree) }) {
-            return false;
-        }
-
-        let Some(node) = trusted_proxy_node(tree, self.transaction.proxy_id) else {
-            return false;
-        };
-        node.categoryBits == category_bits
-            && unsafe { node.__bindgen_anon_1.userData } == user_data
-            && Aabb::from_raw(node.aabb) == aabb
-    }
-
-    fn commit(
-        mut self,
-        proxies: &mut HashMap<i32, ProxyEntry>,
-        owner: OwnerToken,
-    ) -> Result<DynamicTreeProxyId> {
-        let proxy_id = self.transaction.proxy_id;
-        let resource = self.entry.resource;
-        self.transaction.publishing = true;
-        match proxies.entry(proxy_id) {
-            Entry::Vacant(slot) => {
-                slot.insert(self.entry);
-            }
-            Entry::Occupied(_) => {
-                self.transaction.poisoned.set(true);
-                return Err(Error::OwnerPoisoned);
-            }
-        }
-        inject_creation_failure(CreationStage::BeforeCommitDisarm)?;
-        self.transaction.armed = false;
-        self.transaction.publishing = false;
-        Ok(DynamicTreeProxyId::new(proxy_id, owner, resource))
-    }
-}
-
-struct ProxyCreationTransaction<'a> {
-    tree: *mut ffi::b3DynamicTree,
-    proxy_id: i32,
-    baseline_proxy_count: i32,
-    poisoned: &'a Cell<bool>,
-    armed: bool,
-    publishing: bool,
-}
-
-impl Drop for ProxyCreationTransaction<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.publishing {
-            self.poisoned.set(true);
-        }
-
-        let tree = unsafe { &mut *self.tree };
-        unsafe { ffi::b3DynamicTree_DestroyProxy(tree, self.proxy_id) };
-        let forced_mismatch = force_compensation_mismatch();
-        if !proxy_compensation_is_verified(tree, self.proxy_id, self.baseline_proxy_count)
-            || forced_mismatch
-        {
-            self.poisoned.set(true);
-        }
-    }
-}
-
 fn proxy_compensation_is_verified(
     tree: &ffi::b3DynamicTree,
     proxy_id: i32,
@@ -731,13 +627,20 @@ fn proxy_identity_is_compensable(tree: &ffi::b3DynamicTree, proxy_id: i32) -> bo
 }
 
 fn trusted_proxy_node(tree: &ffi::b3DynamicTree, proxy_id: i32) -> Option<&ffi::b3TreeNode> {
-    if proxy_id < 0 || proxy_id >= tree.nodeCapacity || tree.nodes.is_null() {
+    if proxy_id < 0
+        || proxy_id >= tree.proxyCapacity
+        || tree.proxies.is_null()
+        || tree.nodes.is_null()
+    {
         return None;
     }
-    let node = unsafe { &*tree.nodes.add(proxy_id as usize) };
-    let required_flags =
-        (ffi::b3TreeNodeFlags_b3_allocatedNode | ffi::b3TreeNodeFlags_b3_leafNode) as u16;
-    (node.flags & required_flags == required_flags && node.height == 0).then_some(node)
+    let index = unsafe { (*tree.proxies.add(proxy_id as usize)).node };
+    if index < 0 || index >= tree.nodeEnd || index >= tree.nodeCapacity {
+        return None;
+    }
+    let node = unsafe { &*tree.nodes.add(index as usize) };
+    (node.flagIndex & (1 << 31) != 0 && node.flagIndex & 0x3fff_ffff == proxy_id as u32)
+        .then_some(node)
 }
 
 impl DynamicTreeInner {

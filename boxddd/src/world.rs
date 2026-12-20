@@ -1,11 +1,8 @@
-use crate::TaskSystem;
 use crate::body::{BodyDef, BodyType};
 use crate::callbacks::WorldCallbacks;
 use crate::core::foundation::{Foundation, OrdinaryLease};
-use crate::core::{callback_state, debug_checks, ffi_vec, task_system, validation};
+use crate::core::{callback_state, debug_checks, ffi_vec, validation};
 use crate::debug_draw::DebugShapeRegistry;
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-use crate::debug_draw::take_provider_debug_error;
 use crate::error::{Error, Result};
 use crate::events::EventScratch;
 use crate::recording::RecordingActivity;
@@ -16,10 +13,10 @@ use crate::shapes::{
 };
 use crate::types::{
     Aabb, BodyId, Capacity, ContactData, ContactId, Counters, Filter, JointId, MassData, Matrix3,
-    MotionLocks, Pos, Profile, Quat, ShapeId, Vec3, Version, WorldTransform,
+    Pos, Profile, Quat, ShapeId, Vec3, Version, WorldTransform,
 };
 use boxddd_sys::ffi;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -31,6 +28,12 @@ pub struct WorldDef {
     pub gravity: Vec3,
     /// Minimum relative speed that enables restitution.
     pub restitution_threshold: f32,
+    /// Number of solver iterations for restitution.
+    pub restitution_iterations: i32,
+    /// Propagate restitution through contacts in a stack.
+    pub enable_restitution_propagation: bool,
+    /// Relative tolerance for treating inertia as isotropic.
+    pub isotropic_inertia_tolerance: f32,
     /// Minimum relative speed that produces hit events.
     pub hit_event_threshold: f32,
     /// Contact constraint frequency in hertz.
@@ -45,12 +48,11 @@ pub struct WorldDef {
     pub enable_sleep: bool,
     /// Whether continuous collision detection is enabled.
     pub enable_continuous: bool,
-    /// Number of worker slots; zero selects Box3D's default single worker.
+    /// Set 0 or 1 for serial stepping. Higher values enable the native pool
+    /// with `step` and determine the parallelism of `step_with_tasks`.
     pub worker_count: u32,
     /// Optional initial native allocation capacities.
     pub capacity: Capacity,
-    /// Optional Rust task-system adapter retained by the world.
-    pub task_system: Option<TaskSystem>,
 }
 
 impl WorldDef {
@@ -58,6 +60,9 @@ impl WorldDef {
         Self {
             gravity: Vec3::new(0.0, -10.0, 0.0),
             restitution_threshold: length_units,
+            restitution_iterations: 2,
+            enable_restitution_propagation: false,
+            isotropic_inertia_tolerance: 0.2,
             hit_event_threshold: length_units,
             contact_hertz: 30.0,
             contact_damping_ratio: 10.0,
@@ -67,13 +72,22 @@ impl WorldDef {
             enable_continuous: true,
             worker_count: 0,
             capacity: Capacity::default(),
-            task_system: None,
         }
     }
 
     /// Validates the value before it is passed to Box3D.
     pub fn validate(&self) -> Result<()> {
         validation::vec3("world.gravity", self.gravity)?;
+        validation::finite(
+            "world.isotropic_inertia_tolerance",
+            self.isotropic_inertia_tolerance,
+        )?;
+        if self.restitution_iterations < 0 {
+            return Err(validation::invalid(
+                "world.restitution_iterations",
+                crate::error::InvalidValueReason::OutOfRange,
+            ));
+        }
         validation::nonnegative("world.restitution_threshold", self.restitution_threshold)?;
         validation::nonnegative("world.hit_event_threshold", self.hit_event_threshold)?;
         validation::nonnegative("world.contact_hertz", self.contact_hertz)?;
@@ -84,12 +98,6 @@ impl WorldDef {
             return Err(validation::invalid(
                 "world.worker_count",
                 crate::error::InvalidValueReason::OutOfRange,
-            ));
-        }
-        if self.task_system.is_some() && self.worker_count == 0 {
-            return Err(validation::invalid(
-                "world.task_system",
-                crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
         for (context, value) in [
@@ -147,7 +155,7 @@ impl WorldDef {
 
     fn validate_platform(&self) -> Result<()> {
         #[cfg(target_arch = "wasm32")]
-        if self.worker_count > 1 || self.task_system.is_some() {
+        if self.worker_count > 1 {
             return Err(Error::UnsupportedOnWasm);
         }
         Ok(())
@@ -175,21 +183,25 @@ impl WorldDefBuilder {
     /// Sets the number of worker slots Box3D may use while stepping the world.
     #[inline]
     pub fn worker_count(mut self, worker_count: u32) -> Self {
-        self.def.worker_count = if self.def.task_system.is_some() {
-            worker_count.max(1)
-        } else {
-            worker_count
-        };
+        self.def.worker_count = worker_count;
         self
     }
 
-    /// Installs the task-system adapter used by Box3D during `World::step`.
-    #[inline]
-    pub fn task_system(mut self, task_system: TaskSystem) -> Self {
-        if self.def.worker_count == 0 {
-            self.def.worker_count = 1;
-        }
-        self.def.task_system = Some(task_system);
+    /// Sets the number of restitution iterations.
+    pub fn restitution_iterations(mut self, iterations: i32) -> Self {
+        self.def.restitution_iterations = iterations;
+        self
+    }
+
+    /// Enables or disables restitution propagation.
+    pub fn enable_restitution_propagation(mut self, enabled: bool) -> Self {
+        self.def.enable_restitution_propagation = enabled;
+        self
+    }
+
+    /// Sets the relative tolerance for treating inertia as isotropic.
+    pub fn isotropic_inertia_tolerance(mut self, tolerance: f32) -> Self {
+        self.def.isotropic_inertia_tolerance = tolerance;
         self
     }
 
@@ -237,11 +249,10 @@ impl WorldDefBuilder {
         self
     }
 
-    /// Validates and finishes the world definition.
+    /// Returns a mutable world definition. Validation runs when it is used.
     #[inline]
-    pub fn build(self) -> Result<WorldDef> {
-        self.def.validate()?;
-        Ok(self.def)
+    pub fn build(self) -> WorldDef {
+        self.def
     }
 }
 
@@ -350,11 +361,10 @@ impl ExplosionDefBuilder {
         self
     }
 
-    /// Validates and finishes the explosion definition.
+    /// Returns a mutable explosion definition. Validation runs when it is used.
     #[inline]
-    pub fn build(self) -> Result<ExplosionDef> {
-        self.def.validate()?;
-        Ok(self.def)
+    pub fn build(self) -> ExplosionDef {
+        self.def
     }
 }
 
@@ -376,6 +386,9 @@ pub struct StepOutcome {
 }
 
 impl StepOutcome {
+    pub const fn is_ok(&self) -> bool {
+        self.post_step_error.is_none()
+    }
     pub(crate) fn from_post_step_result(result: Result<()>) -> Self {
         Self {
             post_step_error: result.err(),
@@ -399,6 +412,15 @@ impl StepOutcome {
 }
 
 /// Owning handle for a Box3D world.
+///
+/// Use [`World::body`], [`World::shape`] and [`World::joint`] for resource
+/// reads. [`World::body_mut`], [`World::shape_mut`] and [`World::joint_mut`]
+/// also expose the corresponding setters. Keep IDs across frames and borrow
+/// views only for the duration of an update.
+///
+/// Keep the world on its owner thread. [`World::step_with_tasks`] lets other
+/// threads execute the native work inside one step. After stepping, collect
+/// events and call [`World::debug_draw_frame_into`] to update a renderer.
 #[derive(Debug)]
 pub struct World {
     owner: Option<Box<WorldOwner>>,
@@ -412,19 +434,26 @@ struct WorldOwner {
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
+#[derive(Debug, Default)]
+struct QueryScratch {
+    shapes: RefCell<Vec<ffi::b3ShapeId>>,
+    joints: RefCell<Vec<ffi::b3JointId>>,
+    contacts: RefCell<Vec<ffi::b3ContactData>>,
+    planes: RefCell<Vec<ffi::b3BodyPlaneResult>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct WorldState {
+    query_scratch: QueryScratch,
+    pub(crate) draw_scratch: Vec<crate::DebugDrawCommand>,
     phase: WorldPhase,
     pub(crate) poisoned: Cell<bool>,
-    pub(crate) ledger: WorldLedger,
+    pub(crate) storage: WorldStorage,
     pub(crate) backing_quarantine: Vec<ShapeResource>,
     pub(crate) callbacks: WorldCallbacks,
     pub(crate) event_scratch: EventScratch,
-    _task_context: Option<Box<task_system::InstalledTaskContext>>,
     pub(crate) active_recording: Option<Rc<RecordingActivity>>,
     pub(crate) debug_shapes: Box<DebugShapeRegistry>,
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    pub(crate) provider_debug_shapes_token: u32,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -442,14 +471,19 @@ pub(crate) enum ShapeResource {
 }
 
 mod body_api;
+pub use body_api::BodyToiHit;
 mod creation;
 pub(crate) mod creation_transaction;
-pub(crate) mod ledger;
 mod lifecycle;
 mod runtime;
+pub(crate) mod storage;
+mod tasks;
+mod views;
+pub use tasks::{Task, TaskBatch, TaskType};
+pub use views::*;
 mod shape_api;
 
-use ledger::WorldLedger;
+use storage::WorldStorage;
 
 impl World {
     #[inline]
@@ -488,7 +522,7 @@ impl World {
     pub fn contains_body(&self, body_id: BodyId) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        match self.state().ledger.authorize_body(body_id) {
+        match self.state().storage.authorize_body(body_id) {
             Ok(_) => Ok(true),
             Err(Error::ForeignHandle { .. } | Error::StaleHandle { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -502,7 +536,7 @@ impl World {
     pub fn contains_shape(&self, shape_id: ShapeId) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        match self.state().ledger.authorize_shape(shape_id) {
+        match self.state().storage.authorize_shape(shape_id) {
             Ok(_) => Ok(true),
             Err(Error::ForeignHandle { .. } | Error::StaleHandle { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -516,7 +550,7 @@ impl World {
     pub fn contains_joint(&self, joint_id: JointId) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        match self.state().ledger.authorize_joint(joint_id) {
+        match self.state().storage.authorize_joint(joint_id) {
             Ok(_) => Ok(true),
             Err(Error::ForeignHandle { .. } | Error::StaleHandle { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -527,7 +561,7 @@ impl World {
     pub fn contains_contact(&self, contact_id: ContactId) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        let Ok(raw) = self.state().ledger.authorize_contact(contact_id) else {
+        let Ok(raw) = self.state().storage.authorize_contact(contact_id) else {
             return Ok(false);
         };
         let _call = self.enter_call()?;
@@ -541,11 +575,6 @@ impl World {
 
     pub(crate) fn check_world_valid(&self) -> Result<()> {
         self.check_owner_healthy()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        if let Some(error) = take_provider_debug_error(self.state().provider_debug_shapes_token) {
-            self.state().poisoned.set(true);
-            return Err(error);
-        }
         if self.state().phase == WorldPhase::Live && unsafe { ffi::b3World_IsValid(self.raw()) } {
             Ok(())
         } else {
@@ -577,7 +606,7 @@ impl World {
         body_id: BodyId,
     ) -> Result<callback_state::OwnerCallFrame> {
         callback_state::check_not_in_callback()?;
-        let raw = self.state().ledger.authorize_body(body_id)?;
+        let raw = self.state().storage.authorize_body(body_id)?;
         let call = self.enter_call()?;
         self.check_world_valid()?;
         debug_checks::check_body_valid_raw(raw)?;
@@ -590,7 +619,7 @@ impl World {
         shape_id: ShapeId,
     ) -> Result<callback_state::OwnerCallFrame> {
         callback_state::check_not_in_callback()?;
-        let raw = self.state().ledger.authorize_shape(shape_id)?;
+        let raw = self.state().storage.authorize_shape(shape_id)?;
         let call = self.enter_call()?;
         self.check_world_valid()?;
         debug_checks::check_shape_valid_raw(raw)?;
@@ -603,7 +632,7 @@ impl World {
         joint_id: JointId,
     ) -> Result<callback_state::OwnerCallFrame> {
         callback_state::check_not_in_callback()?;
-        let raw = self.state().ledger.authorize_joint(joint_id)?;
+        let raw = self.state().storage.authorize_joint(joint_id)?;
         let call = self.enter_call()?;
         self.check_world_valid()?;
         debug_checks::check_joint_valid_raw(raw)?;
@@ -620,15 +649,20 @@ pub fn version() -> Result<Version> {
 
 /// Returns the number of bytes currently allocated by Box3D.
 #[inline]
-pub fn allocated_byte_count() -> Result<i32> {
+pub fn allocated_byte_count() -> Result<i64> {
     let _call = Foundation::enter_transient_call()?;
     Ok(unsafe { ffi::b3GetByteCount() })
 }
 
 /// Returns whether the linked Box3D library uses double precision.
 #[inline]
-pub const fn is_double_precision() -> bool {
-    cfg!(feature = "double-precision")
+pub fn is_double_precision() -> bool {
+    unsafe { ffi::b3IsDoublePrecision() }
+}
+
+/// Returns whether the native library can use AVX2 on this CPU.
+pub fn is_avx2_available() -> bool {
+    unsafe { ffi::b3IsAVX2Available() }
 }
 
 #[cfg(test)]
@@ -637,10 +671,10 @@ mod tests {
     use crate::DistanceJointDef;
     use crate::shapes::{ShapeDropEvent, begin_shape_drop_trace, take_shape_drop_trace};
     use crate::world::creation_transaction::{
-        BodyNative, CreationStage, NativeClaim, UnclaimedNative, force_creation_failure,
+        BodyNative, CreationStage, NativeCandidate, NativeClaim, force_creation_failure,
         force_next_compensation_mismatch, force_next_joint_endpoints, force_next_shape_parent,
     };
-    use crate::world::ledger::IdentityClassification;
+    use crate::world::storage::IdentityClassification;
 
     fn foundation() -> &'static Foundation {
         Foundation::initialize_default().unwrap()
@@ -652,8 +686,7 @@ mod tests {
                 foundation()
                     .body_def_builder()
                     .body_type(BodyType::Static)
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .unwrap()
     }
@@ -665,8 +698,7 @@ mod tests {
                     .body_def_builder()
                     .body_type(BodyType::Dynamic)
                     .position([x, 0.0, 0.0])
-                    .build()
-                    .unwrap(),
+                    .build(),
             )
             .unwrap()
     }
@@ -730,7 +762,7 @@ mod tests {
                 [1.0, 1.0, 1.0],
             )
             .unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 1);
+        assert_eq!(world.state().storage.shape_resource_count(), 1);
 
         world
             .set_shape_mesh(
@@ -739,15 +771,15 @@ mod tests {
                 [1.0, 1.0, 1.0],
             )
             .unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 1);
+        assert_eq!(world.state().storage.shape_resource_count(), 1);
 
         world
             .set_shape_sphere(shape, &Sphere::new(Vec3::ZERO, 0.25))
             .unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 0);
+        assert_eq!(world.state().storage.shape_resource_count(), 0);
 
         world.destroy_shape(shape, true).unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 0);
+        assert_eq!(world.state().storage.shape_resource_count(), 0);
     }
 
     #[test]
@@ -807,10 +839,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 3);
+        assert_eq!(world.state().storage.shape_resource_count(), 3);
 
         world.destroy_body(body).unwrap();
-        assert_eq!(world.state().ledger.shape_resource_count(), 0);
+        assert_eq!(world.state().storage.shape_resource_count(), 0);
     }
 
     #[test]
@@ -850,14 +882,14 @@ mod tests {
                     Error::NativeFailure
                 );
                 assert_eq!(world.counters().unwrap().shape_count, before.shape_count);
-                assert_eq!(world.state().ledger.shape_resource_count(), 0);
+                assert_eq!(world.state().storage.shape_resource_count(), 0);
                 assert!(world.state().backing_quarantine.is_empty());
                 assert_eq!(
                     take_shape_drop_trace(),
                     vec![ShapeDropEvent::NativeShape, family.drop_event(),]
                 );
                 assert!(create_backed_shape(&mut world, body, family).is_ok());
-                assert_eq!(world.state().ledger.shape_resource_count(), 1);
+                assert_eq!(world.state().storage.shape_resource_count(), 1);
             }
         }
     }
@@ -881,14 +913,14 @@ mod tests {
                 )
                 .unwrap();
             let retained_joint = world
-                .create_distance_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
+                .create_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
                 .unwrap();
             let before = native_counters(&world);
 
             force_creation_failure(stage);
             assert_eq!(
                 world
-                    .create_distance_joint(DistanceJointDef::new(body_a, body_b).length(3.0))
+                    .create_joint(DistanceJointDef::new(body_a, body_b).length(3.0))
                     .unwrap_err(),
                 Error::NativeFailure
             );
@@ -933,7 +965,7 @@ mod tests {
             );
             assert!(world.state().poisoned.get());
             assert_eq!(native_counters(&world).shape_count, before.shape_count);
-            assert_eq!(world.state().ledger.shape_resource_count(), 1);
+            assert_eq!(world.state().storage.shape_resource_count(), 1);
             assert!(world.state().backing_quarantine.is_empty());
             assert_eq!(world.contains_body(body), Err(Error::OwnerPoisoned));
         }
@@ -950,7 +982,7 @@ mod tests {
             force_creation_failure(CreationStage::BeforeCommitDisarm);
             assert_eq!(
                 world
-                    .create_distance_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
+                    .create_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
                     .unwrap_err(),
                 Error::NativeFailure
             );
@@ -973,7 +1005,7 @@ mod tests {
             Error::NativeFailure
         );
         assert_eq!(world.counters().unwrap().shape_count, before.shape_count);
-        assert_eq!(world.state().ledger.shape_resource_count(), 0);
+        assert_eq!(world.state().storage.shape_resource_count(), 0);
         assert!(world.state().backing_quarantine.is_empty());
         assert_eq!(
             take_shape_drop_trace(),
@@ -991,7 +1023,7 @@ mod tests {
         force_next_joint_endpoints(body_d.into_raw(), body_c.into_raw());
         assert_eq!(
             world
-                .create_distance_joint(DistanceJointDef::new(body_c, body_d).length(2.0))
+                .create_joint(DistanceJointDef::new(body_c, body_d).length(2.0))
                 .unwrap_err(),
             Error::NativeFailure
         );
@@ -1010,9 +1042,9 @@ mod tests {
             world0: raw_world.index1 - 1,
             generation: 0,
         };
-        let empty_identity = world.state().ledger.classify_body(empty);
+        let empty_identity = world.state().storage.classify_body(empty);
         assert!(matches!(
-            UnclaimedNative::<BodyNative>::new(empty, (), raw_world, &world.state().poisoned)
+            NativeCandidate::<BodyNative>::new(empty, (), raw_world, &world.state().poisoned)
                 .claim(empty_identity),
             Err(Error::ObjectIdentityExhausted)
         ));
@@ -1023,10 +1055,10 @@ mod tests {
             world0: raw_world.index1 - 1,
             generation: u16::MAX,
         };
-        let invalid_identity = world.state().ledger.classify_body(invalid);
+        let invalid_identity = world.state().storage.classify_body(invalid);
         let _call = world.enter_call().unwrap();
         assert!(matches!(
-            UnclaimedNative::<BodyNative>::new(invalid, (), raw_world, &world.state().poisoned)
+            NativeCandidate::<BodyNative>::new(invalid, (), raw_world, &world.state().poisoned)
                 .claim(invalid_identity),
             Err(Error::ObjectIdentityExhausted)
         ));
@@ -1038,10 +1070,10 @@ mod tests {
             world0: u16::MAX,
             generation: u16::MAX,
         };
-        let invalid_identity = world.state().ledger.classify_body(invalid_wrong_world);
+        let invalid_identity = world.state().storage.classify_body(invalid_wrong_world);
         let _call = world.enter_call().unwrap();
         assert!(matches!(
-            UnclaimedNative::<BodyNative>::new(
+            NativeCandidate::<BodyNative>::new(
                 invalid_wrong_world,
                 (),
                 raw_world,
@@ -1055,10 +1087,10 @@ mod tests {
 
         let body = world.create_body(foundation().body_def()).unwrap();
         let raw_body = body.into_raw();
-        let active_identity = world.state().ledger.classify_body(raw_body);
+        let active_identity = world.state().storage.classify_body(raw_body);
         let _call = world.enter_call().unwrap();
         assert!(matches!(
-            UnclaimedNative::<BodyNative>::new(raw_body, (), raw_world, &world.state().poisoned)
+            NativeCandidate::<BodyNative>::new(raw_body, (), raw_world, &world.state().poisoned)
                 .claim(active_identity),
             Err(Error::OwnerPoisoned)
         ));
@@ -1072,10 +1104,10 @@ mod tests {
             .unwrap()
             .into_raw();
         let target = foundation().create_world(foundation().world_def()).unwrap();
-        let identity = target.state().ledger.classify_body(raw_body);
+        let identity = target.state().storage.classify_body(raw_body);
         let _call = target.enter_call().unwrap();
         assert!(matches!(
-            UnclaimedNative::<BodyNative>::new(
+            NativeCandidate::<BodyNative>::new(
                 raw_body,
                 (),
                 target.raw(),
@@ -1092,7 +1124,7 @@ mod tests {
         fn check_retired_collision(rotate_to_visible: bool) {
             let mut world = foundation().create_world(foundation().world_def()).unwrap();
             let target_world = world.raw();
-            let pending = world.state_mut().ledger.reserve_body().unwrap();
+            let pending = world.state_mut().storage.reserve_body().unwrap();
             let _call = world.enter_call().unwrap();
             let raw = foundation()
                 .body_def()
@@ -1100,51 +1132,49 @@ mod tests {
                 .unwrap()
                 .create(target_world);
             let WorldState {
-                poisoned, ledger, ..
+                poisoned, storage, ..
             } = world.state_mut();
-            let IdentityClassification::Available(available) = ledger.classify_body(raw) else {
+            let IdentityClassification::Available(available) = storage.classify_body(raw) else {
                 panic!("fresh test body identity is available")
             };
             let NativeClaim {
-                candidate,
+                mut candidate,
                 available: claimed,
-            } = UnclaimedNative::<BodyNative>::new(raw, (), target_world, poisoned)
+            } = NativeCandidate::<BodyNative>::new(raw, (), target_world, poisoned)
                 .claim(IdentityClassification::Available(available))
                 .unwrap();
-            let bound = ledger.bind_body(raw, claimed, pending).unwrap();
-            let retired = candidate
-                .bind()
-                .commit(|_| ledger.publish_body(bound))
-                .unwrap();
-            let cascade = ledger.prepare_body_cascade(retired).unwrap();
-            ledger.finish_body_cascade(retired, cascade);
+            let bound = storage.bind_body(raw, claimed, pending).unwrap();
+            let retired = candidate.commit(|_| storage.publish_body(bound)).unwrap();
+            drop(candidate);
+            let cascade = storage.prepare_body_cascade(retired).unwrap();
+            storage.finish_body_cascade(retired, cascade);
             if rotate_to_visible {
-                let next = ledger.prepare_contact_turnover().unwrap();
-                ledger.finish_step(next);
+                let next = storage.prepare_contact_turnover().unwrap();
+                storage.finish_step(next);
             }
-            let retired_identity = ledger.classify_body(raw);
+            let retired_identity = storage.classify_body(raw);
             assert!(matches!(
                 &retired_identity,
                 IdentityClassification::ObservableRetired
             ));
-            assert_eq!(ledger.resolve_observed_body(raw).unwrap(), retired);
+            assert_eq!(storage.resolve_observed_body(raw).unwrap(), retired);
             assert!(matches!(
-                UnclaimedNative::<BodyNative>::new(raw, (), target_world, poisoned)
+                NativeCandidate::<BodyNative>::new(raw, (), target_world, poisoned)
                     .claim(retired_identity),
                 Err(Error::ObjectIdentityExhausted)
             ));
             assert!(!unsafe { ffi::b3Body_IsValid(raw) });
-            assert_eq!(ledger.resolve_observed_body(raw).unwrap(), retired);
+            assert_eq!(storage.resolve_observed_body(raw).unwrap(), retired);
 
-            let next = ledger.prepare_contact_turnover().unwrap();
-            ledger.finish_step(next);
+            let next = storage.prepare_contact_turnover().unwrap();
+            storage.finish_step(next);
             if !rotate_to_visible {
-                assert_eq!(ledger.resolve_observed_body(raw).unwrap(), retired);
-                let next = ledger.prepare_contact_turnover().unwrap();
-                ledger.finish_step(next);
+                assert_eq!(storage.resolve_observed_body(raw).unwrap(), retired);
+                let next = storage.prepare_contact_turnover().unwrap();
+                storage.finish_step(next);
             }
             assert!(matches!(
-                ledger.resolve_observed_body(raw),
+                storage.resolve_observed_body(raw),
                 Err(Error::StaleHandle {
                     kind: crate::error::HandleKind::Body
                 })
@@ -1188,7 +1218,7 @@ mod tests {
             );
             assert!(world.state().poisoned.get());
             assert_eq!(native_counters(&world).shape_count, before.shape_count);
-            assert_eq!(world.state().ledger.shape_resource_count(), 0);
+            assert_eq!(world.state().storage.shape_resource_count(), 0);
             assert_eq!(world.state().backing_quarantine.len(), 1);
             assert_eq!(world.contains_body(body), Err(Error::OwnerPoisoned));
             assert_eq!(
@@ -1211,7 +1241,7 @@ mod tests {
 
             assert_eq!(
                 world
-                    .create_distance_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
+                    .create_joint(DistanceJointDef::new(body_a, body_b).length(2.0))
                     .unwrap_err(),
                 Error::NativeFailure
             );

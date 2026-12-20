@@ -51,20 +51,6 @@ impl CosSin {
     }
 }
 
-/// Computes Box3D's deterministic `atan2` for valid scalar inputs.
-pub fn deterministic_atan2(y: f32, x: f32) -> Result<f32> {
-    callback_state::check_not_in_callback()?;
-    validation::finite("deterministic_atan2.y", y)?;
-    validation::finite("deterministic_atan2.x", x)?;
-    let _call = Foundation::enter_transient_call()?;
-    let value = unsafe { ffi::b3Atan2(y, x) };
-    if is_valid_float(value) {
-        Ok(value)
-    } else {
-        Err(Error::NativeFailure)
-    }
-}
-
 /// Computes Box3D's deterministic cosine and sine for an angle in radians.
 pub fn compute_cos_sin(radians: f32) -> Result<CosSin> {
     callback_state::check_not_in_callback()?;
@@ -972,73 +958,6 @@ impl MassData {
             mass: self.mass,
             center: self.center.into_raw(),
             inertia: self.inertia.into_raw(),
-        }
-    }
-}
-
-/// Per-axis motion locks for a body.
-#[repr(C)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct MotionLocks {
-    /// Locks linear motion along the X axis.
-    pub linear_x: bool,
-    /// Locks linear motion along the Y axis.
-    pub linear_y: bool,
-    /// Locks linear motion along the Z axis.
-    pub linear_z: bool,
-    /// Locks angular motion around the X axis.
-    pub angular_x: bool,
-    /// Locks angular motion around the Y axis.
-    pub angular_y: bool,
-    /// Locks angular motion around the Z axis.
-    pub angular_z: bool,
-}
-
-impl MotionLocks {
-    /// Creates motion locks from individual axis flags.
-    #[inline]
-    pub const fn new(
-        linear_x: bool,
-        linear_y: bool,
-        linear_z: bool,
-        angular_x: bool,
-        angular_y: bool,
-        angular_z: bool,
-    ) -> Self {
-        Self {
-            linear_x,
-            linear_y,
-            linear_z,
-            angular_x,
-            angular_y,
-            angular_z,
-        }
-    }
-
-    /// Converts raw Box3D motion locks into the Rust value type.
-    #[inline]
-    pub const fn from_raw(raw: ffi::b3MotionLocks) -> Self {
-        Self {
-            linear_x: raw.linearX,
-            linear_y: raw.linearY,
-            linear_z: raw.linearZ,
-            angular_x: raw.angularX,
-            angular_y: raw.angularY,
-            angular_z: raw.angularZ,
-        }
-    }
-
-    /// Converts this value into the raw Box3D representation.
-    #[inline]
-    pub const fn into_raw(self) -> ffi::b3MotionLocks {
-        ffi::b3MotionLocks {
-            linearX: self.linear_x,
-            linearY: self.linear_y,
-            linearZ: self.linear_z,
-            angularX: self.angular_x,
-            angularY: self.angular_y,
-            angularZ: self.angular_z,
         }
     }
 }

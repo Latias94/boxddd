@@ -1,6 +1,7 @@
 use boxddd::prelude::*;
 
 fn main() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
     let mesh = MeshData::box_mesh(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0), true)?;
     let bounds = Aabb {
         lower_bound: [-1.25, -1.25, -1.25].into(),

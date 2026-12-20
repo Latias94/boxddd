@@ -1,7 +1,7 @@
 use super::creation_transaction::{
     BodyNative, NativeCreationInput, ShapeNative, finish_native_creation, observed_shape_parent,
 };
-use super::ledger::{BodyResource, PendingResource, PendingShape, WorldLedger};
+use super::storage::{BodyResource, PendingResource, PendingShape, WorldStorage};
 use super::*;
 use crate::types::Transform;
 
@@ -48,7 +48,7 @@ struct ShapeBackingGuard<'a> {
 struct ShapeFinishContext<'a, 'owner> {
     target_world: ffi::b3WorldId,
     poisoned: &'a Cell<bool>,
-    ledger: &'a mut WorldLedger,
+    storage: &'a mut WorldStorage,
     backing: &'a mut ShapeBackingGuard<'owner>,
 }
 
@@ -92,7 +92,7 @@ impl World {
         self.check_owner_healthy()?;
         let expected_type = def.body_type;
         let prepared = def.prepare()?;
-        let pending = self.state_mut().ledger.reserve_body()?;
+        let pending = self.state_mut().storage.reserve_body()?;
         let _call = self.enter_call()?;
         self.check_world_valid()?;
         let raw = prepared.create(self.raw());
@@ -110,7 +110,7 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         sphere.validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -131,7 +131,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -153,7 +153,7 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         capsule.validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -174,7 +174,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -200,7 +200,7 @@ impl World {
         let transform = transform.into();
         transform.validate()?;
         let scale = scale.into().validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -233,7 +233,7 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -260,7 +260,7 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -295,7 +295,7 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -326,7 +326,7 @@ impl World {
         let target_world = self.raw();
         let WorldState {
             poisoned,
-            ledger,
+            storage,
             backing_quarantine,
             ..
         } = self.state_mut();
@@ -368,7 +368,7 @@ impl World {
             ShapeFinishContext {
                 target_world,
                 poisoned,
-                ledger,
+                storage,
                 backing: &mut backing,
             },
             raw,
@@ -389,13 +389,13 @@ impl World {
     ) -> Result<BodyId> {
         let target_world = self.raw();
         let WorldState {
-            poisoned, ledger, ..
+            poisoned, storage, ..
         } = self.state_mut();
-        let identity = ledger.classify_body(raw);
+        let identity = storage.classify_body(raw);
         finish_native_creation::<BodyNative, _, _, _>(
             NativeCreationInput::new(raw, (), target_world, poisoned, identity),
-            ledger,
-            |ledger, raw, available| ledger.bind_body(raw, available, pending),
+            storage,
+            |storage, raw, available| storage.bind_body(raw, available, pending),
             |_, raw| {
                 if BodyType::from_raw(unsafe { ffi::b3Body_GetType(raw) }) == Some(expected_type) {
                     Ok(())
@@ -403,7 +403,7 @@ impl World {
                     Err(Error::NativeFailure)
                 }
             },
-            |ledger, _, bound| ledger.publish_body(bound),
+            |storage, _, bound| storage.publish_body(bound),
         )
     }
 }
@@ -418,18 +418,18 @@ fn finish_shape_creation(
     let ShapeFinishContext {
         target_world,
         poisoned,
-        ledger,
+        storage,
         backing,
     } = context;
-    let identity = ledger.classify_shape(raw);
-    let mut context = (ledger, backing);
+    let identity = storage.classify_shape(raw);
+    let mut context = (storage, backing);
     finish_native_creation::<ShapeNative, _, _, _>(
         NativeCreationInput::new(raw, update_body_mass, target_world, poisoned, identity),
         &mut context,
         |context, raw, available| {
-            let (ledger, _) = context;
-            ledger.validate_shape_binding(&pending, observed_shape_parent(raw))?;
-            ledger.bind_shape(raw, available, pending)
+            let (storage, _) = context;
+            storage.validate_shape_binding(&pending, observed_shape_parent(raw))?;
+            storage.bind_shape(raw, available, pending)
         },
         |_, raw| {
             if expected_type.accepts(ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(raw) })) {
@@ -439,8 +439,8 @@ fn finish_shape_creation(
             }
         },
         |context, _, bound| {
-            let (ledger, backing) = context;
-            ledger.publish_shape(bound, backing.slot())
+            let (storage, backing) = context;
+            storage.publish_shape(bound, backing.slot())
         },
     )
 }

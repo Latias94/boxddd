@@ -277,7 +277,7 @@ impl<'a> ReplayTransactionGuard<'a> {
 
     fn restore(mut self) -> Result<()> {
         if let Some(player) = self.player.take() {
-            unsafe { ffi::b3RecPlayer_Destroy(player.as_ptr()) };
+            unsafe { ffi::b3DestroyPlayer(player.as_ptr()) };
         }
         let result = units::restore_foundation_scale(self.lease);
         self.restore_scale = false;
@@ -293,7 +293,7 @@ impl<'a> ReplayTransactionGuard<'a> {
 impl Drop for ReplayTransactionGuard<'_> {
     fn drop(&mut self) {
         if let Some(player) = self.player.take() {
-            unsafe { ffi::b3RecPlayer_Destroy(player.as_ptr()) };
+            unsafe { ffi::b3DestroyPlayer(player.as_ptr()) };
         }
         if self.restore_scale {
             let _ = units::restore_foundation_scale(self.lease);
@@ -317,7 +317,7 @@ impl Foundation {
         let _slot_guard = crate::core::foundation::world_slot_mutation_lock();
         let mut transaction = ReplayTransactionGuard::new(&foundation_lease);
         let raw = NonNull::new(unsafe {
-            ffi::b3RecPlayer_Create(bytes.as_ptr().cast(), bytes.len() as i32, worker_count)
+            ffi::b3CreatePlayer(bytes.as_ptr().cast(), bytes.len() as i32, worker_count)
         });
         let Some(raw) = raw else {
             transaction.restore()?;
@@ -587,11 +587,12 @@ impl RecPlayer {
         selected_index: Option<i32>,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        out.clear();
-        let mut collector = CollectDebugDraw::new(out);
-        self.draw_frame_queries(&mut collector, options, query_index, selected_index)?;
-        collector.finish();
-        Ok(())
+        crate::core::ffi_vec::replace_by_appending(out, |commands| {
+            let mut collector = CollectDebugDraw::appending(commands);
+            self.draw_frame_queries(&mut collector, options, query_index, selected_index)?;
+            collector.finish();
+            Ok(())
+        })
     }
 
     /// Draws recorded frame queries with a custom debug draw sink.
@@ -690,7 +691,7 @@ fn destroy_rec_player(owner: RecPlayerOwner) -> Result<()> {
     let owner_call_frame = callback_state::OwnerCallFrame::enter();
     let result = {
         let _slot_guard = crate::core::foundation::world_slot_mutation_lock();
-        unsafe { ffi::b3RecPlayer_Destroy(owner.raw.as_ptr()) };
+        unsafe { ffi::b3DestroyPlayer(owner.raw.as_ptr()) };
         units::restore_foundation_scale(&owner.foundation_lease)
     };
     drop(owner_call_frame);
@@ -798,4 +799,51 @@ mod tests {
             })
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_accessors_respect_callback_guard() {
+    const KEY: &str = "BOXDDD_REPLAY_GUARD_CASE";
+    if std::env::var_os(KEY).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recording::replay::replay_accessors_respect_callback_guard"
+                ])
+                .env(KEY, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let f = crate::Foundation::initialize_default().unwrap();
+    let mut recording = crate::Recording::new().unwrap();
+    let mut world = f.create_world(f.world_def()).unwrap();
+    let mut session = world.record(&mut recording).unwrap();
+    session
+        .world()
+        .step(0.02, 1)
+        .unwrap()
+        .into_result()
+        .unwrap();
+    session.finish().unwrap();
+    drop(world);
+    let player = f
+        .create_replay_player(recording.bytes().unwrap(), 1)
+        .unwrap();
+    let frame = callback_state::OwnerCallFrame::enter();
+    let guard = callback_state::CallbackGuard::enter();
+    assert_eq!(recording.len().unwrap_err(), Error::InCallback);
+    assert_eq!(recording.is_empty().unwrap_err(), Error::InCallback);
+    assert_eq!(player.frame().unwrap_err(), Error::InCallback);
+    assert_eq!(player.info().unwrap_err(), Error::InCallback);
+    assert_eq!(player.body_id(0).unwrap_err(), Error::InCallback);
+    drop(player);
+    drop(guard);
+    assert!(f.activity().replay_active);
+    drop(frame);
+    assert!(!f.activity().replay_active);
 }

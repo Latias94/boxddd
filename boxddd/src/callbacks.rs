@@ -1,6 +1,3 @@
-#![cfg_attr(all(target_arch = "wasm32", boxddd_wasm_provider), allow(dead_code))]
-
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use crate::core::callback_state::PendingCallback;
 use crate::core::callback_state::{
     CallbackFailure, CallbackInvocationGuard, CallbackInvocationSlot, RegisteredCallback,
@@ -10,7 +7,7 @@ use crate::core::{callback_state, material_mix_registry};
 use crate::error::{Error, Result};
 use crate::types::{Pos, ShapeId, Vec3};
 use crate::world::World;
-use crate::world::ledger::CallbackProvenanceIndex;
+use crate::world::storage::CallbackProvenanceIndex;
 use boxddd_sys::ffi;
 use std::ffi::c_void;
 use std::fmt;
@@ -143,11 +140,6 @@ impl WorldCallbacks {
     }
 
     pub(crate) fn install_raw_callbacks(&self, world: ffi::b3WorldId) {
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        unsafe {
-            ffi::boxddd_provider_install_default_pre_solve(world);
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         unsafe {
             ffi::b3World_SetCustomFilterCallback(
                 world,
@@ -174,11 +166,6 @@ impl WorldCallbacks {
     }
 
     pub(crate) fn clear_raw_callbacks(&mut self, world: ffi::b3WorldId) -> RetiredWorldCallbacks {
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = world;
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             unsafe {
                 ffi::b3World_SetCustomFilterCallback(world, None, std::ptr::null_mut());
@@ -304,19 +291,11 @@ impl World {
     /// the FFI boundary and reported by [`World::step`] as
     /// [`Error::CallbackPanicked`].
     ///
-    /// On Emscripten provider builds, custom Rust callbacks return
-    /// [`Error::UnsupportedOnWasm`].
     pub fn set_custom_filter<F>(&mut self, callback: F) -> Result<()>
     where
         F: Fn(ShapeId, ShapeId) -> bool + Send + Sync + 'static,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = callback;
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let callback: Arc<CustomFilterFn> = Arc::new(callback);
             let pending = PendingCallback::new(callback)?;
@@ -357,19 +336,11 @@ impl World {
     /// the FFI boundary and reported by [`World::step`] as
     /// [`Error::CallbackPanicked`].
     ///
-    /// On Emscripten provider builds, custom Rust callbacks return
-    /// [`Error::UnsupportedOnWasm`].
     pub fn set_pre_solve<F>(&mut self, callback: F) -> Result<()>
     where
         F: Fn(ShapeId, ShapeId, Pos, Vec3) -> bool + Send + Sync + 'static,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = callback;
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let callback: Arc<PreSolveFn> = Arc::new(callback);
             let pending = PendingCallback::new(callback)?;
@@ -401,19 +372,11 @@ impl World {
     /// [`World::step`] as [`Error::CallbackPanicked`]. A non-finite result falls
     /// back to Box3D's default mix.
     ///
-    /// On Emscripten provider builds, custom Rust callbacks return
-    /// [`Error::UnsupportedOnWasm`].
     pub fn set_friction_callback<F>(&mut self, callback: F) -> Result<()>
     where
         F: Fn(MaterialMixInput, MaterialMixInput) -> f32 + Send + Sync + 'static,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = callback;
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let callback: Arc<MaterialMixFn> = Arc::new(callback);
             let pending = PendingCallback::new(callback)?;
@@ -464,19 +427,11 @@ impl World {
     /// [`World::step`] as [`Error::CallbackPanicked`]. A non-finite result falls
     /// back to Box3D's default mix.
     ///
-    /// On Emscripten provider builds, custom Rust callbacks return
-    /// [`Error::UnsupportedOnWasm`].
     pub fn set_restitution_callback<F>(&mut self, callback: F) -> Result<()>
     where
         F: Fn(MaterialMixInput, MaterialMixInput) -> f32 + Send + Sync + 'static,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = callback;
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let callback: Arc<MaterialMixFn> = Arc::new(callback);
             let pending = PendingCallback::new(callback)?;
