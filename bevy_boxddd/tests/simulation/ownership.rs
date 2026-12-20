@@ -268,6 +268,43 @@ fn observers_ignore_declaration_and_handle_removals_while_context_is_absent() {
 }
 
 #[test]
+fn restoring_context_rebuilds_collider_when_optional_material_was_removed_offline() {
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            PhysicsMaterial {
+                friction: 0.9,
+                ..Default::default()
+            },
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let original = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    assert_eq!(physics_world(&app).shape_friction(original), Ok(0.9));
+
+    let context = app
+        .world_mut()
+        .remove_non_send::<BoxdddPhysicsContext>()
+        .unwrap();
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<PhysicsMaterial>();
+    app.insert_non_send(context);
+    app.update();
+
+    let rebuilt = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    assert_ne!(rebuilt, original);
+    assert_eq!(physics_world(&app).contains_shape(original), Ok(false));
+    assert_eq!(
+        physics_world(&app).shape_friction(rebuilt),
+        Ok(PhysicsMaterial::default().friction)
+    );
+}
+
+#[test]
 fn restoring_context_reconnects_survivors_and_retires_offline_despawns() {
     let (mut app, body, shape, joint) = scene();
     let doomed = app

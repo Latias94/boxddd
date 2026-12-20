@@ -1,6 +1,6 @@
 //! Capture IDs while components are still readable, even across paused fixed ticks.
 use super::*;
-use bevy_ecs::prelude::{Discard, On, Or, Remove};
+use bevy_ecs::prelude::{DetectChanges, Discard, Local, On, Or, Remove};
 use bevy_ecs::query::QueryItem;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -221,11 +221,19 @@ pub(crate) struct Declarations<'w, 's> {
 pub(crate) fn reconcile_stale_handles(
     mut commands: Commands,
     mut context: NonSendMut<BoxdddPhysicsContext>,
+    mut last_context_id: Local<u64>,
     bodies: Query<(Entity, &BoxdddBody), Allow<Disabled>>,
     shapes: Query<(Entity, &BoxdddShape), Allow<Disabled>>,
     joints: Query<(Entity, &BoxdddJoint), Allow<Disabled>>,
     declarations: Declarations,
 ) {
+    // Re-inserting or swapping a context can miss observer removals of optional
+    // components while absent; request a one-shot full descriptor resync.
+    if context.is_added() || *last_context_id != context.context_id {
+        *last_context_id = context.context_id;
+        context.needs_shape_resync = true;
+        context.needs_joint_resync = true;
+    }
     for (entity, handle) in &bodies {
         let id = handle.id();
         if !context.registry.owns_body(entity, id) {
@@ -417,14 +425,24 @@ pub(crate) fn cleanup_removed_colliders(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     shapes: ChangedShapes,
+    all_shapes: Query<(Entity, &BoxdddShape, ShapeDeclaration), Allow<Disabled>>,
     current: Query<ShapeDeclaration, Allow<Disabled>>,
 ) {
+    let resync_all = std::mem::take(&mut context.needs_shape_resync);
     let Some((world, registry, pending)) = context.runtime_parts_mut() else {
         return;
     };
-    for (entity, shape, declaration) in &shapes {
-        if !shape_matches(registry, entity, shape.id(), declaration) {
-            pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
+    if resync_all {
+        for (entity, shape, declaration) in &all_shapes {
+            if !shape_matches(registry, entity, shape.id(), declaration) {
+                pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
+            }
+        }
+    } else {
+        for (entity, shape, declaration) in &shapes {
+            if !shape_matches(registry, entity, shape.id(), declaration) {
+                pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
+            }
         }
     }
     pending.shapes.retain(|entity, id, reason| {
@@ -489,14 +507,24 @@ pub(crate) fn cleanup_removed_joints(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     joints: ChangedJoints,
+    all_joints: Query<(Entity, &BoxdddJoint, JointDeclaration), Allow<Disabled>>,
     current: Query<JointDeclaration, Allow<Disabled>>,
 ) {
+    let resync_all = std::mem::take(&mut context.needs_joint_resync);
     let Some((world, registry, pending)) = context.runtime_parts_mut() else {
         return;
     };
-    for (entity, joint, declaration) in &joints {
-        if !joint_matches(registry, joint.id(), declaration) {
-            pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
+    if resync_all {
+        for (entity, joint, declaration) in &all_joints {
+            if !joint_matches(registry, joint.id(), declaration) {
+                pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
+            }
+        }
+    } else {
+        for (entity, joint, declaration) in &joints {
+            if !joint_matches(registry, joint.id(), declaration) {
+                pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
+            }
         }
     }
     pending.joints.retain(|entity, id, reason| {

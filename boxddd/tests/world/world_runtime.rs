@@ -1043,10 +1043,13 @@ fn double_precision_bullet_proxy_span_overflow_is_clamped_before_tree_update() -
             world.step(1.0, 1)?.into_result()?;
         }
         assert!(world.body_transform(body)?.is_valid());
+        assert_eq!(world.body_position(body)?, Pos::new(4.0, 0.0, 0.0));
+        assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
         let aabb = world.shape_aabb(shape)?;
         assert!(aabb.is_valid());
-        assert!((aabb.upper_bound.x - aabb.lower_bound.x).is_finite());
-        assert!(world.body_linear_velocity(body)?.is_valid());
+        let span = aabb.upper_bound.x - aabb.lower_bound.x;
+        let huge = boxddd_sys::native_abi().huge(f.config().length_units_per_meter);
+        assert!(span.is_finite() && span < huge, "span={span}, huge={huge}");
     }
     Ok(())
 }
@@ -1079,12 +1082,17 @@ fn extreme_motor_joint_spring_frequencies_remain_finite_through_relaxation() -> 
         assert!(world.body_linear_velocity(body)?.is_valid());
         assert!(world.body_angular_velocity(body)?.is_valid());
         assert!(world.body_transform(body)?.is_valid());
+        assert!(world.joint_constraint_force(joint)?.is_valid());
+        assert!(world.joint_constraint_torque(joint)?.is_valid());
     }
+    assert!(world.body_linear_velocity(body)?.y < 0.0);
     world.set_motor_joint_angular_hertz(joint, f32::MAX)?;
     world.set_motor_joint_linear_hertz(joint, f32::MAX)?;
     world.step(1. / 60., 1)?.into_result()?;
     assert!(world.body_linear_velocity(body)?.is_valid());
     assert!(world.body_angular_velocity(body)?.is_valid());
+    assert!(world.joint_constraint_force(joint)?.is_valid());
+    assert!(world.joint_constraint_torque(joint)?.is_valid());
     Ok(())
 }
 
@@ -1132,6 +1140,296 @@ fn fast_rotation_large_angle_delta_preserves_rotated_orientation() -> boxddd::Re
     assert!(
         (q.v.y.abs() - 1.0).abs() < 1e-4,
         "unexpected orientation: {q:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn prismatic_spring_with_f32_max_target_keeps_velocities_finite() -> boxddd::Result<()> {
+    use boxddd::PrismaticJointDef;
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let a = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    let b = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    for body in [a, b] {
+        world.create_sphere_shape(
+            body,
+            &f.shape_def_builder().density(1.).build(),
+            &Sphere::new(Vec3::ZERO, 1.),
+        )?;
+    }
+    let joint = world.create_joint(
+        PrismaticJointDef::new(a, b)
+            .spring(true, 10.0, 0.0)
+            .target_translation(f32::MAX),
+    )?;
+    world.step(1. / 60., 4)?.into_result()?;
+    for body in [a, b] {
+        assert!(world.body_linear_velocity(body)?.is_valid());
+        assert!(world.body_angular_velocity(body)?.is_valid());
+        assert!(world.body_transform(body)?.is_valid());
+    }
+    assert!(world.joint_constraint_force(joint)?.is_valid());
+    Ok(())
+}
+
+#[test]
+fn motor_joint_extreme_dt_and_hertz_keeps_cached_impulse_finite() -> boxddd::Result<()> {
+    use boxddd::{MotorJointDef, Quat, Transform};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let a = world.create_body(f.body_def())?;
+    let b = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    world.set_body_mass_data(b, unit_mass(Vec3::ZERO))?;
+    let dt = 2.0_f32.powi(-124);
+    let hertz = 2.0_f32.powi(124);
+    let joint = world.create_joint(
+        MotorJointDef::new(a, b)
+            .local_frame_a(Transform::new(Vec3::new(32.0, 0.0, 0.0), Quat::IDENTITY))
+            .linear_spring(hertz, 0.0, 1.0),
+    )?;
+    world.step(dt, 1)?.into_result()?;
+    assert!(world.body_linear_velocity(b)?.is_valid());
+    let force = world.joint_constraint_force(joint)?;
+    assert!(force.is_valid(), "force={force:?}");
+    assert!((force.x - 1.0).abs() < 1e-4, "force={force:?}");
+    Ok(())
+}
+
+#[test]
+fn ccd_timeloss_gravity_compensation_stays_finite_and_capped() -> boxddd::Result<()> {
+    use boxddd::Pos;
+    let f = foundation();
+    let mut world = f.create_world(
+        f.world_def_builder()
+            .gravity([4.0, 0.0, 0.0])
+            .maximum_linear_speed(8.0)
+            .build(),
+    )?;
+    let wall = world.create_body(
+        f.body_def_builder()
+            .position(Pos::new(6.0, 0.0, 0.0))
+            .build(),
+    )?;
+    world.create_sphere_shape(wall, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.0))?;
+    let ball = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .gravity_scale(f32::MAX)
+            .linear_damping(0.0)
+            .build(),
+    )?;
+    world.create_sphere_shape(
+        ball,
+        &f.shape_def_builder().density(1.0).build(),
+        &Sphere::new(Vec3::ZERO, 1.0),
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let v = world.body_linear_velocity(ball)?;
+    assert!(v.is_valid(), "v={v:?}");
+    assert!(v.x.abs() <= 8.0 + 1e-4, "v={v:?}");
+    Ok(())
+}
+
+#[test]
+fn ccd_no_hit_long_sweep_keeps_world_space_shape_aabb_covering_sphere() -> boxddd::Result<()> {
+    use boxddd::{Aabb, Pos, QueryFilter};
+    let speed = 2.0_f32.powi(26);
+    let f = foundation();
+    let mut world = f.create_world(
+        f.world_def_builder()
+            .gravity(Vec3::ZERO)
+            .maximum_linear_speed(speed)
+            .build(),
+    )?;
+    let ball = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .position(Pos::from(Vec3::new(-speed, 0.0, 0.0)))
+            .linear_velocity([speed, 0.0, 0.0])
+            .linear_damping(0.0)
+            .build(),
+    )?;
+    let shape = world.create_sphere_shape(
+        ball,
+        &f.shape_def_builder().density(1.0).build(),
+        &Sphere::new(Vec3::ZERO, 1.0),
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let aabb = world.shape_aabb(shape)?;
+    assert!(
+        aabb.lower_bound.x <= -1.0 && aabb.upper_bound.x >= 1.0,
+        "aabb={aabb:?}"
+    );
+    let query = Aabb {
+        lower_bound: Vec3::new(0.45, -0.05, -0.05),
+        upper_bound: Vec3::new(0.55, 0.05, 0.05),
+    };
+    let hits = world.overlap_aabb(query, QueryFilter::default())?;
+    assert!(
+        hits.iter().any(|hit| hit.shape_id == shape),
+        "expected sphere hit near x=0.5, aabb={aabb:?}, hits={hits:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bullet_ccd_toi_rollback_synchronizes_world_inverse_inertia() -> boxddd::Result<()> {
+    use boxddd::{MassData, Matrix3, Pos};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let wall = world.create_body(
+        f.body_def_builder()
+            .position(Pos::new(6.0, 0.0, 0.0))
+            .build(),
+    )?;
+    world.create_sphere_shape(wall, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.0))?;
+    let bullet = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .bullet(true)
+            .linear_velocity([8.0, 0.0, 0.0])
+            .angular_velocity([0.0, 0.0, 0.5])
+            .linear_damping(0.0)
+            .angular_damping(0.0)
+            .build(),
+    )?;
+    world.create_sphere_shape(
+        bullet,
+        &f.shape_def_builder().density(1.0).build(),
+        &Sphere::new(Vec3::ZERO, 1.0),
+    )?;
+    world.set_body_mass_data(
+        bullet,
+        MassData {
+            mass: 1.0,
+            center: Vec3::ZERO,
+            inertia: Matrix3 {
+                cx: Vec3::new(1.0, 0.0, 0.0),
+                cy: Vec3::new(0.0, 2.0, 0.0),
+                cz: Vec3::new(0.0, 0.0, 2.0),
+            },
+        },
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let q = world.body_rotation(bullet)?;
+    let inv = world.body_world_inverse_rotational_inertia(bullet)?;
+    let r00 = 1.0 - 2.0 * (q.v.y * q.v.y + q.v.z * q.v.z);
+    let r01 = 2.0 * (q.v.x * q.v.y - q.v.z * q.s);
+    let r02 = 2.0 * (q.v.x * q.v.z + q.v.y * q.s);
+    let expected_xx = r00 * r00 * 1.0 + r01 * r01 * 0.5 + r02 * r02 * 0.5;
+    assert!(
+        (inv.cx.x - expected_xx).abs() < 1e-4,
+        "inv.cx.x={} expected={} q={q:?}",
+        inv.cx.x,
+        expected_xx
+    );
+    Ok(())
+}
+
+#[test]
+fn instant_linear_impulses_use_overflow_and_underflow_safe_speed_clamp() -> boxddd::Result<()> {
+    for (impulse, limit) in [(1e-24_f32, 1e-30_f32), (1e-18_f32, 2e-19_f32)] {
+        let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+        world.set_body_mass_data(body, unit_mass(Vec3::ZERO))?;
+        world.set_maximum_linear_speed(limit)?;
+        world.apply_linear_impulse_to_center(body, [impulse, 0.0, 0.0], true)?;
+        let v = world.body_linear_velocity(body)?;
+        assert!(
+            (v.x - limit).abs() <= limit * 1e-5,
+            "impulse={impulse}, limit={limit}, v={v:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mesh_sensor_ccd_does_not_report_false_touch_outside_triangle() -> boxddd::Result<()> {
+    use boxddd::{MeshData, MeshDataOptions, Pos};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let mesh = MeshData::from_triangles(
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        ],
+        [0, 1, 2],
+        None,
+        MeshDataOptions::default(),
+    )?;
+    let sensor_body = world.create_body(f.body_def())?;
+    world.create_mesh_shape(
+        sensor_body,
+        &f.shape_def_builder().sensor(true).build(),
+        mesh,
+        [1.0; 3],
+    )?;
+    let ball = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .position(Pos::new(9.0, 9.0, -5.0))
+            .linear_velocity([0.0, 0.0, 10.0])
+            .linear_damping(0.0)
+            .build(),
+    )?;
+    world.create_sphere_shape(
+        ball,
+        &f.shape_def_builder()
+            .density(1.0)
+            .enable_sensor_events(true)
+            .build(),
+        &Sphere::new(Vec3::ZERO, 0.25),
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let mut begins = 0;
+    world.with_sensor_events_view(|begin, _| {
+        begins = begin.count();
+    })?;
+    assert_eq!(
+        begins, 0,
+        "miss outside triangle must not trigger sensor begin"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn double_precision_ccd_toi_rejects_unrepresentable_midpoint_proxy_atomically() -> boxddd::Result<()>
+{
+    use boxddd::Pos;
+    let h = 2.0_f64.powi(52) + 2.0_f64.powi(30);
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let wall = world.create_body(
+        f.body_def_builder()
+            .position(Pos::new(h + 2.0, 1.5, 0.0))
+            .build(),
+    )?;
+    world.create_sphere_shape(wall, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.5))?;
+    let ball = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .position(Pos::new(h - 4.0, -3.0, 0.0))
+            .linear_velocity([8.0, 6.0, 0.0])
+            .linear_damping(0.0)
+            .build(),
+    )?;
+    let shape = world.create_sphere_shape(
+        ball,
+        &f.shape_def_builder().density(1.0).build(),
+        &Sphere::new(Vec3::ZERO, 1.0),
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let pos = world.body_position(ball)?;
+    let aabb = world.shape_aabb(shape)?;
+    assert!(aabb.is_valid());
+    let span = aabb.upper_bound.x - aabb.lower_bound.x;
+    let huge = boxddd_sys::native_abi().huge(f.config().length_units_per_meter);
+    assert!(span.is_finite() && span < huge, "span={span}, huge={huge}");
+    assert!(
+        f64::from(aabb.lower_bound.y) <= pos.y && pos.y <= f64::from(aabb.upper_bound.y),
+        "body pose {pos:?} diverged from shape AABB {aabb:?}"
     );
     Ok(())
 }

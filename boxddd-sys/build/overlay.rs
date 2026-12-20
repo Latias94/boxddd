@@ -5,10 +5,13 @@ pub type PrepareOverlay = fn(&Path, &str) -> String;
 /// Single source of truth for all Box3D C overlays, shared by `build.rs` and `tests/overlay.rs`.
 pub const OVERLAYS: &[(&str, PrepareOverlay)] = &[
     ("body.c", prepare_body_c),
+    ("distance.c", prepare_distance_c),
     ("height_field.c", prepare_height_field_c),
     ("hull.c", prepare_hull_c),
     ("joint.c", prepare_joint_c),
     ("mesh.c", prepare_mesh_c),
+    ("motor_joint.c", prepare_motor_joint_c),
+    ("prismatic_joint.c", prepare_prismatic_joint_c),
     ("recording.c", prepare_recording_c),
     ("replay.c", prepare_replay_c),
     ("sensor.c", prepare_sensor_c),
@@ -125,8 +128,9 @@ pub fn prepare_hull_c(original: &Path, source: &str) -> String {
     .unwrap()
 }
 
-/// Compute constraint spring softness in double precision so extreme finite frequencies
-/// approach the rigid limit (biasRate = 1/h, massScale = 1, impulseScale = 0) without NaN.
+/// Widen `b3SolverBlock.count` beyond 16 bits, provide a shared overflow/underflow-safe
+/// `b3ClampSpeedSafe` helper across solver/body/joints, and compute `b3MakeSoft` in double
+/// precision so extreme finite spring frequencies approach the rigid limit without NaN.
 pub fn prepare_solver_h(original: &Path, source: &str) -> String {
     patch_c_source(
         original,
@@ -136,6 +140,24 @@ pub fn prepare_solver_h(original: &Path, source: &str) -> String {
             (
                 "#include <stdint.h>",
                 "#include <float.h>\n#include <math.h>\n#include <stdint.h>",
+            ),
+            (
+                r#"typedef struct b3SolverBlock
+{
+	int startIndex;
+	uint16_t count;
+	// b3SolverBlockType
+	uint8_t blockType;
+	uint8_t colorIndex;
+} b3SolverBlock;"#,
+                r#"typedef struct b3SolverBlock
+{
+	int startIndex;
+	int count;
+	// b3SolverBlockType
+	uint8_t blockType;
+	uint8_t colorIndex;
+} b3SolverBlock;"#,
             ),
             (
                 r#"static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
@@ -181,49 +203,7 @@ pub fn prepare_solver_h(original: &Path, source: &str) -> String {
 		.impulseScale = a3,
 	};
 }"#,
-                r#"static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
-{
-	if ( !( hertz > 0.0f ) || !( h > 0.0f ) || !isfinite( hertz ) || !isfinite( zeta ) || !isfinite( h ) )
-	{
-		return B3_LITERAL( b3Softness ){
-			.biasRate = 0.0f,
-			.massScale = 0.0f,
-			.impulseScale = 0.0f,
-		};
-	}
-
-	double hd = (double)h;
-	double zd = zeta > 0.0f ? (double)zeta : 0.0;
-	double omega = 2.0 * (double)B3_PI * (double)hertz;
-	double hw = hd * omega;
-	double a1 = 2.0 * zd + hw;
-	double a2 = hw * a1;
-	double bias = omega / a1;
-	double a3 = 1.0 / ( 1.0 + a2 );
-	double massScale = a2 * a3;
-	if ( !isfinite( bias ) || bias > (double)FLT_MAX )
-	{
-		bias = (double)FLT_MAX;
-	}
-
-	return ( b3Softness ){
-		.biasRate = (float)bias,
-		.massScale = (float)massScale,
-		.impulseScale = (float)a3,
-	};
-}"#,
-            ),
-        ],
-    )
-    .unwrap()
-}
-
-/// Guard optional pre-solve callbacks in CCD and make speed clamping, rotation integration,
-/// gyroscopic torque, and broadphase proxy commits overflow-safe across f32/f64 precision.
-pub fn prepare_solver_c(original: &Path, source: &str) -> String {
-    const SAFE_CLAMP: &str = r#"#include <math.h>
-
-static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
+                r#"static inline b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 {
 	if ( !( maxSpeed > 0.0f ) )
 	{
@@ -265,6 +245,48 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 	double scale = (double)safeLimit * invLen;
 	return (b3Vec3){ (float)( (double)dir.x * scale ), (float)( (double)dir.y * scale ), (float)( (double)dir.z * scale ) };
 }
+
+static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
+{
+	if ( !( hertz > 0.0f ) || !( h > 0.0f ) || !isfinite( hertz ) || !isfinite( zeta ) || !isfinite( h ) )
+	{
+		return B3_LITERAL( b3Softness ){
+			.biasRate = 0.0f,
+			.massScale = 0.0f,
+			.impulseScale = 0.0f,
+		};
+	}
+
+	double hd = (double)h;
+	double zd = zeta > 0.0f ? (double)zeta : 0.0;
+	double omega = 2.0 * (double)B3_PI * (double)hertz;
+	double hw = hd * omega;
+	double a1 = 2.0 * zd + hw;
+	double a2 = hw * a1;
+	double bias = omega / a1;
+	double a3 = 1.0 / ( 1.0 + a2 );
+	double massScale = a2 * a3;
+	if ( !isfinite( bias ) || bias > (double)FLT_MAX )
+	{
+		bias = (double)FLT_MAX;
+	}
+
+	return ( b3Softness ){
+		.biasRate = (float)bias,
+		.massScale = (float)massScale,
+		.impulseScale = (float)a3,
+	};
+}"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Guard optional pre-solve callbacks, sensor TOI hit states, CCD world AABB / TOI atomic
+/// pose+inertia+velocity commits, large-world block counts, and rotation/proxy overflow safety.
+pub fn prepare_solver_c(original: &Path, source: &str) -> String {
+    const SAFE_SOLVER_HELPERS: &str = r#"#include <math.h>
 
 static b3Quat b3IntegrateRotationSafe( b3Quat q1, b3Vec3 deltaRotation )
 {
@@ -334,7 +356,7 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
         &[
             (
                 "#include <stddef.h>",
-                &format!("#include <stddef.h>\n{SAFE_CLAMP}"),
+                &format!("#include <stddef.h>\n{SAFE_SOLVER_HELPERS}"),
             ),
             (
                 r#"		b3Vec3 linearVelocityDelta = b3Blend2( h * sim->invMass, sim->force, h * gravityScale, gravity );
@@ -450,21 +472,61 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
 		state->deltaRotation = b3IntegrateRotationSafe( state->deltaRotation, angleDelta );"#,
             ),
             (
+                "if ( output.fraction <= continuousContext->fraction && continuousContext->sensorCount < B2_MAX_CONTINUOUS_SENSOR_HITS )",
+                "if ( ( output.state == b3_toiStateHit || output.state == b3_toiStateOverlapped ) && output.fraction <= continuousContext->fraction && continuousContext->sensorCount < B2_MAX_CONTINUOUS_SENSOR_HITS )",
+            ),
+            (
                 "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
                 "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
             ),
             (
                 r#"		// xf2 is relative to the base, so translate the box back to world space, rounding outward
 		b3AABB box2 = b3OffsetAABB( b3ComputeShapeAABB( fastShape, xf2 ), base );"#,
-                r#"		// xf2 is relative to the base, so translate the box back to world space, rounding outward
-		b3AABB box2 = b3OffsetAABB( b3ComputeShapeAABB( fastShape, xf2 ), base );
-		if ( !b3IsValidProxyAABB( box2 ) || !b3IsValidProxyAABB( b3AABB_Inflate( box2, fastShape->aabbMargin ) ) )
-		{
-			box2 = b3ComputeFatShapeAABB( fastShape, fastBodySim->transform, B3_SPECULATIVE_DISTANCE );
-		}"#,
+                r#"		// Evaluate the endpoint in world space directly so huge relative sweeps never shrink the bounds
+		b3AABB box2 = b3ComputeFatShapeAABB( fastShape, fastBodySim->transform, B3_SPECULATIVE_DISTANCE );"#,
             ),
             (
-                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+                r#"	if ( context.fraction < 1.0f )
+	{
+		// Handle time of impact event. The sweep is relative to the base, so re-add the base
+		// to return the advanced pose to world space.
+		b3Quat q = b3NLerp( sweep.q1, sweep.q2, context.fraction );
+		b3Vec3 c = b3Lerp( sweep.c1, sweep.c2, context.fraction );
+		b3Vec3 origin = b3Sub( c, b3RotateVector( q, sweep.localCenter ) );
+
+		// Advance body
+		b3WorldTransform transform = { b3OffsetPos( base, origin ), q };
+		b3Pos center = b3OffsetPos( base, c );
+		fastBodySim->transform = transform;
+		fastBodySim->center = center;
+		fastBodySim->rotation0 = q;
+		fastBodySim->center0 = center;
+		fastBodySim->flags |= b3_hadTimeOfImpact;
+
+		// Timeloss means there is a lost gravity contribution. Other forces and torques are ignored for now.
+		b3BodyState* fastBodyState = b3Array_Get( awakeSet->bodyStates, bodySimIndex );
+		b3Vec3 v = fastBodyState->linearVelocity;
+		float timeLoss = ( 1.0f - context.fraction ) * dt;
+		b3Vec3 dv = b3MulSV( -timeLoss * fastBodySim->gravityScale, world->gravity );
+		fastBodyState->linearVelocity = b3Add( v, dv );
+
+		// The move event was written before CCD, so correct it with the impact pose
+		b3BodyMoveEvent* event = b3Array_Get( world->bodyMoveEvents, bodySimIndex );
+		event->transform = fastBodySim->transform;
+
+		// Prepare AABBs for broad-phase.
+		// Even though a body is fast, it may not move much. So the AABB may not need enlargement.
+
+		shapeId = fastBody->headShapeId;
+		while ( shapeId != B3_NULL_INDEX )
+		{
+			b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+
+			// Must recompute aabb at the interpolated transform
+			b3AABB aabb = b3ComputeFatShapeAABB( shape, transform, speculativeScalar );
+			shape->aabb = aabb;
+
+			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
 			if ( b3AABB_Contains( *shapeFatAABB, aabb ) == false )
 			{
 				*shapeFatAABB = b3AABB_Inflate( aabb, shape->aabbMargin );
@@ -479,24 +541,82 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
 				{
 					fastBodySim->flags |= b3_enlargeBulletBounds;
 				}
-			}"#,
-                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
-			b3AABB candidateFat = b3AABB_Inflate( aabb, shape->aabbMargin );
-			if ( b3IsValidProxyAABB( candidateFat ) && b3AABB_Contains( *shapeFatAABB, aabb ) == false )
-			{
-				*shapeFatAABB = candidateFat;
+			}
 
-				// Regular bodies mark the hierarchy as moved using atomic operations.
-				// Bullets are handled separately at a later stage.
-				if ( isBullet == false )
+			shapeId = shape->nextShapeId;
+		}
+	}
+	else"#,
+                r#"	bool committedToi = false;
+	if ( context.fraction < 1.0f )
+	{
+		// Handle time of impact event. Validate all shape proxies before committing pose/events.
+		b3Quat q = b3NLerp( sweep.q1, sweep.q2, context.fraction );
+		b3Vec3 c = b3Lerp( sweep.c1, sweep.c2, context.fraction );
+		b3Vec3 origin = b3Sub( c, b3RotateVector( q, sweep.localCenter ) );
+		b3WorldTransform transform = { b3OffsetPos( base, origin ), q };
+		b3Pos center = b3OffsetPos( base, c );
+
+		if ( b3BodyPoseHasValidProxies( world, fastBody, transform, center, speculativeScalar ) )
+		{
+			committedToi = true;
+			fastBodySim->transform = transform;
+			fastBodySim->center = center;
+			fastBodySim->rotation0 = q;
+			fastBodySim->center0 = center;
+			fastBodySim->flags |= b3_hadTimeOfImpact;
+
+			// Sync world inverse inertia for the rolled-back orientation (critical for delayed bullets)
+			b3Matrix3 rotationMatrix = b3MakeMatrixFromQuat( q );
+			fastBodySim->invInertiaWorld = b3MulMM( b3MulMM( rotationMatrix, fastBodySim->invInertiaLocal ), b3Transpose( rotationMatrix ) );
+
+			// Timeloss gravity compensation in double precision + speed limit guard
+			b3BodyState* fastBodyState = b3Array_Get( awakeSet->bodyStates, bodySimIndex );
+			b3Vec3 v = fastBodyState->linearVelocity;
+			double scale = -(double)( ( 1.0f - context.fraction ) * dt ) * (double)fastBodySim->gravityScale;
+			double vx = (double)v.x + scale * (double)world->gravity.x;
+			double vy = (double)v.y + scale * (double)world->gravity.y;
+			double vz = (double)v.z + scale * (double)world->gravity.z;
+			b3Vec3 nextV = { (float)vx, (float)vy, (float)vz };
+			bool speedCapped = false;
+			nextV = b3ClampSpeedSafe( nextV, world->maxLinearSpeed, &speedCapped );
+			fastBodyState->linearVelocity = nextV;
+			if ( speedCapped )
+			{
+				fastBodyState->flags |= b3_isSpeedCapped;
+			}
+
+			// The move event was written before CCD, so correct it with the impact pose
+			b3BodyMoveEvent* event = b3Array_Get( world->bodyMoveEvents, bodySimIndex );
+			event->transform = fastBodySim->transform;
+
+			shapeId = fastBody->headShapeId;
+			while ( shapeId != B3_NULL_INDEX )
+			{
+				b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+				b3AABB aabb = b3ComputeFatShapeAABB( shape, transform, speculativeScalar );
+				shape->aabb = aabb;
+
+				b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+				b3AABB candidateFat = b3AABB_Inflate( aabb, shape->aabbMargin );
+				if ( b3IsValidProxyAABB( candidateFat ) && b3AABB_Contains( *shapeFatAABB, aabb ) == false )
 				{
-					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+					*shapeFatAABB = candidateFat;
+					if ( isBullet == false )
+					{
+						b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+					}
+					else
+					{
+						fastBodySim->flags |= b3_enlargeBulletBounds;
+					}
 				}
-				else
-				{
-					fastBodySim->flags |= b3_enlargeBulletBounds;
-				}
-			}"#,
+
+				shapeId = shape->nextShapeId;
+			}
+		}
+	}
+	if ( !committedToi )"#,
             ),
             (
                 r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
@@ -650,6 +770,33 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
                 "if ( !poseClamped && body->type == b3_dynamicBody && enableContinuous && maxMotion > safetyFactor * sim->minExtent )",
             ),
             (
+                r#"	// Simulation too big
+	B3_ASSERT( blockSize <= UINT16_MAX );
+
+	for ( int i = 0; i < dim.count; ++i )
+	{
+		blocks[i].block.startIndex = i * blockSize;
+		blocks[i].block.count = (uint16_t)blockSize;
+		blocks[i].block.blockType = blockType;
+		blocks[i].block.colorIndex = colorIndex;
+		b3AtomicStoreInt( &blocks[i].syncIndex, 0 );
+	}
+
+	// The last block may not be full
+	blocks[dim.count - 1].block.count = (uint16_t)( itemCount - ( dim.count - 1 ) * blockSize );"#,
+                r#"	for ( int i = 0; i < dim.count; ++i )
+	{
+		blocks[i].block.startIndex = i * blockSize;
+		blocks[i].block.count = blockSize;
+		blocks[i].block.blockType = blockType;
+		blocks[i].block.colorIndex = colorIndex;
+		b3AtomicStoreInt( &blocks[i].syncIndex, 0 );
+	}
+
+	// The last block may not be full
+	blocks[dim.count - 1].block.count = itemCount - ( dim.count - 1 ) * blockSize;"#,
+            ),
+            (
                 r#"				if ( b3AABB_Contains( treeAABB, shapeFatAABB ) == false )
 				{
 					b3DynamicTree_EnlargeProxy( dynamicTree, proxyId, shapeFatAABB );
@@ -658,6 +805,355 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
 				{
 					b3DynamicTree_EnlargeProxy( dynamicTree, proxyId, shapeFatAABB );
 				}"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Prevent GJK squared-distance overflow / empty-backup asserts and handle f32 TOI root
+/// precision exhaustion cleanly without tripping validation traps.
+pub fn prepare_distance_c(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                "#include \"box3d/constants.h\"",
+                "#include \"box3d/constants.h\"\n#include <float.h>\n#include <math.h>",
+            ),
+            (
+                "float distanceSq = FLT_MAX;",
+                "double distanceSq = DBL_MAX;",
+            ),
+            (
+                r#"		if ( solved == false )
+		{
+			// No progress - reconstruct last simplex
+			B3_ASSERT( backup.count != 0 );
+			simplex = backup;
+			break;
+		}"#,
+                r#"		if ( solved == false )
+		{
+			// No progress - reconstruct last simplex if available
+			if ( backup.count != 0 )
+			{
+				simplex = backup;
+			}
+			break;
+		}"#,
+            ),
+            (
+                "float oldDistanceSq = distanceSq;",
+                "double oldDistanceSq = distanceSq;",
+            ),
+            (
+                r#"		distanceSq = b3Dot( closestPoint, closestPoint );
+
+		if ( distanceSq >= oldDistanceSq )
+		{
+			// No progress - reconstruct last simplex
+			B3_ASSERT( backup.count != 0 );
+			simplex = backup;
+			break;
+		}"#,
+                r#"		distanceSq = (double)closestPoint.x * (double)closestPoint.x +
+			(double)closestPoint.y * (double)closestPoint.y +
+			(double)closestPoint.z * (double)closestPoint.z;
+
+		if ( !( distanceSq < oldDistanceSq ) )
+		{
+			// No progress - reconstruct last simplex if available
+			if ( backup.count != 0 )
+			{
+				simplex = backup;
+			}
+			break;
+		}"#,
+            ),
+            (
+                r#"	normal = b3Normalize( normal );
+	if ( b3IsNormalized( normal ) == false )
+	{
+		// Treat as overlap
+		distanceOutput.distance = 0.0f;
+		distanceOutput.normal = b3Vec3_zero;
+		return distanceOutput;
+	}
+
+	// Results stay in frame A
+	distanceOutput.distance = b3Distance( localPointA, localPointB );
+	distanceOutput.normal = normal;"#,
+                r#"	double nx = (double)normal.x;
+	double ny = (double)normal.y;
+	double nz = (double)normal.z;
+	double nlen = sqrt( nx * nx + ny * ny + nz * nz );
+	if ( !( nlen > 0.0 ) || !isfinite( nlen ) )
+	{
+		// Treat as overlap
+		distanceOutput.distance = 0.0f;
+		distanceOutput.normal = b3Vec3_zero;
+		return distanceOutput;
+	}
+	normal = (b3Vec3){ (float)( nx / nlen ), (float)( ny / nlen ), (float)( nz / nlen ) };
+
+	// Results stay in frame A without f32 squared-distance overflow
+	double dx = (double)localPointB.x - (double)localPointA.x;
+	double dy = (double)localPointB.y - (double)localPointA.y;
+	double dz = (double)localPointB.z - (double)localPointA.z;
+	double dist = sqrt( dx * dx + dy * dy + dz * dz );
+	distanceOutput.distance = dist > (double)FLT_MAX ? FLT_MAX : (float)dist;
+	distanceOutput.normal = normal;"#,
+            ),
+            (
+                r#"			// Check for overlap. This might happen if the root finder runs out of iterations.
+			if ( s1 < target - tolerance )
+			{
+				// Failed!
+				B3_VALIDATE( false );
+				output.state = b3_toiStateFailed;
+				output.fraction = t1;
+				done = true;
+				break;
+			}"#,
+                r#"			// Check for overlap. This might happen if the root finder runs out of iterations.
+			if ( s1 < target - tolerance )
+			{
+				output.state = b3_toiStateFailed;
+				output.fraction = t1;
+				done = true;
+				break;
+			}"#,
+            ),
+            (
+                r#"				if ( rootIterationCount == maxRootIterations )
+				{
+					B3_VALIDATE( false );
+					break;
+				}
+			}
+
+			// Restart the inner loop if we have a failing edge case.
+			if ( rootIterationCount == maxRootIterations - 1 && function.type == b3_separationEdges )
+			{
+				B3_VALIDATE( false );"#,
+                r#"				if ( rootIterationCount == maxRootIterations )
+				{
+					output.state = b3_toiStateFailed;
+					output.fraction = t1;
+					done = true;
+					break;
+				}
+			}
+
+			if ( done )
+			{
+				break;
+			}
+
+			// Restart the inner loop if we have a failing edge case.
+			if ( rootIterationCount == maxRootIterations - 1 && function.type == b3_separationEdges )
+			{"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Prevent extreme motor-joint spring bias or velocity impulse clamping from synthesizing NaN
+/// into cached impulses or body velocities.
+pub fn prepare_motor_joint_c(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                r#"		b3Vec3 bias = b3MulSV( joint->angularSpring.biasRate, c );
+		float massScale = joint->angularSpring.massScale;
+		float impulseScale = joint->angularSpring.impulseScale;
+
+		b3Vec3 cdot = b3Sub( wB, wA );
+
+		float maxImpulse = context->h * joint->maxSpringTorque;
+		b3Vec3 oldImpulse = joint->angularSpringImpulse;
+		b3Vec3 impulse = b3MulSub( b3MulSV( -massScale, b3MulMV( joint->angularMass, b3Add( cdot, bias ) ) ), impulseScale, oldImpulse );
+		joint->angularSpringImpulse = b3Add( oldImpulse, impulse );
+		if ( b3LengthSquared( joint->angularSpringImpulse ) > maxImpulse * maxImpulse )
+		{
+			joint->angularSpringImpulse = b3MulSV( maxImpulse, b3Normalize( joint->angularSpringImpulse ) );
+		}"#,
+                r#"		float massScale = joint->angularSpring.massScale;
+		float impulseScale = joint->angularSpring.impulseScale;
+		b3Vec3 cdot = b3Sub( wB, wA );
+		double rhsX = (double)cdot.x + (double)joint->angularSpring.biasRate * (double)c.x;
+		double rhsY = (double)cdot.y + (double)joint->angularSpring.biasRate * (double)c.y;
+		double rhsZ = (double)cdot.z + (double)joint->angularSpring.biasRate * (double)c.z;
+		double rhsMax = fmax( fabs( rhsX ), fmax( fabs( rhsY ), fabs( rhsZ ) ) );
+		double invScale = rhsMax > 1.0e18 ? ( 1.0e18 / rhsMax ) : 1.0;
+		b3Vec3 scaledRhs = { (float)( rhsX * invScale ), (float)( rhsY * invScale ), (float)( rhsZ * invScale ) };
+		b3Vec3 solved = b3MulMV( joint->angularMass, scaledRhs );
+
+		float maxImpulse = context->h * joint->maxSpringTorque;
+		b3Vec3 oldImpulse = joint->angularSpringImpulse;
+		b3Vec3 impulse = b3Vec3_zero;
+		double nx = (double)oldImpulse.x * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)solved.x / invScale );
+		double ny = (double)oldImpulse.y * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)solved.y / invScale );
+		double nz = (double)oldImpulse.z * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)solved.z / invScale );
+		double nlen = sqrt( nx * nx + ny * ny + nz * nz );
+		if ( isfinite( nlen ) && nlen > (double)maxImpulse && nlen > 0.0 )
+		{
+			double s = (double)maxImpulse / nlen;
+			joint->angularSpringImpulse = (b3Vec3){ (float)( nx * s ), (float)( ny * s ), (float)( nz * s ) };
+		}
+		else if ( isfinite( nx ) && isfinite( ny ) && isfinite( nz ) )
+		{
+			joint->angularSpringImpulse = (b3Vec3){ (float)nx, (float)ny, (float)nz };
+		}
+		else
+		{
+			bool capped = false;
+			joint->angularSpringImpulse = b3ClampSpeedSafe( (b3Vec3){ (float)nx, (float)ny, (float)nz }, maxImpulse, &capped );
+		}"#,
+            ),
+            (
+                r#"		if ( b3LengthSquared( joint->angularVelocityImpulse ) > maxImpulse * maxImpulse )
+		{
+			joint->angularVelocityImpulse = b3MulSV( maxImpulse, b3Normalize( joint->angularVelocityImpulse ) );
+		}"#,
+                r#"		{
+			bool capped = false;
+			joint->angularVelocityImpulse = b3ClampSpeedSafe( joint->angularVelocityImpulse, maxImpulse, &capped );
+		}"#,
+            ),
+            (
+                r#"		b3Vec3 bias = b3MulSV( joint->linearSpring.biasRate, c );
+		float massScale = joint->linearSpring.massScale;
+		float impulseScale = joint->linearSpring.impulseScale;
+
+		b3Vec3 cdot = b3Sub( b3Add( vB, b3Cross( wB, rB ) ), b3Add( vA, b3Cross( wA, rA ) ) );
+
+		b3Vec3 b = b3SolvePointConstraint( mA, mB, base->invIA, base->invIB, rA, rB, b3Add( cdot, bias ) );
+
+		b3Vec3 oldImpulse = joint->linearSpringImpulse;
+		b3Vec3 impulse = b3MulSub( b3MulSV( -massScale, b ), impulseScale, oldImpulse );
+		float maxImpulse = context->h * joint->maxSpringForce;
+		joint->linearSpringImpulse = b3Add( joint->linearSpringImpulse, impulse );
+
+		if ( b3LengthSquared( joint->linearSpringImpulse ) > maxImpulse * maxImpulse )
+		{
+			joint->linearSpringImpulse = b3MulSV( maxImpulse, b3Normalize( joint->linearSpringImpulse ) );
+		}"#,
+                r#"		float massScale = joint->linearSpring.massScale;
+		float impulseScale = joint->linearSpring.impulseScale;
+		b3Vec3 cdot = b3Sub( b3Add( vB, b3Cross( wB, rB ) ), b3Add( vA, b3Cross( wA, rA ) ) );
+		double rhsX = (double)cdot.x + (double)joint->linearSpring.biasRate * (double)c.x;
+		double rhsY = (double)cdot.y + (double)joint->linearSpring.biasRate * (double)c.y;
+		double rhsZ = (double)cdot.z + (double)joint->linearSpring.biasRate * (double)c.z;
+		double rhsMax = fmax( fabs( rhsX ), fmax( fabs( rhsY ), fabs( rhsZ ) ) );
+		double invScale = rhsMax > 1.0e18 ? ( 1.0e18 / rhsMax ) : 1.0;
+		b3Vec3 scaledRhs = { (float)( rhsX * invScale ), (float)( rhsY * invScale ), (float)( rhsZ * invScale ) };
+		b3Vec3 b = b3SolvePointConstraint( mA, mB, base->invIA, base->invIB, rA, rB, scaledRhs );
+
+		b3Vec3 oldImpulse = joint->linearSpringImpulse;
+		b3Vec3 impulse = b3Vec3_zero;
+		float maxImpulse = context->h * joint->maxSpringForce;
+		double nx = (double)oldImpulse.x * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)b.x / invScale );
+		double ny = (double)oldImpulse.y * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)b.y / invScale );
+		double nz = (double)oldImpulse.z * ( 1.0 - (double)impulseScale ) - (double)massScale * ( (double)b.z / invScale );
+		double nlen = sqrt( nx * nx + ny * ny + nz * nz );
+		if ( isfinite( nlen ) && nlen > (double)maxImpulse && nlen > 0.0 )
+		{
+			double s = (double)maxImpulse / nlen;
+			joint->linearSpringImpulse = (b3Vec3){ (float)( nx * s ), (float)( ny * s ), (float)( nz * s ) };
+		}
+		else if ( isfinite( nx ) && isfinite( ny ) && isfinite( nz ) )
+		{
+			joint->linearSpringImpulse = (b3Vec3){ (float)nx, (float)ny, (float)nz };
+		}
+		else
+		{
+			bool capped = false;
+			joint->linearSpringImpulse = b3ClampSpeedSafe( (b3Vec3){ (float)nx, (float)ny, (float)nz }, maxImpulse, &capped );
+		}"#,
+            ),
+            (
+                r#"		if ( b3LengthSquared( joint->linearVelocityImpulse ) > maxImpulse * maxImpulse )
+		{
+			joint->linearVelocityImpulse = b3MulSV( maxImpulse, b3Normalize( joint->linearVelocityImpulse ) );
+		}"#,
+                r#"		{
+			bool capped = false;
+			joint->linearVelocityImpulse = b3ClampSpeedSafe( joint->linearVelocityImpulse, maxImpulse, &capped );
+		}"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Prevent extreme prismatic-joint spring target translations from overflowing bias/impulse
+/// calculations into non-finite body velocities mid-solve.
+pub fn prepare_prismatic_joint_c(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                r#"		// Get the substep relative rotation
+		float c = jointTranslation - targetTranslation;
+
+		float bias = joint->springSoftness.biasRate * c;
+		float massScale = joint->springSoftness.massScale;
+		float impulseScale = joint->springSoftness.impulseScale;
+
+		b3Vec3 vRel = b3Sub( b3Sub( b3Add( vB, b3Cross( wB, rB ) ), vA ), b3Cross( wA, b3Add( rA, d ) ) );
+		float cdot = b3Dot( vRel, jointAxis );
+		float deltaImpulse = -massScale * axialMass * ( cdot + bias ) - impulseScale * joint->springImpulse;
+		joint->springImpulse += deltaImpulse;"#,
+                r#"		// Compute spring bias/impulse in double precision and keep cached impulse finite
+		double c = (double)jointTranslation - (double)targetTranslation;
+		double bias = (double)joint->springSoftness.biasRate * c;
+		float massScale = joint->springSoftness.massScale;
+		float impulseScale = joint->springSoftness.impulseScale;
+
+		b3Vec3 vRel = b3Sub( b3Sub( b3Add( vB, b3Cross( wB, rB ) ), vA ), b3Cross( wA, b3Add( rA, d ) ) );
+		float cdot = b3Dot( vRel, jointAxis );
+		double oldSpringImpulse = (double)joint->springImpulse;
+		double deltaImpulseD = -(double)massScale * (double)axialMass * ( (double)cdot + bias ) - (double)impulseScale * oldSpringImpulse;
+		double maxImpulse = (double)FLT_MAX * 0.25 * fmin( 1.0, (double)context->h );
+		double nextSpringImpulse = oldSpringImpulse + deltaImpulseD;
+		if ( !isfinite( nextSpringImpulse ) )
+		{
+			nextSpringImpulse = deltaImpulseD > 0.0 ? maxImpulse : ( deltaImpulseD < 0.0 ? -maxImpulse : 0.0 );
+		}
+		else if ( nextSpringImpulse > maxImpulse )
+		{
+			nextSpringImpulse = maxImpulse;
+		}
+		else if ( nextSpringImpulse < -maxImpulse )
+		{
+			nextSpringImpulse = -maxImpulse;
+		}
+		float deltaImpulse = (float)( nextSpringImpulse - oldSpringImpulse );
+		joint->springImpulse = (float)nextSpringImpulse;"#,
+            ),
+            (
+                r#"	B3_ASSERT( b3IsValidVec3( vA ) );
+	B3_ASSERT( b3IsValidVec3( wA ) );
+	B3_ASSERT( b3IsValidVec3( vB ) );
+	B3_ASSERT( b3IsValidVec3( wB ) );"#,
+                r#"	if ( !b3IsValidVec3( vA ) ) { bool capped = false; vA = b3ClampSpeedSafe( vA, context->maxLinearVelocity, &capped ); }
+	if ( !b3IsValidVec3( wA ) ) { bool capped = false; wA = b3ClampSpeedSafe( wA, B3_MAX_ROTATION * context->inv_dt, &capped ); }
+	if ( !b3IsValidVec3( vB ) ) { bool capped = false; vB = b3ClampSpeedSafe( vB, context->maxLinearVelocity, &capped ); }
+	if ( !b3IsValidVec3( wB ) ) { bool capped = false; wB = b3ClampSpeedSafe( wB, B3_MAX_ROTATION * context->inv_dt, &capped ); }
+	B3_ASSERT( b3IsValidVec3( vA ) );
+	B3_ASSERT( b3IsValidVec3( wA ) );
+	B3_ASSERT( b3IsValidVec3( vB ) );
+	B3_ASSERT( b3IsValidVec3( wB ) );"#,
             ),
         ],
     )
@@ -773,6 +1269,40 @@ void b3Body_ApplyTorque"#,
 		bodySim->torque = b3AddSaturateVec3( bodySim->torque, torque );
 	}
 }"#,
+            ),
+            (
+                r#"		float maxLinearSpeed = world->maxLinearSpeed;
+		if ( b3LengthSquared( state->linearVelocity ) > maxLinearSpeed * maxLinearSpeed )
+		{
+			state->linearVelocity = b3MulSV( maxLinearSpeed, b3Normalize( state->linearVelocity ) );
+		}
+
+		b3Vec3 delta = b3MulMV( bodySim->invInertiaWorld"#,
+                r#"		{
+			bool capped = false;
+			state->linearVelocity = b3ClampSpeedSafe( state->linearVelocity, world->maxLinearSpeed, &capped );
+		}
+
+		b3Vec3 delta = b3MulMV( bodySim->invInertiaWorld"#,
+            ),
+            (
+                r#"		float maxLinearSpeed = world->maxLinearSpeed;
+		if ( b3LengthSquared( state->linearVelocity ) > maxLinearSpeed * maxLinearSpeed )
+		{
+			state->linearVelocity = b3MulSV( maxLinearSpeed, b3Normalize( state->linearVelocity ) );
+		}
+	}
+}
+
+void b3Body_ApplyAngularImpulse"#,
+                r#"		{
+			bool capped = false;
+			state->linearVelocity = b3ClampSpeedSafe( state->linearVelocity, world->maxLinearSpeed, &capped );
+		}
+	}
+}
+
+void b3Body_ApplyAngularImpulse"#,
             ),
         ],
     )

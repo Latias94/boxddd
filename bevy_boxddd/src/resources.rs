@@ -8,6 +8,9 @@ use bevy_ecs::prelude::{Commands, Entity, Resource};
 use bevy_math::{Quat, Vec3};
 use boxddd::{BodyId, Foundation, JointId, ShapeId, World};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How the plugin reports recoverable errors from fixed-update systems.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -56,9 +59,12 @@ struct FoundationWorld {
 /// threads when needed.
 #[derive(Debug)]
 pub struct BoxdddPhysicsContext {
+    pub(crate) context_id: u64,
     runtime: Option<FoundationWorld>,
     pub(crate) registry: PhysicsRegistry,
     pub(crate) pending_removals: PendingRemovals,
+    pub(crate) needs_shape_resync: bool,
+    pub(crate) needs_joint_resync: bool,
     pub(crate) last_step_failed: bool,
     pub(crate) pending_step_error: Option<boxddd::Error>,
 }
@@ -81,9 +87,12 @@ impl BoxdddPhysicsContext {
     /// running while reporting the failure through the configured error policy.
     pub fn disabled() -> Self {
         Self {
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime: None,
             registry: PhysicsRegistry::default(),
             pending_removals: PendingRemovals::default(),
+            needs_shape_resync: false,
+            needs_joint_resync: false,
             last_step_failed: true,
             pending_step_error: None,
         }
@@ -91,9 +100,12 @@ impl BoxdddPhysicsContext {
 
     fn from_runtime(foundation: &'static Foundation, world: World) -> Self {
         Self {
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime: Some(FoundationWorld { foundation, world }),
             registry: PhysicsRegistry::default(),
             pending_removals: PendingRemovals::default(),
+            needs_shape_resync: false,
+            needs_joint_resync: false,
             last_step_failed: false,
             pending_step_error: None,
         }

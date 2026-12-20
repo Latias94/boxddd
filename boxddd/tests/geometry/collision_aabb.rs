@@ -153,3 +153,52 @@ fn transformed_compound_rejects_nonfinite_bounds() -> boxddd::Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn shape_distance_handles_huge_separation_without_gjk_overflow_assert() -> boxddd::Result<()> {
+    use boxddd::{DistanceInput, Quat, shape_distance};
+    Foundation::initialize_default()?;
+    let input = DistanceInput::new(
+        ShapeProxy::sphere(1.0)?,
+        ShapeProxy::sphere(1.0)?,
+        Transform::new(Vec3::new(1e20, 0.0, 0.0), Quat::IDENTITY),
+    )?;
+    let out = shape_distance(input)?;
+    assert!(out.distance.is_finite() && out.distance > 1e19, "{out:?}");
+    assert!((out.normal.x - 1.0).abs() < 1e-5, "{out:?}");
+    Ok(())
+}
+
+#[test]
+fn time_of_impact_returns_failed_cleanly_when_f32_root_resolution_exhausts() -> boxddd::Result<()> {
+    use boxddd::{Quat, Sweep, TimeOfImpactInput, TimeOfImpactState, time_of_impact};
+    Foundation::initialize_default()?;
+    let input = TimeOfImpactInput::new(
+        ShapeProxy::sphere(1.0)?,
+        ShapeProxy::sphere(1.0 + 2.0_f32.powi(-9))?,
+        Sweep::new(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+        )?,
+        Sweep::new(
+            Vec3::ZERO,
+            Vec3::new(131_072.0, 0.0, 0.0),
+            Vec3::new(-131_072.0, 0.0, 0.0),
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+        )?,
+    )?;
+    let out = time_of_impact(input)?;
+    assert!(
+        matches!(
+            out.state,
+            TimeOfImpactState::Failed | TimeOfImpactState::Hit
+        ),
+        "{out:?}"
+    );
+    assert!(out.fraction.is_finite());
+    Ok(())
+}
