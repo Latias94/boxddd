@@ -2,6 +2,7 @@
 name = "boxddd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Safe, ergonomic Rust bindings for Box3D"
 license.workspace = true
 repository.workspace = true
@@ -15,12 +16,10 @@ categories = ["game-engines"]
 [dependencies]
 boxddd-sys.workspace = true
 thiserror.workspace = true
-mint = { version = "0.5", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-nalgebra = { version = "0.35", default-features = false, features = ["std"], optional = true }
-glam = { version = "0.33", optional = true }
-eframe = { version = "0.35.0", features = ["wgpu"], optional = true }
-tokio = { version = "1.52.3", features = ["macros", "rt", "sync"], optional = true }
+mint = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+nalgebra = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -31,8 +30,6 @@ serde = ["dep:serde"]
 mint = ["dep:mint"]
 nalgebra = ["dep:nalgebra"]
 glam = ["dep:glam"]
-egui-example = ["dep:eframe"]
-tokio-example = ["dep:tokio"]
 
 [package.metadata.docs.rs]
 all-features = false
@@ -41,9 +38,9 @@ features = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
-anyhow = "1.0.103"
-serde_json = "1"
-static_assertions = "1"
+anyhow.workspace = true
+serde_json.workspace = true
+static_assertions.workspace = true
 
 [[example]]
 name = "hello_world"
@@ -91,16 +88,6 @@ required-features = ["glam"]
 name = "nalgebra_interop"
 path = "examples/nalgebra_interop.rs"
 required-features = ["nalgebra"]
-
-[[example]]
-name = "egui_debug_draw"
-path = "examples/egui_debug_draw.rs"
-required-features = ["egui-example"]
-
-[[example]]
-name = "tokio_async_bridge"
-path = "examples/tokio_async_bridge.rs"
-required-features = ["tokio-example"]
 
 [[example]]
 name = "wasm_smoke"

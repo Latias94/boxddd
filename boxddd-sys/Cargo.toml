@@ -2,7 +2,8 @@
 name = "boxddd-sys"
 version.workspace = true
 edition.workspace = true
-description = "Low-level FFI bindings for Box3D built from vendored upstream sources"
+rust-version.workspace = true
+description = "Low-level FFI bindings for Box3D built from the upstream C17 submodule"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -17,18 +18,15 @@ categories = ["external-ffi-bindings", "game-engines"]
 include = [
     "Cargo.toml",
     "README.md",
-    "box3d-upstream.toml",
     "build.rs",
-    "patches/**",
-    "provider/**",
     "src/**",
     "tests/**",
+    "third-party/box3d/LICENSE",
     "third-party/box3d/README.md",
     "third-party/box3d/include/**/*.h",
     "third-party/box3d/src/**/*.c",
     "third-party/box3d/src/**/*.h",
     "third-party/box3d/src/**/*.inl",
-    "third-party/box3d/LICENSE",
 ]
 
 [package.metadata.docs.rs]
@@ -46,5 +44,5 @@ disable-simd = []
 validate = []
 
 [build-dependencies]
-cc = "1"
-bindgen = { version = "0.72", optional = true, default-features = false, features = ["prettyplease", "runtime"] }
+cc.workspace = true
+bindgen = { workspace = true, optional = true }

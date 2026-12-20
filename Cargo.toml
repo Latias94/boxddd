@@ -1,17 +1,16 @@
 [workspace]
 members = [
-    "bevy_boxddd",
-    "boxddd",
     "boxddd-sys",
-    "examples-wasm/provider-smoke",
+    "boxddd",
+    "bevy_boxddd",
     "xtask",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.98"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/boxddd"
@@ -19,17 +18,39 @@ homepage = "https://github.com/Latias94/boxddd"
 documentation = "https://docs.rs/boxddd"
 
 [workspace.dependencies]
-boxddd = { version = "0.4.0", path = "boxddd" }
-boxddd-sys = { version = "0.4.0", path = "boxddd-sys" }
-bevy_app = "0.19.0"
-bevy_color = "0.19.0"
-bevy_ecs = "0.19.0"
-bevy_gizmos = "0.19.0"
-bevy_math = "0.19.0"
-bevy_time = "0.19.0"
-bevy_transform = "0.19.0"
-log = "0.4"
+boxddd-sys = { version = "0.5.0", path = "boxddd-sys" }
+boxddd = { version = "0.5.0", path = "boxddd" }
+
+# Build / FFI
+cc = "1.15"
+bindgen = { version = "0.73", default-features = false, features = ["prettyplease", "runtime"] }
+
+# Core / interop
 thiserror = "2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mint = "0.5"
+glam = "0.34"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+
+# Bevy 0.20 ecosystem
+bevy = "0.20.1"
+bevy_app = "0.20.1"
+bevy_color = "0.20.1"
+bevy_ecs = "0.20.1"
+bevy_gizmos = "0.20.1"
+bevy_math = "0.20.1"
+bevy_time = "0.20.1"
+bevy_transform = "0.20.1"
+bevy_egui = "0.43.2"
+
+# Dev / test
+anyhow = "1"
+static_assertions = "1"
+
+[profile.release]
+lto = "thin"
 
 [profile.wasm-release]
 inherits = "release"
