@@ -90,14 +90,40 @@ jobs:
         run: |
           set -euo pipefail
           # Outside the workspace, cargo info cannot resolve a local package.
-          visible() {
+          index_visible() {
             (cd "$RUNNER_TEMP" && cargo info "$1@$VERSION" --registry crates-io >/dev/null 2>&1)
+          }
+
+          # Only a definitive API 404 permits a publish. Retry transient errors
+          # before deciding whether the entire release can proceed.
+          publication_state() {
+            local crate=$1 status attempt
+            for attempt in 0 1 2 3; do
+              if status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+                --connect-timeout 10 --max-time 30 --user-agent 'boxddd-release-workflow' \
+                "https://crates.io/api/v1/crates/$crate/$VERSION"); then
+                case "$status" in
+                  200) echo published; return 0 ;;
+                  404) echo missing; return 0 ;;
+                esac
+              else
+                status='curl failure'
+              fi
+              if (( attempt < 3 )); then
+                sleep "$((2 ** attempt))"
+              fi
+            done
+            echo "::error::Cannot determine publication state for $crate@$VERSION ($status)" >&2
+            return 1
           }
 
           # Check every existing archive before publishing any part of a resumed release.
           pending=()
           for crate in boxddd-sys boxddd bevy_boxddd; do
-            if visible "$crate"; then
+            state=$(publication_state "$crate") || exit 1
+            if [[ "$state" == missing ]]; then
+              pending+=("$crate")
+            elif [[ "$state" == published ]]; then
               archive="https://static.crates.io/crates/$crate/$crate-$VERSION.crate"
               if ! published_commit=$(
                 curl --fail --silent --show-error --location --retry 3 "$archive" |
@@ -113,14 +139,15 @@ jobs:
               fi
               echo "$crate@$VERSION is already published from $COMMIT"
             else
-              pending+=("$crate")
+              echo "::error::Unexpected publication state for $crate@$VERSION"
+              exit 1
             fi
           done
 
           for crate in "${pending[@]}"; do
             cargo publish -p "$crate" --locked --registry crates-io
             deadline=$((SECONDS + 300))
-            until visible "$crate"; do
+            until index_visible "$crate"; do
               if (( SECONDS >= deadline )); then
                 echo "::error::$crate@$VERSION did not appear in the crates.io index within five minutes"
                 exit 1

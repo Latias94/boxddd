@@ -29,18 +29,33 @@ fn native_abi_matches_bindings_and_recording_format() {
     assert_eq!(ffi::B3_MAX_WORKERS, 32);
     assert_eq!(ffi::B3_MAX_WORLDS, 128);
     assert_eq!(abi.min_scale, ffi::B3_MIN_SCALE as f32);
-    let units = unsafe { ffi::b3GetLengthUnitsPerMeter() };
-    assert_eq!(abi.linear_slop, 0.005 * units);
-    assert_eq!(abi.speculative_distance, 4.0 * abi.linear_slop);
-    assert_eq!(abi.aabb_margin, 0.05 * units);
+    assert_eq!(abi.max_shapes, ffi::B3_MAX_SHAPES);
     assert_eq!(
-        abi.huge,
-        if boxddd_sys::COMPILED_DOUBLE_PRECISION {
-            1e9
-        } else {
-            1e5
-        } * units
+        abi.qh_vertex_size,
+        if size_of::<usize>() == 8 { 48 } else { 32 }
     );
+    assert_eq!(abi.compound_header_size, size_of::<ffi::b3CompoundData>());
+    assert_eq!(abi.compound_node_size, size_of::<ffi::b3TreeNode>());
+    assert_eq!(
+        abi.compound_child_size,
+        size_of::<ffi::b3Transform>() + size_of::<ffi::b3Vec3>() + 3 * size_of::<u32>()
+    );
+    for units in [1.0, 2.5, 100.0] {
+        assert_eq!(abi.linear_slop(units), 0.005 * units);
+        assert_eq!(
+            abi.speculative_distance(units),
+            4.0 * abi.linear_slop(units)
+        );
+        assert_eq!(abi.aabb_margin(units), 0.05 * units);
+        assert_eq!(
+            abi.huge(units),
+            if boxddd_sys::COMPILED_DOUBLE_PRECISION {
+                1e9
+            } else {
+                1e5
+            } * units
+        );
+    }
     assert_eq!(abi.aabb_size, size_of::<ffi::b3AABB>());
     assert_eq!(abi.tree_node_size, size_of::<ffi::b3TreeNode>());
     assert_eq!(abi.mesh_header_size, size_of::<ffi::b3MeshData>());
@@ -508,6 +523,282 @@ fn pos(x: f64, y: f64, z: f64) -> ffi::b3Pos {
             x: x as f32,
             y: y as f32,
             z: z as f32,
+        }
+    }
+}
+
+#[cfg(feature = "build-from-source")]
+fn vec3(x: f32, y: f32, z: f32) -> ffi::b3Vec3 {
+    ffi::b3Vec3 { x, y, z }
+}
+
+#[test]
+fn abi_is_independent_of_process_length_scale() {
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = boxddd_sys::native_abi();
+    unsafe {
+        let saved = ffi::b3GetLengthUnitsPerMeter();
+        ffi::b3SetLengthUnitsPerMeter(7.5);
+        let during = boxddd_sys::native_abi();
+        ffi::b3SetLengthUnitsPerMeter(saved);
+        assert_eq!(before, during);
+    }
+}
+
+#[cfg(feature = "build-from-source")]
+#[test]
+fn tiny_height_field_clips_far_overlaps_queries_and_casts() {
+    unsafe extern "C" fn count_triangle(
+        _: ffi::b3Vec3,
+        _: ffi::b3Vec3,
+        _: ffi::b3Vec3,
+        _: i32,
+        context: *mut std::ffi::c_void,
+    ) -> bool {
+        unsafe { *context.cast::<i32>() += 1 };
+        true
+    }
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let field = ffi::b3CreateGrid(2, 2, vec3(1e-20, 1.0, 1.0), false);
+        assert!(!field.is_null());
+        let world = create_world(&ffi::b3DefaultWorldDef());
+        let body = ffi::b3CreateBody(world, &ffi::b3DefaultBodyDef());
+        let shape = ffi::b3CreateHeightFieldShape(body, &ffi::b3DefaultShapeDef(), field);
+        assert!(ffi::b3Shape_IsValid(shape));
+        let transform = ffi::b3Body_GetTransform(body);
+        let point = vec3(0.0, 0.0, 0.0);
+        let proxy = ffi::b3ShapeProxy {
+            points: &point,
+            count: 1,
+            radius: 0.25,
+        };
+        for x in [-1000.0, 1000.0] {
+            let relative = ffi::b3Transform {
+                p: vec3(-x, 0.0, -0.5),
+                q: transform.q,
+            };
+            assert!(!ffi::b3OverlapHeightField(field, relative, &proxy));
+            assert!(!ffi::b3Body_OverlapShape(
+                body,
+                pos(x.into(), 0.0, 0.5),
+                &proxy,
+                ffi::b3DefaultQueryFilter(),
+                transform
+            ));
+        }
+        let mut hits = 0i32;
+        let bounds = ffi::b3AABB {
+            lowerBound: vec3(-1000.0, -1.0, -1.0),
+            upperBound: vec3(1000.0, 1.0, 2.0),
+        };
+        ffi::b3QueryHeightField(field, bounds, Some(count_triangle), (&raw mut hits).cast());
+        assert_eq!(hits, 2);
+        // Inside the broad-phase margin, but far outside the only column.
+        let ray = ffi::b3RayCastInput {
+            origin: vec3(0.01, 1.0, 0.5),
+            translation: vec3(0.0, -2.0, 0.0),
+            maxFraction: 1.0,
+        };
+        assert!(!ffi::b3RayCastHeightField(field, &ray).hit);
+        // Both corners of this sweep start more than INT_MAX cells off-grid.
+        let origin = vec3(-1.0, 0.28, 0.5);
+        let cast = ffi::b3ShapeCastInput {
+            proxy: ffi::b3ShapeProxy {
+                points: &origin,
+                ..proxy
+            },
+            translation: vec3(2.0, 0.0, 0.0),
+            maxFraction: 1.0,
+            canEncroach: false,
+        };
+        assert!(!ffi::b3ShapeCastHeightField(field, &cast).hit);
+        ffi::b3DestroyWorld(world);
+        ffi::b3DestroyHeightField(field);
+    }
+}
+
+#[cfg(feature = "build-from-source")]
+#[test]
+fn vertex_ring_rejects_65536_cliffs_and_releases_all_allocations() {
+    const COUNT: i32 = 32_768;
+    let mut vertices = vec![vec3(0.0, 0.0, 0.0)];
+    let mut indices = Vec::with_capacity(3 * COUNT as usize);
+    // Separate outer vertices keep both radial edges of every triangle on the boundary.
+    for i in 0..COUNT {
+        for j in [2 * i, 2 * i + 1] {
+            let angle = std::f32::consts::PI * j as f32 / COUNT as f32;
+            vertices.push(vec3(100.0 * angle.cos(), 0.0, 100.0 * angle.sin()));
+        }
+        indices.extend([0, 2 * i + 2, 2 * i + 1]);
+    }
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let initial = ffi::b3GetByteCount();
+        let mut def = ffi::b3MeshDef {
+            vertices: vertices.as_mut_ptr(),
+            vertexCount: vertices.len() as i32,
+            stride: 0,
+            indices: indices.as_mut_ptr(),
+            triangleCount: COUNT - 1,
+            materialIndices: std::ptr::null_mut(),
+            weldTolerance: 0.0,
+            weldVertices: false,
+            useMedianSplit: true,
+            identifyEdges: true,
+            clockWiseWinding: false,
+        };
+        let valid = ffi::b3CreateMesh(&def, std::ptr::null_mut(), 0);
+        assert!(!valid.is_null());
+        ffi::b3DestroyMesh(valid);
+        def.triangleCount = COUNT;
+        assert!(ffi::b3CreateMesh(&def, std::ptr::null_mut(), 0).is_null());
+        assert_eq!(ffi::b3GetByteCount(), initial);
+    }
+}
+
+#[cfg(feature = "build-from-source")]
+#[test]
+fn replay_overlap_does_not_inherit_the_previous_cast_hit() {
+    unsafe extern "C" fn overlap(_: ffi::b3ShapeId, _: *mut std::ffi::c_void) -> bool {
+        true
+    }
+    unsafe extern "C" fn cast(
+        _: ffi::b3ShapeId,
+        _: ffi::b3Pos,
+        _: ffi::b3Vec3,
+        _: f32,
+        _: u64,
+        _: i32,
+        _: i32,
+        _: *mut std::ffi::c_void,
+    ) -> f32 {
+        1.0
+    }
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let world = create_world(&ffi::b3DefaultWorldDef());
+        let body = ffi::b3CreateBody(world, &ffi::b3DefaultBodyDef());
+        let sphere = ffi::b3Sphere {
+            center: vec3(0.0, 0.0, 0.0),
+            radius: 1.0,
+        };
+        ffi::b3CreateSphereShape(body, &ffi::b3DefaultShapeDef(), &sphere);
+        let rec = ffi::b3CreateRecording(16);
+        ffi::b3World_StartRecording(world, rec);
+        let filter = ffi::b3DefaultQueryFilter();
+        ffi::b3World_CastRay(
+            world,
+            pos(-3.0, 0.0, 0.0),
+            vec3(6.0, 0.0, 0.0),
+            filter,
+            Some(cast),
+            std::ptr::null_mut(),
+        );
+        let bounds = ffi::b3AABB {
+            lowerBound: vec3(-2.0, -2.0, -2.0),
+            upperBound: vec3(2.0, 2.0, 2.0),
+        };
+        ffi::b3World_OverlapAABB(world, bounds, filter, Some(overlap), std::ptr::null_mut());
+        ffi::b3World_Step(world, 1.0 / 60.0, 1);
+        ffi::b3World_StopRecording(world);
+        ffi::b3DestroyWorld(world);
+        let player = ffi::b3CreatePlayer(
+            ffi::b3Recording_GetData(rec).cast(),
+            ffi::b3Recording_GetSize(rec),
+            1,
+        );
+        ffi::b3DestroyRecording(rec);
+        assert!(!player.is_null());
+        assert!(ffi::b3RecPlayer_StepFrame(player));
+        assert!(!ffi::b3RecPlayer_HasDiverged(player));
+        assert_eq!(ffi::b3RecPlayer_GetFrameQueryCount(player), 2);
+        for i in 0..2 {
+            assert_eq!(ffi::b3RecPlayer_GetFrameQuery(player, i).hitCount, 1);
+        }
+        let ray = ffi::b3RecPlayer_GetFrameQueryHit(player, 0, 0);
+        let hit = ffi::b3RecPlayer_GetFrameQueryHit(player, 1, 0);
+        ffi::b3DestroyPlayer(player);
+        assert!(ray.fraction > 0.0 && ray.point.x != 0.0 && ray.normal.x != 0.0);
+        assert_eq!(hit.shape.index1, ray.shape.index1);
+        assert_eq!([hit.point.x, hit.point.y, hit.point.z], [0.0; 3]);
+        assert_eq!(
+            [hit.normal.x, hit.normal.y, hit.normal.z, hit.fraction],
+            [0.0; 4]
+        );
+    }
+}
+
+#[cfg(feature = "build-from-source")]
+mod recording_limits {
+    use super::*;
+
+    // Private recording.h layout. b3Recording starts with this buffer.
+    #[repr(C)]
+    struct Buffer {
+        data: *mut u8,
+        capacity: i32,
+        size: i32,
+        count_only: bool,
+    }
+
+    unsafe extern "C" {
+        fn b3RecBufAppend(buf: *mut Buffer, data: *const u8, size: i32);
+        fn b3RecPatchU32(buf: *mut Buffer, offset: i32, value: u32);
+        fn b3RecCommitRecord(rec: *mut ffi::b3Recording, opcode: u8, payload: *const u8, size: i32);
+        fn b3RecBeginRecord(rec: *mut ffi::b3Recording, opcode: u8);
+        fn b3RecEndRecord(rec: *mut ffi::b3Recording);
+    }
+
+    #[test]
+    fn append_latches_overflow_in_both_modes_and_rejects_invalid_patches() {
+        let mut bytes = [1; 4];
+        let mut buf = Buffer {
+            data: bytes.as_mut_ptr(),
+            capacity: 4,
+            size: 4,
+            count_only: false,
+        };
+        unsafe {
+            for offset in [-1, 1, i32::MAX] {
+                b3RecPatchU32(&mut buf, offset, 0);
+            }
+            for count_only in [true, false] {
+                buf.count_only = count_only;
+                buf.size = i32::MAX;
+                b3RecBufAppend(&mut buf, &2, 1);
+                assert_eq!(buf.size, -1);
+                b3RecPatchU32(&mut buf, 0, 0);
+                b3RecBufAppend(&mut buf, &2, 1);
+                assert_eq!(buf.size, -1);
+            }
+        }
+        assert_eq!(bytes, [1; 4]);
+    }
+
+    #[test]
+    fn oversized_payload_latches_through_stop_and_recording_can_be_reused() {
+        let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = vec![0; 1 << 24];
+        unsafe {
+            let world = create_world(&ffi::b3DefaultWorldDef());
+            let rec = ffi::b3CreateRecording(16);
+            for buffered in [true, false] {
+                ffi::b3World_StartRecording(world, rec);
+                assert!(ffi::b3Recording_GetSize(rec) > 0);
+                if buffered {
+                    b3RecCommitRecord(rec, 0, payload.as_ptr(), payload.len() as i32);
+                } else {
+                    b3RecBeginRecord(rec, 0);
+                    b3RecBufAppend(rec.cast(), payload.as_ptr(), payload.len() as i32);
+                    b3RecEndRecord(rec);
+                }
+                assert_eq!(ffi::b3Recording_GetSize(rec), -1);
+                ffi::b3World_StopRecording(world);
+                assert_eq!(ffi::b3Recording_GetSize(rec), -1);
+            }
+            ffi::b3DestroyRecording(rec);
+            ffi::b3DestroyWorld(world);
         }
     }
 }

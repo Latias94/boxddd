@@ -848,8 +848,7 @@ impl Aabb {
 
 fn aabb_huge_limit() -> Result<f32> {
     // B3_HUGE depends on the engine precision and configured length units.
-    Foundation::get()?;
-    Ok(crate::shapes::geometry_abi()?.huge)
+    Ok(validation::native_abi().huge(validation::length_units_per_meter()?))
 }
 
 /// Applies the Steiner theorem to compute inertia for a point mass at `origin`.

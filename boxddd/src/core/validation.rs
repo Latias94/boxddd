@@ -1,5 +1,6 @@
 use crate::error::{Error, InvalidValueReason, Result};
 use crate::types::{Pos, Quat, Transform, Vec3};
+pub(crate) use boxddd_sys::native_abi;
 use std::ffi::CString;
 
 #[inline]
@@ -106,15 +107,10 @@ pub(crate) fn optional_c_string(
     value.map(|value| c_string(context, value)).transpose()
 }
 
-/// The probe reads the global length scale. Sample it under a transient Foundation
-/// lease, never while a player has temporarily changed the scale.
-pub(crate) fn native_abi() -> Result<&'static boxddd_sys::NativeAbi> {
-    static ABI: std::sync::OnceLock<boxddd_sys::NativeAbi> = std::sync::OnceLock::new();
-    if let Some(abi) = ABI.get() {
-        return Ok(abi);
-    }
-    let _call = super::foundation::Foundation::enter_transient_call()?;
-    Ok(ABI.get_or_init(boxddd_sys::native_abi))
+pub(crate) fn length_units_per_meter() -> Result<f32> {
+    Ok(super::foundation::Foundation::get()?
+        .config()
+        .length_units_per_meter)
 }
 
 pub(crate) fn name_length(context: &'static str, len: usize) -> Result<()> {

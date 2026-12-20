@@ -707,7 +707,7 @@ fn malformed_stream() -> Error {
 fn validate_replay_input(bytes: &[u8], worker_count: i32) -> Result<f32> {
     validate_replay_worker_count(worker_count)?;
     validation::count_i32("recording.replay_bytes", bytes.len())?;
-    validate_stream(bytes, validation::native_abi()?)
+    validate_stream(bytes, &validation::native_abi())
 }
 
 fn validate_stream(bytes: &[u8], abi: &boxddd_sys::NativeAbi) -> Result<f32> {
@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn replay_input_reads_a_positive_little_endian_header_scale() {
         Foundation::initialize_default().unwrap();
-        let abi = validation::native_abi().unwrap();
+        let abi = validation::native_abi();
         let size = abi.recording_header_size;
         let mut header = vec![0; size];
         header[..4].copy_from_slice(&abi.rec_magic.to_le_bytes());

@@ -2,12 +2,7 @@
 use crate::core::validation;
 use crate::error::{Error, InvalidValueReason, Result};
 use crate::types::Vec3;
-use boxddd_sys::{NativeAbi, ffi};
-
-// Share the single Foundation-synchronized NativeAbi cache with core::validation.
-pub(crate) fn geometry_abi() -> Result<&'static NativeAbi> {
-    validation::native_abi()
-}
+use boxddd_sys::ffi;
 
 const LIMIT: usize = if isize::MAX as usize > i32::MAX as usize {
     i32::MAX as usize

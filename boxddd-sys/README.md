@@ -18,13 +18,19 @@ cargo build --locked -p boxddd-sys
 
 [build.rs](build.rs) compiles the pinned [Box3D revision](https://github.com/erincatto/box3d/commit/804557eb957ae77454c33f09b34a23bd4ffb0708)
 with `cc`. On x86 and x86-64 with MSVC, only `wide8.c` needs `/arch:AVX2` when SIMD is enabled.
-The build patches copies of `solver.c`, `timer.c` and `sensor.c` in `OUT_DIR` to guard the
-continuous collision callback, avoid a Windows thread-name race and preserve far-field sensor
-precision. A missing or ambiguous patch target fails the build. The submodule stays clean.
+The build patches copies of C sources in `OUT_DIR`. These patches guard the continuous collision
+callback, avoid a Windows thread-name race, preserve far-field sensor precision, clip height-field
+queries and casts, initialize replay hits and check recording and mesh storage limits. A missing
+or ambiguous patch target fails the build. The submodule stays clean.
+
+If a recording exceeds the signed buffer limit or a record exceeds the 24-bit payload limit,
+`b3Recording_GetSize` returns `-1`. Discard that capture before using its data.
 
 `boxddd_sys::create_world` selects the world constructor for the active precision. The native
 build checks the ABI and recording format at compile time. `boxddd_sys::native_abi()` reports
-allocation sizes, recording constants and tolerances in the current length units.
+allocation sizes, recording constants and per-meter coefficients without reading the mutable
+length scale. Pass your configured units per meter to `linear_slop`, `speculative_distance`,
+`aabb_margin` and `huge` to obtain scaled lengths.
 
 | Feature | Effect |
 | --- | --- |

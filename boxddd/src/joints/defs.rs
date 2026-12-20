@@ -216,7 +216,7 @@ pub(super) fn validate_distance_range(min: f32, max: f32) -> Result<()> {
     let context = "distance_joint.length_range";
     super::validate_length_range(context, min, max)?;
     // Creation clamps only the minimum to linear slop, so reject an inverted result.
-    if max < validation::native_abi()?.linear_slop {
+    if max < validation::native_abi().linear_slop(validation::length_units_per_meter()?) {
         return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
     }
     Ok(())

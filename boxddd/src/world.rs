@@ -118,7 +118,7 @@ impl WorldDef {
                 ));
             }
         }
-        let abi = validation::native_abi()?;
+        let abi = validation::native_abi();
         let cap = self.capacity;
         let limit = (i32::MAX as usize).min(isize::MAX as usize);
         let check = |context, count: usize, stride: usize| {

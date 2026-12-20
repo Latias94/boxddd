@@ -286,6 +286,18 @@ fn apply_c_overlay(
     output
 }
 
+fn prepare_checked_source(
+    original: &Path,
+    out_dir: &Path,
+    prepare: fn(&Path, &str) -> String,
+) -> PathBuf {
+    let source = fs::read_to_string(original)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
+    let output = out_dir.join(original.file_name().unwrap());
+    write_if_changed(&output, prepare(original, &source).as_bytes());
+    output
+}
+
 /// Guard the optional pre-solve callback in CCD just as discrete contacts do.
 fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
     let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
@@ -392,6 +404,24 @@ fn configure_common_cc(
     }
 }
 
+// These private types have no header. Compile their actual declarations with
+// the probe so pointer widths, padding and future layout changes are reflected.
+fn private_layouts(src: &Path, file: &str, first: &str, last: &str) -> String {
+    let path = src.join(file);
+    let source = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    for marker in [first, last] {
+        assert_eq!(
+            source.matches(marker).count(),
+            1,
+            "{}: expected one {marker}",
+            path.display()
+        );
+    }
+    let start = source.find(first).unwrap();
+    let end = source.find(last).unwrap() + last.len();
+    source[start..end].to_owned()
+}
+
 fn build_box3d_from_source(config: &NativeConfig) {
     let box3d_root = config.box3d_root();
     let box3d_include = box3d_root.join("include");
@@ -409,27 +439,45 @@ fn build_box3d_from_source(config: &NativeConfig) {
 
     let mut wide8_path: Option<PathBuf> = None;
     for path in sources {
-        match path.file_name().and_then(|n| n.to_str()) {
-            Some("sensor.c") => {
-                main_build.file(prepare_sensor_c(&path, &config.out_dir));
-            }
-            Some("solver.c") => {
-                main_build.file(prepare_solver_c(&path, &config.out_dir));
-            }
-            Some("timer.c") => {
-                main_build.file(prepare_timer_c(&path, &config.out_dir));
-            }
+        let checked = |prepare| prepare_checked_source(&path, &config.out_dir, prepare);
+        let source = match path.file_name().and_then(|n| n.to_str()) {
+            Some("height_field.c") => checked(overlay::prepare_height_field_c),
+            Some("mesh.c") => checked(overlay::prepare_mesh_c),
+            Some("recording.c") => checked(overlay::prepare_recording_c),
+            Some("replay.c") => checked(overlay::prepare_replay_c),
+            Some("sensor.c") => prepare_sensor_c(&path, &config.out_dir),
+            Some("solver.c") => prepare_solver_c(&path, &config.out_dir),
+            Some("timer.c") => prepare_timer_c(&path, &config.out_dir),
             Some("wide8.c") if msvc_separate_wide8 => {
                 wide8_path = Some(path);
+                continue;
             }
-            _ => {
-                main_build.file(path);
-            }
-        }
+            _ => path,
+        };
+        main_build.file(source);
     }
 
     // Embed Cargo's expectations independently of CFLAGS, then compile the probe
     // alongside the engine with the same target compiler and options.
+    let layouts = format!(
+        "{}\n{}\n",
+        private_layouts(
+            &box3d_src,
+            "hull.c",
+            "typedef struct b3QHListNode",
+            "} b3QHVertex;"
+        ),
+        private_layouts(
+            &box3d_src,
+            "compound.c",
+            "typedef struct b3HullInstance",
+            "} b3MeshInstance;"
+        ),
+    );
+    write_if_changed(
+        &config.out_dir.join("boxddd_private_layouts.h"),
+        layouts.as_bytes(),
+    );
     let probe = config.out_dir.join("boxddd_abi_probe.c");
     let source = format!(
         "#define BOXDDD_EXPECT_DOUBLE {}\n\

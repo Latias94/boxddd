@@ -41,3 +41,51 @@ fn duplicate_needle_fails_the_build() {
 fn partial_upstream_fix_is_drift() {
     patch("new\ncontext\nbroken\n");
 }
+
+#[test]
+fn vendored_overlays_accept_lf_and_crlf() {
+    type Prepare = fn(&Path, &str) -> String;
+    let cases: [(&str, Prepare); 4] = [
+        ("height_field.c", overlay::prepare_height_field_c),
+        ("mesh.c", overlay::prepare_mesh_c),
+        ("recording.c", overlay::prepare_recording_c),
+        ("replay.c", overlay::prepare_replay_c),
+    ];
+    for (name, prepare) in cases {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("third-party/box3d/src")
+            .join(name);
+        let source = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let patched = prepare(&path, &source);
+        assert_ne!(patched, source);
+        assert_eq!(prepare(&path, &source.replace('\n', "\r\n")), patched);
+    }
+}
+
+#[test]
+fn replay_clears_fresh_scratch_and_only_the_slots_being_decoded() {
+    let source = include_str!("../third-party/box3d/src/replay.c");
+    let patched = overlay::prepare_replay_c(Path::new("replay.c"), source);
+    assert!(
+        patched.find("memset( grown, 0,").unwrap() < patched.find("memcpy( grown, *data,").unwrap()
+    );
+    assert_eq!(
+        patched
+            .matches("memset( &rdr->hits[i], 0, sizeof( b3RecRecordedHit ) );\n\t\trdr->hits[i].id")
+            .count(),
+        5
+    );
+    assert!(patched.contains("memset( &rdr->hits[total + i], 0, sizeof( b3RecRecordedHit ) );\n\t\t\trdr->hits[total + i].plane"));
+}
+
+#[test]
+#[should_panic(expected = "unexpected query dispatchers")]
+fn replay_detects_a_changed_hit_decoder() {
+    let source = include_str!("../third-party/box3d/src/replay.c");
+    overlay::prepare_replay_c(
+        Path::new("replay.c"),
+        &source.replacen("rdr->hits[i].id", "other.id", 1),
+    );
+}

@@ -225,11 +225,7 @@ fn check_tree_storage(nodes: usize, proxies: usize) -> Result<()> {
     const CONTEXT: &str = "dynamic_tree.proxy_capacity";
     // The spare rebuild array uses the same capacity as nodes. Rebuild scratch
     // holds at most 1.5 entries per proxy, below the two nodes per proxy here.
-    crate::shapes::allocation(
-        CONTEXT,
-        nodes,
-        crate::shapes::geometry_abi()?.tree_node_size,
-    )?;
+    crate::shapes::allocation(CONTEXT, nodes, validation::native_abi().tree_node_size)?;
     crate::shapes::allocation(CONTEXT, nodes, size_of::<i32>())?;
     crate::shapes::allocation(CONTEXT, proxies, size_of::<ffi::b3TreeProxy>())?;
     Ok(())
@@ -256,7 +252,7 @@ fn check_insert_capacity(tree: &ffi::b3DynamicTree) -> Result<()> {
 // current node. Leave room for the native two-child pushes and edits.
 fn check_traversal(tree: &ffi::b3DynamicTree) -> Result<i32> {
     let height = unsafe { ffi::b3DynamicTree_GetHeight(tree) };
-    let remaining = crate::shapes::geometry_abi()?.tree_stack_size as i32 - height;
+    let remaining = validation::native_abi().tree_stack_size as i32 - height;
     if remaining <= 2 {
         return Err(Error::NativeFailure);
     }
@@ -744,7 +740,7 @@ mod tests {
         Foundation::initialize_default()?;
         let tree = DynamicTree::new()?;
         let mut raw = tree.inner().raw;
-        let max_nodes = i32::MAX as usize / crate::shapes::geometry_abi()?.tree_node_size;
+        let max_nodes = i32::MAX as usize / validation::native_abi().tree_node_size;
         raw.nodeCapacity = (max_nodes & !1) as i32;
         raw.nodeEnd = raw.nodeCapacity;
         assert!(matches!(

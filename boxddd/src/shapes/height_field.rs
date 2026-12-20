@@ -18,7 +18,7 @@ pub const HEIGHT_FIELD_HOLE: u8 = ffi::B3_HEIGHT_FIELD_HOLE as u8;
 
 fn validate_scale(rows: i32, cols: i32, scale: Vec3) -> Result<Vec3> {
     validate_positive_vec3("height_field.scale", scale)?;
-    let limit = layout::geometry_abi()?.huge;
+    let limit = validation::native_abi().huge(validation::length_units_per_meter()?);
     for extent in [(cols - 1) as f32 * scale.x, (rows - 1) as f32 * scale.z] {
         if !extent.is_finite() || extent <= 0.0 || extent > limit {
             return Err(validation::invalid(

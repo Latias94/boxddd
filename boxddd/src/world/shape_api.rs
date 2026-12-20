@@ -681,7 +681,7 @@ pub(super) fn validate_proxy(
     transform: ffi::b3WorldTransform,
     compute: impl FnOnce(ffi::b3Transform) -> ffi::b3AABB,
 ) -> Result<()> {
-    let abi = validation::native_abi()?;
+    let abi = validation::native_abi();
     #[cfg(not(feature = "double-precision"))]
     let bounds = compute(transform);
     #[cfg(feature = "double-precision")]
@@ -692,10 +692,12 @@ pub(super) fn validate_proxy(
     let lo = bounds.lowerBound;
     let hi = bounds.upperBound;
     let p = transform.p;
-    let margin = abi.aabb_margin.max(abi.speculative_distance);
+    let units = validation::length_units_per_meter()?;
+    let distance = abi.speculative_distance(units);
+    let margin = abi.aabb_margin(units).max(distance);
     for (lower, upper, _origin) in [(lo.x, hi.x, p.x), (lo.y, hi.y, p.y), (lo.z, hi.z, p.z)] {
-        let lower = lower - abi.speculative_distance;
-        let upper = upper + abi.speculative_distance;
+        let lower = lower - distance;
+        let upper = upper + distance;
         #[cfg(feature = "double-precision")]
         let (lower, upper) = {
             // b3OffsetAABB rounds each endpoint outwards on the float tree.
@@ -709,7 +711,7 @@ pub(super) fn validate_proxy(
             )
         };
         let span = (upper + margin) - (lower - margin);
-        if !span.is_finite() || !(0.0..abi.huge).contains(&span) {
+        if !span.is_finite() || !(0.0..abi.huge(units)).contains(&span) {
             return Err(validation::invalid(
                 "shape.aabb",
                 InvalidValueReason::OutOfRange,

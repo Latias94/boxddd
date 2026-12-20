@@ -10,7 +10,7 @@ pub use compound::*;
 pub use geometry::*;
 pub use height_field::*;
 pub use hull::*;
-pub(crate) use layout::{allocation, geometry_abi};
+pub(crate) use layout::allocation;
 pub use layout::{
     validate_grid_mesh_layout, validate_grid_mesh_layout_with_options,
     validate_height_field_layout, validate_mesh_scale,
