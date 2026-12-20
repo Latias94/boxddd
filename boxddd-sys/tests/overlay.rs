@@ -44,7 +44,7 @@ fn partial_upstream_fix_is_drift() {
 
 #[test]
 fn vendored_overlays_accept_lf_and_crlf() {
-    assert_eq!(overlay::OVERLAYS.len(), 10);
+    assert_eq!(overlay::OVERLAYS.len(), 11);
     for &(name, prepare) in overlay::OVERLAYS {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("third-party/box3d/src")

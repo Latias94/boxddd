@@ -6,6 +6,7 @@ pub type PrepareOverlay = fn(&Path, &str) -> String;
 pub const OVERLAYS: &[(&str, PrepareOverlay)] = &[
     ("body.c", prepare_body_c),
     ("height_field.c", prepare_height_field_c),
+    ("hull.c", prepare_hull_c),
     ("joint.c", prepare_joint_c),
     ("mesh.c", prepare_mesh_c),
     ("recording.c", prepare_recording_c),
@@ -49,11 +50,220 @@ pub fn patch_c_source(
     Some(source)
 }
 
+/// Reject degenerate or overflowing hull mass properties cleanly instead of asserting.
+pub fn prepare_hull_c(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                "#include <stddef.h>",
+                "#include <stddef.h>\n#include <math.h>",
+            ),
+            (
+                r#"	B3_VALIDATE( volume > 0.0f );
+
+	b3Vec3 localCenter = volume > 0.0f ? b3MulSV( 0.25f / volume, center ) : b3Vec3_zero;
+	center = b3Add( localCenter, origin );
+
+	float radius = FLT_MAX;
+	for ( int faceIndex = 0; faceIndex < faceCount; ++faceIndex )
+	{
+		b3Plane plane = planes[faceIndex];
+		float distance = b3PlaneSeparation( plane, center );
+		B3_VALIDATE( distance < 0.0f );
+
+		radius = b3MinFloat( radius, -distance );
+	}
+
+	B3_VALIDATE( 0.0f < radius && radius < FLT_MAX );"#,
+                r#"	if ( !( volume > 0.0f ) || !isfinite( volume ) )
+	{
+		return false;
+	}
+
+	b3Vec3 localCenter = b3MulSV( 0.25f / volume, center );
+	center = b3Add( localCenter, origin );
+	if ( !b3IsValidVec3( center ) )
+	{
+		return false;
+	}
+
+	float radius = FLT_MAX;
+	for ( int faceIndex = 0; faceIndex < faceCount; ++faceIndex )
+	{
+		b3Plane plane = planes[faceIndex];
+		float distance = b3PlaneSeparation( plane, center );
+		if ( !( distance < 0.0f ) || !isfinite( distance ) )
+		{
+			return false;
+		}
+
+		radius = b3MinFloat( radius, -distance );
+	}
+
+	if ( !( 0.0f < radius && radius < FLT_MAX ) )
+	{
+		return false;
+	}"#,
+            ),
+            (
+                r#"	if ( mass <= 0.0f )
+	{
+		return false;
+	}"#,
+                r#"	if ( !( mass > 0.0f ) || !isfinite( mass ) || !( area > 0.0f ) || !isfinite( area ) ||
+		 !b3IsValidVec3( centralInertia.cx ) || !b3IsValidVec3( centralInertia.cy ) || !b3IsValidVec3( centralInertia.cz ) )
+	{
+		return false;
+	}"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Guard optional pre-solve callbacks in CCD and make speed clamping + gyroscopic
+/// torque overflow-safe so extreme forces or angular speeds never synthesize NaN.
 pub fn prepare_solver_c(original: &Path, source: &str) -> String {
-    let needle = "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    let replacement = "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )";
-    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
-        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+    const SAFE_CLAMP: &str = r#"#include <math.h>
+
+static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
+{
+	float lenSq = b3Dot( v, v );
+	if ( isfinite( lenSq ) && lenSq <= maxSpeed * maxSpeed )
+	{
+		return v;
+	}
+	b3Vec3 dir = v;
+	if ( isinf( dir.x ) || isinf( dir.y ) || isinf( dir.z ) )
+	{
+		dir.x = isinf( dir.x ) ? ( dir.x > 0.0f ? 1.0f : -1.0f ) : 0.0f;
+		dir.y = isinf( dir.y ) ? ( dir.y > 0.0f ? 1.0f : -1.0f ) : 0.0f;
+		dir.z = isinf( dir.z ) ? ( dir.z > 0.0f ? 1.0f : -1.0f ) : 0.0f;
+	}
+	else if ( !b3IsValidVec3( dir ) )
+	{
+		*capped = true;
+		return b3Vec3_zero;
+	}
+	else
+	{
+		float maxAbs = b3MaxFloat( fabsf( dir.x ), b3MaxFloat( fabsf( dir.y ), fabsf( dir.z ) ) );
+		if ( !( maxAbs > 0.0f ) )
+		{
+			return b3Vec3_zero;
+		}
+		dir = b3MulSV( 1.0f / maxAbs, dir );
+	}
+	*capped = true;
+	float len = b3Length( dir );
+	return len > 0.0f ? b3MulSV( maxSpeed / len, dir ) : b3Vec3_zero;
+}"#;
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                "#include <stddef.h>",
+                &format!("#include <stddef.h>\n{SAFE_CLAMP}"),
+            ),
+            (
+                r#"		b3Vec3 linearVelocityDelta = b3Blend2( h * sim->invMass, sim->force, h * gravityScale, gravity );
+		v = b3MulAdd( linearVelocityDelta, linearDamping, v );
+
+		b3Vec3 angularVelocityDelta = b3MulSV( h, b3MulMV( sim->invInertiaWorld, sim->torque ) );
+		w = b3MulAdd( angularVelocityDelta, angularDamping, w );"#,
+                r#"		b3Vec3 linearVelocityDelta = b3Blend2( h * sim->invMass, sim->force, h * gravityScale, gravity );
+		v = b3MulAdd( linearVelocityDelta, linearDamping, v );
+		if ( !b3IsValidVec3( v ) )
+		{
+			bool capped = false;
+			v = b3ClampSpeedSafe( v, context->maxLinearVelocity, &capped );
+			if ( capped )
+			{
+				state->flags |= b3_isSpeedCapped;
+			}
+		}
+
+		b3Vec3 angularVelocityDelta = b3MulSV( h, b3MulMV( sim->invInertiaWorld, sim->torque ) );
+		w = b3MulAdd( angularVelocityDelta, angularDamping, w );
+		if ( !b3IsValidVec3( w ) )
+		{
+			bool capped = false;
+			w = b3ClampSpeedSafe( w, B3_MAX_ROTATION * context->inv_dt, &capped );
+			if ( capped )
+			{
+				state->flags |= b3_isSpeedCapped;
+			}
+		}"#,
+            ),
+            (
+                r#"				omega2 = b3Sub( omega2, b3Solve3( J, b ) );
+			}
+
+			w = b3RotateVector( q, omega2 );"#,
+                r#"				b3Vec3 nextOmega = b3Sub( omega2, b3Solve3( J, b ) );
+				if ( !b3IsValidVec3( nextOmega ) )
+				{
+					omega2 = omega1;
+					break;
+				}
+				omega2 = nextOmega;
+			}
+
+			b3Vec3 nextW = b3RotateVector( q, omega2 );
+			if ( b3IsValidVec3( nextW ) )
+			{
+				w = nextW;
+			}"#,
+            ),
+            (
+                r#"		// Clamp to max linear speed
+		if ( b3Dot( v, v ) > maxLinearSpeedSquared )
+		{
+			float ratio = maxLinearSpeed / b3Length( v );
+			v = b3MulSV( ratio, v );
+			state->flags |= b3_isSpeedCapped;
+		}
+
+		// Clamp to max angular speed
+		if ( b3Dot( w, w ) > maxAngularSpeedSquared && ( state->flags & b3_allowFastRotation ) == 0 )
+		{
+			float ratio = maxAngularSpeed / b3Length( w );
+			w = b3MulSV( ratio, w );
+			state->flags |= b3_isSpeedCapped;
+		}"#,
+                r#"		// Clamp to max linear speed without 0 * Inf = NaN
+		{
+			bool capped = false;
+			v = b3ClampSpeedSafe( v, maxLinearSpeed, &capped );
+			if ( capped )
+			{
+				state->flags |= b3_isSpeedCapped;
+			}
+		}
+
+		// Clamp to max angular speed without 0 * Inf = NaN
+		if ( ( state->flags & b3_allowFastRotation ) == 0 || !b3IsValidVec3( w ) )
+		{
+			bool capped = false;
+			w = b3ClampSpeedSafe( w, maxAngularSpeed, &capped );
+			if ( capped )
+			{
+				state->flags |= b3_isSpeedCapped;
+			}
+		}"#,
+            ),
+            (
+                "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
+                "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
+            ),
+        ],
+    )
+    .unwrap()
 }
 
 pub fn prepare_timer_c(original: &Path, source: &str) -> String {
@@ -94,13 +304,34 @@ pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
     .unwrap_or_else(|| source.replace("\r\n", "\n"))
 }
 
-/// Sync world center and awake velocity when removing the last shape zeroes `localCenter`.
+/// Sync world center and awake velocity when removing the last shape zeroes `localCenter`,
+/// and saturate accumulated force/torque so repeated finite loads never store +/-Inf.
 pub fn prepare_body_c(original: &Path, source: &str) -> String {
-    let needle = r#"	if ( body->headShapeId == B3_NULL_INDEX )
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                "#include <stddef.h>",
+                r#"#include <stddef.h>
+#include <float.h>
+
+static b3Vec3 b3AddSaturateVec3( b3Vec3 a, b3Vec3 b )
+{
+	b3Vec3 r = b3Add( a, b );
+	r.x = b3ClampFloat( r.x, -FLT_MAX, FLT_MAX );
+	r.y = b3ClampFloat( r.y, -FLT_MAX, FLT_MAX );
+	r.z = b3ClampFloat( r.z, -FLT_MAX, FLT_MAX );
+	return r;
+}"#,
+            ),
+            (
+                r#"	if ( body->headShapeId == B3_NULL_INDEX )
 	{
 		return;
-	}"#;
-    let replacement = r#"	if ( body->headShapeId == B3_NULL_INDEX )
+	}"#,
+                r#"	if ( body->headShapeId == B3_NULL_INDEX )
 	{
 		b3Pos oldCenter = bodySim->center;
 		bodySim->center = bodySim->transform.p;
@@ -113,9 +344,41 @@ pub fn prepare_body_c(original: &Path, source: &str) -> String {
 			state->linearVelocity = b3Add( state->linearVelocity, deltaLinear );
 		}
 		return;
-	}"#;
-    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
-        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+	}"#,
+            ),
+            (
+                r#"		bodySim->force = b3Add( bodySim->force, force );
+		bodySim->torque = b3Add( bodySim->torque, b3Cross( b3SubPos( point, bodySim->center ), force ) );"#,
+                r#"		bodySim->force = b3AddSaturateVec3( bodySim->force, force );
+		bodySim->torque = b3AddSaturateVec3( bodySim->torque, b3Cross( b3SubPos( point, bodySim->center ), force ) );"#,
+            ),
+            (
+                r#"		b3BodySim* bodySim = b3GetBodySim( world, body );
+		bodySim->force = b3Add( bodySim->force, force );
+	}
+}
+
+void b3Body_ApplyTorque"#,
+                r#"		b3BodySim* bodySim = b3GetBodySim( world, body );
+		bodySim->force = b3AddSaturateVec3( bodySim->force, force );
+	}
+}
+
+void b3Body_ApplyTorque"#,
+            ),
+            (
+                r#"		b3BodySim* bodySim = b3GetBodySim( world, body );
+		bodySim->torque = b3Add( bodySim->torque, torque );
+	}
+}"#,
+                r#"		b3BodySim* bodySim = b3GetBodySim( world, body );
+		bodySim->torque = b3AddSaturateVec3( bodySim->torque, torque );
+	}
+}"#,
+            ),
+        ],
+    )
+    .unwrap()
 }
 
 /// Zero the geometry union on every shape slot before raw snapshot serialization
@@ -297,10 +560,56 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
 		boxRowTail = minRow;
 		boxRowHead = maxRow;
 	}"#),
-        ("boxRowTail = (int)floorf( ( rowIntercept - 2.0f * signZ * shapeExtents.z ) / scale.z );",
-         "boxRowTail = b3HeightFieldCastCell( rowIntercept - 2.0 * signZ * shapeExtents.z, scale.z, rows );"),
-        ("boxColumnTail = (int)floorf( ( columnIntercept - 2.0f * signX * shapeExtents.x ) / scale.x );",
-         "boxColumnTail = b3HeightFieldCastCell( columnIntercept - 2.0 * signX * shapeExtents.x, scale.x, columns );"),
+        (r#"			if ( shapeExtents.z == 0.0f )
+			{
+				// Single row
+				boxRowTail = boxRowHead;
+			}
+			else
+			{
+				// Rasterize shape row
+				float rowIntercept = clampedStart.z + nextFractionX * clampedDelta.z;
+				boxRowTail = (int)floorf( ( rowIntercept - 2.0f * signZ * shapeExtents.z ) / scale.z );
+			}"#,
+         r#"			if ( deltaRow != 0 )
+			{
+				if ( shapeExtents.z == 0.0f )
+				{
+					// Single row
+					boxRowTail = boxRowHead;
+				}
+				else
+				{
+					// Rasterize shape row
+					float rowIntercept = clampedStart.z + nextFractionX * clampedDelta.z;
+					boxRowTail = b3HeightFieldCastCell( rowIntercept - 2.0 * signZ * shapeExtents.z, scale.z, rows );
+				}
+			}"#),
+        (r#"			if ( shapeExtents.x == 0.0f )
+			{
+				// Single column
+				boxColumnTail = boxColumnHead;
+			}
+			else
+			{
+				// Rasterize shape column
+				float columnIntercept = clampedStart.x + nextFractionZ * clampedDelta.x;
+				boxColumnTail = (int)floorf( ( columnIntercept - 2.0f * signX * shapeExtents.x ) / scale.x );
+			}"#,
+         r#"			if ( deltaColumn != 0 )
+			{
+				if ( shapeExtents.x == 0.0f )
+				{
+					// Single column
+					boxColumnTail = boxColumnHead;
+				}
+				else
+				{
+					// Rasterize shape column
+					float columnIntercept = clampedStart.x + nextFractionZ * clampedDelta.x;
+					boxColumnTail = b3HeightFieldCastCell( columnIntercept - 2.0 * signX * shapeExtents.x, scale.x, columns );
+				}
+			}"#),
         // Once a clamped axis reaches the last cell, allow the other to finish.
         ("nextFractionX += deltaAlphaX;", "nextFractionX = boxColumnHead == columnEnd ? FLT_MAX : nextFractionX + deltaAlphaX;"),
         ("nextFractionZ += deltaAlphaZ;", "nextFractionZ = boxRowHead == rowEnd ? FLT_MAX : nextFractionZ + deltaAlphaZ;"),

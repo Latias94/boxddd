@@ -14,25 +14,28 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("bindgen") => match args.next().as_deref() {
-            None => refresh_bindings(false),
-            Some("--check") if args.next().is_none() => refresh_bindings(true),
-            Some("-h" | "--help") if args.next().is_none() => {
-                eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
-                Ok(())
-            }
-            Some(other) => Err(format!(
-                "unknown or unexpected bindgen argument: {other}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
-            )
-            .into()),
-        },
-        Some("help" | "-h" | "--help") | None => {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        [] | ["help" | "-h" | "--help"] => {
             eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
             Ok(())
         }
-        Some(other) => Err(format!("unknown xtask command: {other}").into()),
+        ["bindgen"] => refresh_bindings(false),
+        ["bindgen", "--check"] => refresh_bindings(true),
+        ["bindgen", "-h" | "--help"] => {
+            eprintln!("Usage:\n  cargo run -p xtask -- bindgen [--check]");
+            Ok(())
+        }
+        ["bindgen", "--check" | "-h" | "--help", extra, ..] => Err(format!(
+            "unknown or unexpected bindgen argument: {extra}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+        )
+        .into()),
+        ["bindgen", other, ..] => Err(format!(
+            "unknown or unexpected bindgen argument: {other}\nUsage:\n  cargo run -p xtask -- bindgen [--check]"
+        )
+        .into()),
+        [other, ..] => Err(format!("unknown xtask command: {other}").into()),
     }
 }
 
