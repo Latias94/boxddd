@@ -22,7 +22,7 @@ pub struct BoxdddDebugDrawSettings {
 #[derive(Resource, Clone, Debug, Default)]
 pub struct BoxdddDebugDrawFrame {
     frame: boxddd::DebugDrawFrame,
-    asset_revision: Option<u64>,
+    asset_cursor: Option<(u64, u64)>,
     assets: HashMap<boxddd::DebugShapeHandle, boxddd::DebugShapeAsset>,
 }
 
@@ -68,7 +68,7 @@ impl BoxdddDebugDrawFrame {
     /// snapshot, including shapes with no new lifecycle events.
     pub fn clear_cached_assets(&mut self) {
         self.assets.clear();
-        self.asset_revision = None;
+        self.asset_cursor = None;
     }
 
     /// Clears both the current frame and all cached debug shape assets.
@@ -78,11 +78,13 @@ impl BoxdddDebugDrawFrame {
     }
 
     fn sync_assets(&mut self, store: &boxddd::DebugAssetStore) {
+        let store_id = store.store_id();
         let revision = store.revision();
+        debug_assert_eq!(self.frame.store_id, store_id);
         debug_assert_eq!(self.frame.revision, revision);
         // The native frame drain is shared by all readers. Keep our own cursor so
         // another reader, a failed draw or a renderer reset cannot lose changes.
-        let Some(previous) = self.asset_revision else {
+        let Some((_, previous)) = self.asset_cursor.filter(|&(id, _)| id == store_id) else {
             self.assets.clear();
             self.assets.extend(
                 store
@@ -90,7 +92,7 @@ impl BoxdddDebugDrawFrame {
                     .into_iter()
                     .map(|asset| (asset.handle, asset)),
             );
-            self.asset_revision = Some(revision);
+            self.asset_cursor = Some((store_id, revision));
             return;
         };
         if previous == revision {
@@ -109,7 +111,7 @@ impl BoxdddDebugDrawFrame {
                 }
             }
         }
-        self.asset_revision = Some(revision);
+        self.asset_cursor = Some((store_id, revision));
     }
 
     fn record_missing_asset_diagnostics(&mut self) {

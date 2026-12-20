@@ -1,10 +1,10 @@
 //! Bevy resources that own the native physics world and plugin settings.
 
-use crate::components::{BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial};
+use crate::components::{BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial, RigidBody};
 use bevy_ecs::prelude::{Commands, Entity, Resource};
 use bevy_math::{Quat, Vec3};
 use boxddd::{BodyId, Foundation, JointId, ShapeId, World};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How the plugin reports recoverable errors from fixed-update systems.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -103,6 +103,10 @@ impl BoxdddPhysicsContext {
         self.runtime.as_mut().map(|runtime| &mut runtime.world)
     }
 
+    pub(crate) fn world_and_registry_mut(&mut self) -> Option<(&mut World, &mut PhysicsRegistry)> {
+        Some((&mut self.runtime.as_mut()?.world, &mut self.registry))
+    }
+
     /// Returns the Foundation paired with the native world, if startup succeeded.
     pub fn foundation(&self) -> Option<&'static Foundation> {
         self.runtime.as_ref().map(|runtime| runtime.foundation)
@@ -135,6 +139,7 @@ impl BoxdddPhysicsContext {
 #[derive(Debug, Default)]
 pub(crate) struct PhysicsRegistry {
     bodies: HashMap<BodyId, BodyEntry>,
+    pub(crate) pending_body_types: BTreeMap<Entity, (BodyId, RigidBody)>,
     shapes: HashMap<ShapeId, ShapeEntry>,
     joints: HashMap<JointId, JointEntry>,
 }
@@ -252,6 +257,7 @@ impl PhysicsRegistry {
         let Some(body) = self.bodies.remove(&id) else {
             return;
         };
+        self.pending_body_types.remove(&body.entity);
         for shape in body.shapes {
             if let Some(entry) = self.shapes.remove(&shape) {
                 commands.entity(entry.entity).try_remove::<BoxdddShape>();

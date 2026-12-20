@@ -1,6 +1,7 @@
 //! Fixed-update systems registered by [`crate::BoxdddPhysicsPlugin`].
 
 mod cleanup;
+mod mesh;
 pub(crate) use cleanup::*;
 
 use crate::components::{
@@ -16,10 +17,11 @@ use crate::messages::{
     BoxdddSensorEndMessage,
 };
 use crate::resources::{
-    BoxdddPhysicsContext, BoxdddPhysicsSettings, ShapeDescriptor, ShapeLocalTransform,
+    BoxdddPhysicsContext, BoxdddPhysicsSettings, PhysicsRegistry, ShapeDescriptor,
+    ShapeLocalTransform,
 };
 use bevy_ecs::hierarchy::ChildOf;
-use bevy_ecs::message::MessageWriter;
+use bevy_ecs::message::{Message, MessageWriter};
 use bevy_ecs::prelude::{
     Changed, Commands, DetectChanges, Entity, NonSend, NonSendMut, Or, Query, Ref, Res, With,
     Without,
@@ -30,9 +32,9 @@ use bevy_time::{Fixed, Time};
 use bevy_transform::components::Transform;
 use boxddd::{
     BodyId, BodyType, BoxHull, Capsule as BoxdddCapsule, Compound, DistanceJointDef,
-    FilterJointDef, HeightField, Hull, JointId, MeshData, MotionLockJointDef, MotorJointDef,
-    MoverJointDef, ParallelJointDef, PogoJointDef, PrismaticJointDef, RevoluteJointDef, ShapeDef,
-    ShapeId, Sphere as BoxdddSphere, SphericalJointDef, TireJointDef, Transform as BoxdddTransform,
+    FilterJointDef, HeightField, Hull, JointId, MotionLockJointDef, MotorJointDef, MoverJointDef,
+    ParallelJointDef, PogoJointDef, PrismaticJointDef, RevoluteJointDef, ShapeDef, ShapeId,
+    Sphere as BoxdddSphere, SphericalJointDef, TireJointDef, Transform as BoxdddTransform,
     WeldJointDef, WheelJointDef,
 };
 
@@ -198,26 +200,33 @@ pub fn apply_body_settings(
 }
 
 /// Updates existing native bodies in place before applying inputs or stepping.
+/// Failed requests are retried after collider cleanup on each fixed tick until
+/// the requested type changes, the transition succeeds, or the body is removed.
 pub fn apply_body_types(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: Query<(Entity, Ref<BoxdddBody>, &RigidBody), Changed<RigidBody>>,
 ) {
-    let Some(world) = context.world_mut() else {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
         return;
     };
+    // A newer request supersedes an incompatible one before either is applied.
     for (entity, body, kind) in &bodies {
-        if body.is_added() {
-            continue;
+        if !body.is_added() {
+            registry
+                .pending_body_types
+                .insert(entity, (body.id(), *kind));
         }
-        apply_control_result(
-            &settings,
-            &mut errors,
-            entity,
-            world.set_body_type(body.id(), (*kind).into()),
-        );
     }
+    registry
+        .pending_body_types
+        .retain(|&entity, &mut (id, kind)| {
+            let result = world.set_body_type(id, kind.into());
+            let retry = result.is_err();
+            apply_control_result(&settings, &mut errors, entity, result);
+            retry
+        });
 }
 
 /// Creates native Box3D shapes for entities with [`Collider`] but no [`BoxdddShape`].
@@ -449,12 +458,14 @@ pub fn sync_bevy_transforms_to_boxddd(
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: BevyToPhysicsBodyQuery,
 ) {
-    let Some(world) = context.world_mut() else {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
         return;
     };
 
     for (entity, body, transform, sync_mode, rigid_body) in &bodies {
-        if effective_sync_mode(sync_mode, rigid_body) != TransformSyncMode::BevyToPhysics {
+        if effective_sync_mode(world, registry, entity, sync_mode, rigid_body)
+            != TransformSyncMode::BevyToPhysics
+        {
             continue;
         }
 
@@ -513,47 +524,62 @@ pub fn publish_physics_messages(
         return;
     };
 
+    let mut read_error = |error| {
+        report_error(
+            &settings,
+            &mut messages.errors,
+            BoxdddErrorMessage {
+                operation: BoxdddOperation::ReadEvents,
+                entity: None,
+                error,
+            },
+        );
+    };
     let body = world.with_body_events_view(|events| {
-        for event in events {
+        publish_events(events, &mut messages.body_moves, &mut read_error, |event| {
             let body_id = event.body_id()?;
-            messages.body_moves.write(BoxdddBodyMoveMessage {
+            Ok(BoxdddBodyMoveMessage {
                 body_id,
                 entity: context.body_entity(body_id),
                 transform: event.transform(),
                 fell_asleep: event.fell_asleep(),
-            });
-        }
-        Ok(())
+            })
+        });
     });
     let contact = world.with_contact_events_view(|begin, end, hit| {
-        for event in begin {
+        publish_events(
+            begin,
+            &mut messages.contact_begin,
+            &mut read_error,
+            |event| {
+                let shape_a = event.shape_a()?;
+                let shape_b = event.shape_b()?;
+                Ok(BoxdddContactBeginMessage {
+                    shape_a,
+                    shape_b,
+                    entity_a: context.shape_entity(shape_a),
+                    entity_b: context.shape_entity(shape_b),
+                    contact_id: event.contact_id()?,
+                })
+            },
+        );
+
+        publish_events(end, &mut messages.contact_end, &mut read_error, |event| {
             let shape_a = event.shape_a()?;
             let shape_b = event.shape_b()?;
-            messages.contact_begin.write(BoxdddContactBeginMessage {
+            Ok(BoxdddContactEndMessage {
                 shape_a,
                 shape_b,
                 entity_a: context.shape_entity(shape_a),
                 entity_b: context.shape_entity(shape_b),
                 contact_id: event.contact_id()?,
-            });
-        }
+            })
+        });
 
-        for event in end {
+        publish_events(hit, &mut messages.contact_hit, &mut read_error, |event| {
             let shape_a = event.shape_a()?;
             let shape_b = event.shape_b()?;
-            messages.contact_end.write(BoxdddContactEndMessage {
-                shape_a,
-                shape_b,
-                entity_a: context.shape_entity(shape_a),
-                entity_b: context.shape_entity(shape_b),
-                contact_id: event.contact_id()?,
-            });
-        }
-
-        for event in hit {
-            let shape_a = event.shape_a()?;
-            let shape_b = event.shape_b()?;
-            messages.contact_hit.write(BoxdddContactHitMessage {
+            Ok(BoxdddContactHitMessage {
                 shape_a,
                 shape_b,
                 entity_a: context.shape_entity(shape_a),
@@ -564,45 +590,58 @@ pub fn publish_physics_messages(
                 approach_speed: event.approach_speed(),
                 user_material_id_a: event.user_material_id_a(),
                 user_material_id_b: event.user_material_id_b(),
-            });
-        }
-        Ok(())
+            })
+        });
     });
     let sensor = world.with_sensor_events_view(|begin, end| {
-        for event in begin {
-            let sensor_shape = event.sensor_shape()?;
-            let visitor_shape = event.visitor_shape()?;
-            messages.sensor_begin.write(BoxdddSensorBeginMessage {
-                sensor_shape,
-                visitor_shape,
-                sensor_entity: context.shape_entity(sensor_shape),
-                visitor_entity: context.shape_entity(visitor_shape),
-            });
-        }
+        publish_events(
+            begin,
+            &mut messages.sensor_begin,
+            &mut read_error,
+            |event| {
+                let sensor_shape = event.sensor_shape()?;
+                let visitor_shape = event.visitor_shape()?;
+                Ok(BoxdddSensorBeginMessage {
+                    sensor_shape,
+                    visitor_shape,
+                    sensor_entity: context.shape_entity(sensor_shape),
+                    visitor_entity: context.shape_entity(visitor_shape),
+                })
+            },
+        );
 
-        for event in end {
+        publish_events(end, &mut messages.sensor_end, &mut read_error, |event| {
             let sensor_shape = event.sensor_shape()?;
             let visitor_shape = event.visitor_shape()?;
-            messages.sensor_end.write(BoxdddSensorEndMessage {
+            Ok(BoxdddSensorEndMessage {
                 sensor_shape,
                 visitor_shape,
                 sensor_entity: context.shape_entity(sensor_shape),
                 visitor_entity: context.shape_entity(visitor_shape),
-            });
-        }
-        Ok(())
+            })
+        });
     });
     for result in [body, contact, sensor] {
-        if let Err(error) = result.flatten() {
-            report_error(
-                &settings,
-                &mut messages.errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::ReadEvents,
-                    entity: None,
-                    error,
-                },
-            );
+        if let Err(error) = result {
+            read_error(error);
+        }
+    }
+}
+
+// Resolve each entry independently. An ambiguous retired handle must not
+// discard the rest of the view, including subsequent event kinds.
+fn publish_events<E, M: Message>(
+    events: impl Iterator<Item = E>,
+    writer: &mut MessageWriter<M>,
+    read_error: &mut impl FnMut(boxddd::Error),
+    resolve: impl Fn(E) -> boxddd::Result<M>,
+) {
+    for event in events {
+        match resolve(event) {
+            Ok(message) => {
+                writer.write(message);
+            }
+            Err(error) => read_error(error),
         }
     }
 }
@@ -620,7 +659,9 @@ pub fn sync_boxddd_transforms_to_bevy(
     let Some(world) = context.world() else { return };
 
     for (entity, body, mut transform, sync_mode, rigid_body) in &mut bodies {
-        if effective_sync_mode(sync_mode, rigid_body) != TransformSyncMode::PhysicsToBevy {
+        if effective_sync_mode(world, &context.registry, entity, sync_mode, rigid_body)
+            != TransformSyncMode::PhysicsToBevy
+        {
             continue;
         }
 
@@ -672,6 +713,9 @@ fn create_shape(
         return Err(invalid_combination("collider.body_type"));
     }
 
+    if local_transform != ShapeLocalTransform::IDENTITY {
+        to_boxddd_quat(local_transform.rotation)?;
+    }
     match collider {
         Collider::Cuboid { half_extents } => {
             let hull = if local_transform == ShapeLocalTransform::IDENTITY {
@@ -689,7 +733,10 @@ fn create_shape(
         Collider::Sphere { radius, center } => world.create_sphere_shape(
             body_id,
             shape_def,
-            &BoxdddSphere::new(to_boxddd_vec3(center + local_transform.translation), radius),
+            &BoxdddSphere::new(
+                to_boxddd_vec3(transform_local_point(local_transform, center)),
+                radius,
+            ),
         ),
         Collider::Capsule {
             point1,
@@ -709,16 +756,11 @@ fn create_shape(
             extent,
             scale,
             identify_edges,
-        } => world.create_mesh_shape(
-            body_id,
-            shape_def,
-            MeshData::box_mesh(
-                to_boxddd_vec3(center),
-                to_boxddd_vec3(extent),
-                identify_edges,
-            )?,
-            to_boxddd_vec3(scale),
-        ),
+        } => {
+            let (mesh, scale) =
+                mesh::box_mesh(center, extent, scale, identify_edges, local_transform)?;
+            world.create_mesh_shape(body_id, shape_def, mesh, to_boxddd_vec3(scale))
+        }
         Collider::MeshGrid {
             x_count,
             z_count,
@@ -726,22 +768,35 @@ fn create_shape(
             material_count,
             scale,
             identify_edges,
-        } => world.create_mesh_shape(
-            body_id,
-            shape_def,
-            MeshData::grid_mesh(x_count, z_count, cell_width, material_count, identify_edges)?,
-            to_boxddd_vec3(scale),
-        ),
+        } => {
+            let (mesh, scale) = mesh::grid_mesh(
+                x_count,
+                z_count,
+                cell_width,
+                material_count,
+                scale,
+                identify_edges,
+                local_transform,
+            )?;
+            world.create_mesh_shape(body_id, shape_def, mesh, to_boxddd_vec3(scale))
+        }
         Collider::HeightFieldGrid {
             row_count,
             column_count,
             scale,
             make_holes,
-        } => world.create_height_field_shape(
-            body_id,
-            shape_def,
-            HeightField::grid(row_count, column_count, to_boxddd_vec3(scale), make_holes)?,
-        ),
+        } => {
+            if local_transform != ShapeLocalTransform::IDENTITY {
+                return Err(invalid_combination(
+                    "collider.height_field_grid.local_transform",
+                ));
+            }
+            world.create_height_field_shape(
+                body_id,
+                shape_def,
+                HeightField::grid(row_count, column_count, to_boxddd_vec3(scale), make_holes)?,
+            )
+        }
         Collider::CompoundSphere {
             center,
             radius,
@@ -749,7 +804,13 @@ fn create_shape(
         } => world.create_compound_shape(
             body_id,
             shape_def,
-            Compound::single_sphere(BoxdddSphere::new(to_boxddd_vec3(center), radius), material)?,
+            Compound::single_sphere(
+                BoxdddSphere::new(
+                    to_boxddd_vec3(transform_local_point(local_transform, center)),
+                    radius,
+                ),
+                material,
+            )?,
         ),
         Collider::CreatedHull { hull } => world.create_transformed_hull_shape(
             body_id,
@@ -846,13 +907,29 @@ fn create_joint(
 }
 
 fn effective_sync_mode(
+    world: &boxddd::World,
+    registry: &PhysicsRegistry,
+    entity: Entity,
     mode: Option<&TransformSyncMode>,
     rigid_body: Option<&RigidBody>,
 ) -> TransformSyncMode {
-    mode.copied().unwrap_or(match rigid_body.copied() {
-        Some(RigidBody::Static | RigidBody::Kinematic) => TransformSyncMode::BevyToPhysics,
-        Some(RigidBody::Dynamic) | None => TransformSyncMode::PhysicsToBevy,
-    })
+    if let Some(mode) = mode {
+        return *mode;
+    }
+    let kind = if let Some(&(id, _)) = registry.pending_body_types.get(&entity) {
+        // A failed type change was already reported. Leave both transforms
+        // untouched if the native body is also unreadable.
+        let Ok(kind) = world.body_type(id) else {
+            return TransformSyncMode::None;
+        };
+        kind
+    } else {
+        rigid_body.copied().unwrap_or_default().into()
+    };
+    match kind {
+        BodyType::Static | BodyType::Kinematic => TransformSyncMode::BevyToPhysics,
+        BodyType::Dynamic => TransformSyncMode::PhysicsToBevy,
+    }
 }
 
 fn to_boxddd_local_transform(value: ShapeLocalTransform) -> boxddd::Result<BoxdddTransform> {

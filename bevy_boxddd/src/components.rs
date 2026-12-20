@@ -98,8 +98,9 @@ impl Default for BodySettings {
 /// Shape descriptor used to create a Box3D shape for a body entity.
 ///
 /// A collider may live on the same entity as [`RigidBody`] or on a child entity.
-/// Child collider transforms are interpreted as local offsets from the parent
-/// body entity.
+/// Child translation and rotation are relative to the parent body. Mesh scale
+/// is applied before this local pose. Bevy transform scale is ignored.
+/// See [`Self::HeightFieldGrid`] for the height-field restriction.
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub enum Collider {
     /// Box hull defined by half extents in local Bevy units.
@@ -111,7 +112,7 @@ pub enum Collider {
     Sphere {
         /// Sphere radius in local Bevy units.
         radius: f32,
-        /// Local-space center relative to the body.
+        /// Center in collider-local space.
         center: Vec3,
     },
     /// Capsule collider between two local-space endpoints.
@@ -129,27 +130,31 @@ pub enum Collider {
         center: Vec3,
         /// Positive mesh extents before scaling.
         extent: Vec3,
-        /// Positive Box3D mesh scale applied at shape creation.
+        /// Positive scale along the local mesh axes.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
     },
     /// Static grid mesh generated through `boxddd::MeshData`.
     MeshGrid {
-        /// Number of grid vertices along the X axis.
+        /// Number of grid cells along the X axis.
         x_count: i32,
-        /// Number of grid vertices along the Z axis.
+        /// Number of grid cells along the Z axis.
         z_count: i32,
         /// Spacing between adjacent grid vertices.
         cell_width: f32,
         /// Number of surface-material slots in the generated mesh.
         material_count: i32,
-        /// Positive Box3D mesh scale applied at shape creation.
+        /// Positive scale along the local mesh axes.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
     },
     /// Static height-field grid generated through `boxddd::HeightField`.
+    ///
+    /// Box3D anchors its sample grid to the body origin and axes. A child
+    /// with non-identity translation or rotation produces a `CreateShape`
+    /// error (`InvalidCombination`). Move or rotate the static body instead.
     HeightFieldGrid {
         /// Number of height-field rows.
         row_count: i32,
@@ -437,7 +442,11 @@ impl Collider {
                 if z_count < 2 {
                     return Err(out_of_range("collider.mesh_grid.z_count"));
                 }
-                if material_count <= 0 {
+                // Box3D uses signed 32-bit index counts and byte material slots.
+                if i64::from(x_count) * i64::from(z_count) > i64::from(i32::MAX / 6) {
+                    return Err(out_of_range("collider.mesh_grid.cell_count"));
+                }
+                if !(1..=i32::from(u8::MAX)).contains(&material_count) {
                     return Err(out_of_range("collider.mesh_grid.material_count"));
                 }
                 validate_positive_scalar("collider.mesh_grid.cell_width", cell_width)?;
@@ -566,8 +575,10 @@ impl BoxdddShape {
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct JointTarget {
     /// First Bevy entity containing a [`BoxdddBody`].
+    #[entities]
     pub body_a: Entity,
     /// Second Bevy entity containing a [`BoxdddBody`].
+    #[entities]
     pub body_b: Entity,
 }
 

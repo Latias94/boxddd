@@ -333,3 +333,44 @@ fn failed_draw_and_another_reader_cannot_consume_cache_updates() {
     );
     assert!(frame.diagnostics().is_empty());
 }
+
+#[test]
+fn replacing_world_reloads_assets_even_when_revision_and_handle_match() {
+    let mut app = physics_app(BoxdddDebugDrawSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let original = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::sphere(1.0)))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let cache = app.world().resource::<BoxdddDebugDrawFrame>();
+    let handle = first_shape_handle(cache).unwrap();
+    let (store_id, revision) = (cache.frame().store_id, cache.frame().revision);
+    assert!(matches!(
+        cache.asset(handle).unwrap().geometry.as_ref(),
+        boxddd::DebugShapeGeometry::Sphere { radius: 1.0, .. }
+    ));
+
+    app.world_mut().despawn(original);
+    let foundation = app
+        .world()
+        .get_non_send::<BoxdddPhysicsContext>()
+        .unwrap()
+        .foundation()
+        .unwrap();
+    let replacement = BoxdddPhysicsContext::new(foundation, app.world().resource()).unwrap();
+    app.insert_non_send(replacement);
+    app.world_mut()
+        .spawn((RigidBody::Static, Collider::sphere(2.0)));
+    app.update();
+    let cache = app.world().resource::<BoxdddDebugDrawFrame>();
+    assert_ne!(cache.frame().store_id, store_id);
+    assert_eq!(cache.frame().revision, revision);
+    assert_eq!(first_shape_handle(cache), Some(handle));
+    assert!(matches!(
+        cache.asset(handle).unwrap().geometry.as_ref(),
+        boxddd::DebugShapeGeometry::Sphere { radius: 2.0, .. }
+    ));
+}

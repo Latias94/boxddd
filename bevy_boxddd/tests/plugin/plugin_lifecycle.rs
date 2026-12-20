@@ -1,9 +1,10 @@
 use bevy_app::App;
 use bevy_boxddd::prelude::*;
+use bevy_ecs::entity::{EntityCloner, EntityHashMap};
 use bevy_ecs::hierarchy::ChildOf;
 use bevy_ecs::message::Messages;
 use bevy_math::Vec3;
-use bevy_time::{TimePlugin, TimeUpdateStrategy};
+use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use std::process::Command;
@@ -112,31 +113,37 @@ fn invalid_world_settings_emit_error_message() {
 
 #[test]
 fn invalid_fixed_timestep_settings_emit_error_message() {
-    let settings = BoxdddPhysicsSettings {
-        fixed_timestep_seconds: Some(0.0),
-        ..Default::default()
-    };
-    let mut app = physics_app(settings);
+    for seconds in [0.0, 1e-12, f64::MAX] {
+        let settings = BoxdddPhysicsSettings {
+            fixed_timestep_seconds: Some(seconds),
+            ..Default::default()
+        };
+        let mut app = physics_app(settings);
 
-    let messages = app
-        .world_mut()
-        .resource_mut::<Messages<BoxdddErrorMessage>>()
-        .drain()
-        .collect::<Vec<_>>();
-    assert!(messages.iter().any(|message| {
-        message.operation == BoxdddOperation::ConfigureFixedTimestep
-            && message.error
-                == boxddd::Error::InvalidValue {
-                    context: "physics.fixed_timestep_seconds",
-                    reason: boxddd::error::InvalidValueReason::OutOfRange,
-                }
-    }));
+        let messages = app
+            .world_mut()
+            .resource_mut::<Messages<BoxdddErrorMessage>>()
+            .drain()
+            .collect::<Vec<_>>();
+        assert!(messages.iter().any(|message| {
+            message.operation == BoxdddOperation::ConfigureFixedTimestep
+                && message.error
+                    == boxddd::Error::InvalidValue {
+                        context: "physics.fixed_timestep_seconds",
+                        reason: boxddd::error::InvalidValueReason::OutOfRange,
+                    }
+        }));
 
-    let context = app
-        .world()
-        .get_non_send::<BoxdddPhysicsContext>()
-        .expect("valid world context should still be inserted");
-    assert!(context.world().is_some());
+        let context = app
+            .world()
+            .get_non_send::<BoxdddPhysicsContext>()
+            .expect("valid world context should still be inserted");
+        assert!(context.world().is_some());
+        assert_eq!(
+            app.world().resource::<Time<Fixed>>().timestep(),
+            Time::<Fixed>::default().timestep()
+        );
+    }
 }
 
 #[test]
@@ -1075,11 +1082,13 @@ fn cloning_entities_creates_independent_native_handles() {
         .spawn((JointTarget::new(anchor, body), Joint::distance(1.0)))
         .id();
     run_fixed_frames(&mut app, 2);
-    let copy = app.world_mut().entity_mut(body).clone_and_spawn();
-    let link = app.world_mut().entity_mut(joint).clone_and_spawn();
-    app.world_mut()
-        .entity_mut(link)
-        .insert(JointTarget::new(anchor, copy));
+    let mut mapper = EntityHashMap::default();
+    for source in [anchor, body, joint] {
+        mapper.insert(source, app.world_mut().spawn_empty().id());
+    }
+    let mut cloner = EntityCloner::default();
+    let [anchor_copy, copy, link] = [anchor, body, joint]
+        .map(|source| cloner.clone_entity_mapped(app.world_mut(), source, &mut mapper));
     app.update();
     let ecs = app.world();
     let original_body = ecs.get::<BoxdddBody>(body).unwrap().id();
@@ -1087,7 +1096,21 @@ fn cloning_entities_creates_independent_native_handles() {
     let original_joint = ecs.get::<BoxdddJoint>(joint).unwrap().id();
     assert_ne!(original_body, ecs.get::<BoxdddBody>(copy).unwrap().id());
     assert_ne!(original_shape, ecs.get::<BoxdddShape>(copy).unwrap().id());
-    assert_ne!(original_joint, ecs.get::<BoxdddJoint>(link).unwrap().id());
+    let cloned_joint = ecs.get::<BoxdddJoint>(link).unwrap().id();
+    assert_ne!(original_joint, cloned_joint);
+    assert_eq!(
+        *ecs.get::<JointTarget>(link).unwrap(),
+        JointTarget::new(anchor_copy, copy)
+    );
+    let world = physics_world(&app);
+    assert_eq!(
+        world.joint_body_a(cloned_joint).unwrap(),
+        ecs.get::<BoxdddBody>(anchor_copy).unwrap().id()
+    );
+    assert_eq!(
+        world.joint_body_b(cloned_joint).unwrap(),
+        ecs.get::<BoxdddBody>(copy).unwrap().id()
+    );
     app.world_mut().entity_mut(link).despawn();
     app.world_mut().entity_mut(copy).despawn();
     app.update();

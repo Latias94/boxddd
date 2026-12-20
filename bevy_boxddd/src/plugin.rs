@@ -20,6 +20,7 @@ use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use bevy_time::{Fixed, Time};
 use boxddd::{Foundation, FoundationConfig};
+use std::time::Duration;
 
 /// Ordered phases of [`FixedUpdate`]. New native handles are visible after
 /// [`Self::Reconcile`]. Write control components before [`Self::Inputs`] or
@@ -106,8 +107,10 @@ impl Plugin for BoxdddPhysicsPlugin {
             .init_resource::<BoxdddDebugDrawFrame>();
 
         if let Some(seconds) = self.settings.fixed_timestep_seconds {
-            if seconds.is_finite() && seconds > 0.0 {
-                app.insert_resource(Time::<Fixed>::from_seconds(seconds));
+            if let Ok(duration) = Duration::try_from_secs_f64(seconds)
+                && !duration.is_zero()
+            {
+                app.insert_resource(Time::<Fixed>::from_duration(duration));
             } else {
                 let message = BoxdddErrorMessage {
                     operation: BoxdddOperation::ConfigureFixedTimestep,
@@ -172,7 +175,7 @@ impl Plugin for BoxdddPhysicsPlugin {
                         create_missing_bodies,
                         cleanup_removed_colliders,
                         cleanup_removed_joints,
-                        // Detach replaced static-only shapes before changing type.
+                        // Detach static-only shapes before new or retried type changes.
                         apply_body_types,
                         create_missing_shapes,
                         create_missing_joints,

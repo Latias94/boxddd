@@ -406,3 +406,99 @@ fn despawning_overlapping_body_publishes_sensor_end_with_survivor_mapping() {
             .any(|message| message.operation == BoxdddOperation::ReadEvents)
     );
 }
+
+#[test]
+fn ambiguous_contact_end_does_not_suppress_later_ends_or_hits() {
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::cuboid(10.0, 0.5, 2.0),
+        Transform::from_xyz(0.0, -0.5, 0.0),
+    ));
+    let material = PhysicsMaterial {
+        enable_contact_events: true,
+        enable_hit_events: true,
+        ..Default::default()
+    };
+    let [first, second] = [-3.0, 3.0].map(|x| {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Collider::sphere(0.5),
+                material,
+                Transform::from_xyz(x, 0.49, 0.0),
+            ))
+            .id()
+    });
+    let unrelated = app.world_mut().spawn(RigidBody::Static).id();
+    super::run_fixed_frames(&mut app, 2);
+    assert_eq!(
+        app.world()
+            .resource::<Messages<BoxdddContactBeginMessage>>()
+            .len(),
+        2
+    );
+    let [ambiguous, valid] =
+        [first, second].map(|entity| app.world().get::<BoxdddShape>(entity).unwrap().id());
+    let body = app.world().get::<BoxdddBody>(unrelated).unwrap().id();
+    {
+        // Retire the two observed contacts, then observe only the first again
+        // before both are destroyed. Only its end has ambiguous provenance.
+        let mut context = app
+            .world_mut()
+            .get_non_send_mut::<BoxdddPhysicsContext>()
+            .unwrap();
+        let world = context.world_mut().unwrap();
+        world
+            .set_body_type(body, boxddd::BodyType::Kinematic)
+            .unwrap();
+        assert_eq!(world.shape_contacts(ambiguous).unwrap().len(), 1);
+    }
+    for entity in [first, second] {
+        app.world_mut().entity_mut(entity).remove::<Collider>();
+    }
+    let incoming = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            material,
+            Transform::from_xyz(0.0, 0.49, 0.0),
+            LinearVelocity(-Vec3::Y * 10.0),
+        ))
+        .id();
+    app.update();
+    let errors = app
+        .world_mut()
+        .resource_mut::<Messages<BoxdddErrorMessage>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [BoxdddErrorMessage {
+                operation: BoxdddOperation::ReadEvents,
+                error: boxddd::Error::StaleHandle {
+                    kind: boxddd::error::HandleKind::Contact
+                },
+                ..
+            }]
+        ),
+        "{errors:?}"
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<Messages<BoxdddContactEndMessage>>()
+            .drain()
+            .any(|end| [end.shape_a, end.shape_b].contains(&valid))
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<Messages<BoxdddContactHitMessage>>()
+            .drain()
+            .any(|hit| [hit.entity_a, hit.entity_b].contains(&Some(incoming)))
+    );
+}

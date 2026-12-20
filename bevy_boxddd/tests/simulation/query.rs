@@ -1,7 +1,8 @@
 use super::{physics_app, run_fixed_frames};
 use bevy_app::App;
 use bevy_boxddd::prelude::*;
-use bevy_math::Vec3;
+use bevy_ecs::{hierarchy::ChildOf, message::Messages};
+use bevy_math::{Quat, Vec3};
 use bevy_transform::components::Transform;
 
 fn static_sphere(app: &mut App, position: Vec3, radius: f32) -> bevy_ecs::entity::Entity {
@@ -117,4 +118,102 @@ fn query_filter_mask_excludes_shapes() {
     )
     .unwrap();
     assert!(excluded.is_empty());
+}
+
+#[test]
+fn child_colliders_rotate_local_geometry_before_translation() {
+    let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    for (collider, offset, point, direction) in [
+        (
+            Collider::Sphere {
+                center: Vec3::X,
+                radius: 0.25,
+            },
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.25, 0.0),
+            Vec3::NEG_Y,
+        ),
+        (
+            Collider::compound_sphere(Vec3::X, 0.25, boxddd::SurfaceMaterial::default()),
+            Vec3::X * 4.0,
+            Vec3::new(4.0, 1.25, 0.0),
+            Vec3::NEG_Y,
+        ),
+        (
+            Collider::mesh_box(
+                Vec3::X,
+                Vec3::new(0.5, 0.25, 0.25),
+                Vec3::new(2.0, 1.0, 1.0),
+                true,
+            ),
+            Vec3::X * 4.0,
+            Vec3::new(4.1, 3.0, 0.0),
+            Vec3::NEG_Y,
+        ),
+        (
+            Collider::mesh_grid(4, 2, 1.0, 2, Vec3::ONE, true),
+            Vec3::X * 4.0,
+            Vec3::new(4.0, 1.25, 0.1),
+            Vec3::X,
+        ),
+    ] {
+        let mut app = physics_app(BoxdddPhysicsSettings::default());
+        let parent = app.world_mut().spawn(RigidBody::Static).id();
+        let child = app
+            .world_mut()
+            .spawn((
+                ChildOf(parent),
+                collider,
+                Transform::from_translation(offset).with_rotation(rotation),
+            ))
+            .id();
+        run_fixed_frames(&mut app, 2);
+        let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+        let hit = cast_ray_closest(
+            context,
+            point - direction,
+            direction * 2.0,
+            boxddd::QueryFilter::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("missing hit for {collider:?}"));
+        assert_eq!(hit.entity, Some(child));
+        assert!(hit.point.abs_diff_eq(point, 1e-4), "{collider:?}: {hit:?}");
+    }
+}
+
+#[test]
+fn height_field_rejects_child_offsets_without_creating_misplaced_geometry() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let parent = app.world_mut().spawn(RigidBody::Static).id();
+    let children = [
+        Transform::from_xyz(1.0, 0.0, 0.0),
+        Transform::from_rotation(Quat::from_rotation_x(0.5)),
+    ]
+    .map(|transform| {
+        app.world_mut()
+            .spawn((
+                ChildOf(parent),
+                Collider::height_field_grid(3, 3, Vec3::ONE, false),
+                transform,
+            ))
+            .id()
+    });
+    run_fixed_frames(&mut app, 2);
+    let errors = app
+        .world_mut()
+        .resource_mut::<Messages<BoxdddErrorMessage>>()
+        .drain()
+        .collect::<Vec<_>>();
+    for child in children {
+        assert!(app.world().get::<BoxdddShape>(child).is_none());
+        assert!(errors.contains(&BoxdddErrorMessage {
+            entity: Some(child),
+            operation: BoxdddOperation::CreateShape,
+            error: boxddd::Error::InvalidValue {
+                context: "collider.height_field_grid.local_transform",
+                reason: boxddd::error::InvalidValueReason::InvalidCombination,
+            },
+        }));
+    }
 }

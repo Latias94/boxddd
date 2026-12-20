@@ -1,4 +1,4 @@
-use super::physics_app;
+use super::{physics_app, physics_world, run_fixed_frames};
 use bevy_boxddd::prelude::*;
 use bevy_math::Vec3;
 use bevy_transform::components::Transform;
@@ -166,11 +166,100 @@ fn fixed_update_sets_expose_reconciled_handles_events_and_transforms_in_order() 
         Collider::cube(0.25),
         Transform::IDENTITY,
     ));
-    super::run_fixed_frames(&mut app, 2);
+    run_fixed_frames(&mut app, 2);
     assert!(
         !app.world()
             .resource::<BoxdddDebugDrawFrame>()
             .commands()
+            .is_empty()
+    );
+}
+
+#[test]
+fn failed_dynamic_transition_keeps_static_sync_and_retries_after_mesh_replacement() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::mesh_box(Vec3::ZERO, Vec3::ONE, Vec3::ONE, true),
+            Transform::IDENTITY,
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let body = app.world().get::<BoxdddBody>(entity).unwrap().id();
+
+    app.world_mut()
+        .entity_mut(entity)
+        .insert((RigidBody::Dynamic, Transform::from_xyz(0.0, 5.0, 0.0)));
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(world.body_type(body).unwrap(), boxddd::BodyType::Static);
+    assert_eq!(world.body_position(body).unwrap().y, 5.0);
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation.y,
+        5.0
+    );
+
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(Collider::sphere(0.5));
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(world.body_type(body).unwrap(), boxddd::BodyType::Dynamic);
+    assert!(world.body_linear_velocity(body).unwrap().y < 0.0);
+    let position = bevy_boxddd::to_bevy_pos(world.body_position(body).unwrap());
+    assert!(position.y < 5.0);
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation,
+        position
+    );
+}
+
+#[test]
+fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
+    use bevy_ecs::message::Messages;
+
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let [changed, removed] = std::array::from_fn(|_| {
+        app.world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::mesh_box(Vec3::ZERO, Vec3::ONE, Vec3::ONE, true),
+            ))
+            .id()
+    });
+    run_fixed_frames(&mut app, 2);
+    for entity in [changed, removed] {
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(RigidBody::Dynamic);
+    }
+    app.update();
+    let mut errors = app
+        .world_mut()
+        .resource_mut::<Messages<BoxdddErrorMessage>>();
+    assert_eq!(
+        errors
+            .drain()
+            .filter(|msg| msg.operation == BoxdddOperation::ApplyBodyControl)
+            .count(),
+        2
+    );
+
+    app.world_mut().despawn(removed);
+    app.world_mut()
+        .entity_mut(changed)
+        .insert((RigidBody::Kinematic, Collider::sphere(0.5)));
+    app.update();
+    let body = app.world().get::<BoxdddBody>(changed).unwrap().id();
+    assert_eq!(
+        physics_world(&app).body_type(body).unwrap(),
+        boxddd::BodyType::Kinematic
+    );
+    assert!(
+        app.world()
+            .resource::<Messages<BoxdddErrorMessage>>()
             .is_empty()
     );
 }
