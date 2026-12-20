@@ -260,7 +260,13 @@ fn collect_src_files(src_dir: &Path) -> Vec<PathBuf> {
             )
         })
         .filter_map(|entry| {
-            let path = entry.ok()?.path();
+            let entry = entry.unwrap_or_else(|err| {
+                panic!(
+                    "failed to read entry in Box3D source directory {}: {err}",
+                    src_dir.display()
+                )
+            });
+            let path = entry.path();
             let ext = path.extension().and_then(|e| e.to_str())?;
             matches!(ext, "c" | "h" | "inl").then_some(path)
         })

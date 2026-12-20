@@ -486,6 +486,26 @@ static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTran
 		b3AABB box2 = b3ComputeFatShapeAABB( fastShape, fastBodySim->transform, B3_SPECULATIVE_DISTANCE );"#,
             ),
             (
+                r#"		b3AABB sweptBox = b3AABB_Union( box1, box2 );
+		b3DynamicTree_Query( staticTree, sweptBox, B3_DEFAULT_MASK_BITS, false, b3ContinuousQueryCallback, &context );
+
+		if ( isBullet )
+		{
+			b3DynamicTree_Query( kinematicTree, sweptBox, B3_DEFAULT_MASK_BITS, false, b3ContinuousQueryCallback, &context );
+			b3DynamicTree_Query( dynamicTree, sweptBox, B3_DEFAULT_MASK_BITS, false, b3ContinuousQueryCallback, &context );
+		}"#,
+                r#"		b3AABB sweptBox = b3AABB_Union( box1, box2 );
+		bool requireAllBits = fastShape->filter.groupIndex > 0;
+		uint64_t queryMask = requireAllBits ? 0 : B3_DEFAULT_MASK_BITS;
+		b3DynamicTree_Query( staticTree, sweptBox, queryMask, requireAllBits, b3ContinuousQueryCallback, &context );
+
+		if ( isBullet )
+		{
+			b3DynamicTree_Query( kinematicTree, sweptBox, queryMask, requireAllBits, b3ContinuousQueryCallback, &context );
+			b3DynamicTree_Query( dynamicTree, sweptBox, queryMask, requireAllBits, b3ContinuousQueryCallback, &context );
+		}"#,
+            ),
+            (
                 r#"	if ( context.fraction < 1.0f )
 	{
 		// Handle time of impact event. The sweep is relative to the base, so re-add the base
@@ -1185,13 +1205,15 @@ pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
         "\tshapeRef->generation = otherShape->generation;",
     );
     let query_mask = concat!(
-        "\t\t// Positive groupIndex overrides category/mask filtering in b3ShouldShapesCollide.\n",
-        "\t\tuint64_t queryMask = sensorShape->filter.groupIndex > 0 ? B3_DEFAULT_MASK_BITS : sensorShape->filter.maskBits;\n",
-        "\t\tb3DynamicTree_Query( trees + 0, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\t// Positive groupIndex overrides category/mask filtering in b3ShouldShapesCollide,\n",
+        "\t\t// including categoryBits == 0 (requireAllBits=true with mask=0 matches every leaf).\n",
+        "\t\tbool requireAllBits = sensorShape->filter.groupIndex > 0;\n",
+        "\t\tuint64_t queryMask = requireAllBits ? 0 : sensorShape->filter.maskBits;\n",
+        "\t\tb3DynamicTree_Query( trees + 0, queryBounds, queryMask, requireAllBits, b3SensorQueryCallback,\n",
         "\t\t\t\t\t\t\t &queryContext );\n",
-        "\t\tb3DynamicTree_Query( trees + 1, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\tb3DynamicTree_Query( trees + 1, queryBounds, queryMask, requireAllBits, b3SensorQueryCallback,\n",
         "\t\t\t\t\t\t\t &queryContext );\n",
-        "\t\tb3DynamicTree_Query( trees + 2, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\tb3DynamicTree_Query( trees + 2, queryBounds, queryMask, requireAllBits, b3SensorQueryCallback,\n",
         "\t\t\t\t\t\t\t &queryContext );",
     );
     patch_c_source(

@@ -1402,60 +1402,63 @@ fn sensor_positive_group_index_overrides_zero_mask_in_discrete_and_ccd() -> boxd
     for (sensor_group, visitor_group, expected) in
         [(7, 7, 1usize), (-7, -7, 0usize), (7, 8, 0usize)]
     {
-        for ccd in [false, true] {
-            let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
-            let sensor_body = world.create_body(f.body_def())?;
-            let sensor_filter = Filter {
-                category_bits: 1,
-                mask_bits: 0,
-                group_index: sensor_group,
-            };
-            world.create_sphere_shape(
-                sensor_body,
-                &f.shape_def_builder()
-                    .sensor(true)
-                    .enable_sensor_events(true)
-                    .filter(sensor_filter)
-                    .build(),
-                &Sphere::new(Vec3::ZERO, 1.0),
-            )?;
-            let visitor_filter = Filter {
-                category_bits: 1,
-                mask_bits: 0,
-                group_index: visitor_group,
-            };
-            let visitor_body = world.create_body(
-                f.body_def_builder()
-                    .body_type(BodyType::Dynamic)
-                    .position(if ccd {
-                        Pos::new(-5.0, 0.0, 0.0)
-                    } else {
-                        Pos::ZERO
-                    })
-                    .linear_velocity(if ccd {
-                        [10.0, 0.0, 0.0]
-                    } else {
-                        [0.0, 0.0, 0.0]
-                    })
-                    .linear_damping(0.0)
-                    .build(),
-            )?;
-            world.create_sphere_shape(
-                visitor_body,
-                &f.shape_def_builder()
-                    .density(1.0)
-                    .enable_sensor_events(true)
-                    .filter(visitor_filter)
-                    .build(),
-                &Sphere::new(Vec3::ZERO, 0.25),
-            )?;
-            world.step(1.0, 1)?.into_result()?;
-            let mut begins = 0;
-            world.with_sensor_events_view(|begin, _| begins = begin.count())?;
-            assert_eq!(
-                begins, expected,
-                "sensor_group={sensor_group}, visitor_group={visitor_group}, ccd={ccd}"
-            );
+        for (sensor_category, visitor_category) in [(1, 1), (1, 0), (0, 1), (0, 0)] {
+            for ccd in [false, true] {
+                let mut world =
+                    f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+                let sensor_body = world.create_body(f.body_def())?;
+                let sensor_filter = Filter {
+                    category_bits: sensor_category,
+                    mask_bits: 0,
+                    group_index: sensor_group,
+                };
+                world.create_sphere_shape(
+                    sensor_body,
+                    &f.shape_def_builder()
+                        .sensor(true)
+                        .enable_sensor_events(true)
+                        .filter(sensor_filter)
+                        .build(),
+                    &Sphere::new(Vec3::ZERO, 1.0),
+                )?;
+                let visitor_filter = Filter {
+                    category_bits: visitor_category,
+                    mask_bits: 0,
+                    group_index: visitor_group,
+                };
+                let visitor_body = world.create_body(
+                    f.body_def_builder()
+                        .body_type(BodyType::Dynamic)
+                        .position(if ccd {
+                            Pos::new(-5.0, 0.0, 0.0)
+                        } else {
+                            Pos::ZERO
+                        })
+                        .linear_velocity(if ccd {
+                            [10.0, 0.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        })
+                        .linear_damping(0.0)
+                        .build(),
+                )?;
+                world.create_sphere_shape(
+                    visitor_body,
+                    &f.shape_def_builder()
+                        .density(1.0)
+                        .enable_sensor_events(true)
+                        .filter(visitor_filter)
+                        .build(),
+                    &Sphere::new(Vec3::ZERO, 0.25),
+                )?;
+                world.step(1.0, 1)?.into_result()?;
+                let mut begins = 0;
+                world.with_sensor_events_view(|begin, _| begins = begin.count())?;
+                assert_eq!(
+                    begins, expected,
+                    "sensor_group={sensor_group}, visitor_group={visitor_group}, sensor_category={sensor_category}, visitor_category={visitor_category}, ccd={ccd}"
+                );
+            }
         }
     }
     Ok(())

@@ -84,6 +84,7 @@ pub type BodyControlQuery<'w, 's> = Query<
     (
         Entity,
         &'static BoxdddBody,
+        Option<&'static RigidBody>,
         Option<&'static LinearVelocity>,
         Option<&'static AngularVelocity>,
         Option<&'static ExternalForce>,
@@ -493,7 +494,7 @@ pub fn apply_body_controls(
         return;
     }
 
-    for (entity, body, linear_velocity, angular_velocity, force, impulse) in &controls {
+    for (entity, body, kind, linear_velocity, angular_velocity, force, impulse) in &controls {
         if registry.body_id(entity) != Some(body.id()) {
             continue;
         }
@@ -516,13 +517,18 @@ pub fn apply_body_controls(
         }
 
         // Box3D ignores forces and impulses on non-dynamic bodies even on success.
-        if registry
-            .pending_body_types
-            .get(&entity)
-            .is_some_and(|&(pending_id, target)| {
-                pending_id == body.id() && target == RigidBody::Dynamic
-            })
-        {
+        // Also defer when RigidBody switched to Dynamic after Reconcile and the native
+        // body has not transitioned yet.
+        let awaiting_dynamic =
+            registry
+                .pending_body_types
+                .get(&entity)
+                .is_some_and(|&(pending_id, target)| {
+                    pending_id == body.id() && target == RigidBody::Dynamic
+                })
+                || (kind == Some(&RigidBody::Dynamic)
+                    && matches!(world.body_type(body.id()), Ok(ty) if ty != BodyType::Dynamic));
+        if awaiting_dynamic {
             continue;
         }
 
@@ -835,6 +841,17 @@ fn publish_events<E, M: Message>(
     }
 }
 
+fn is_active_physics_body(
+    context: &BoxdddPhysicsContext,
+    entity: Entity,
+    id: BodyId,
+    kind: Option<&RigidBody>,
+) -> bool {
+    kind.is_some()
+        && context.registry.owns_body(entity, id)
+        && !context.pending_removals.has_body(entity, id)
+}
+
 /// Writes Box3D transforms into Bevy for bodies using [`TransformSyncMode::PhysicsToBevy`].
 pub fn sync_boxddd_transforms_to_bevy(
     context: NonSend<BoxdddPhysicsContext>,
@@ -855,7 +872,7 @@ pub fn sync_boxddd_transforms_to_bevy(
         let Ok((_, body, _, mode, kind)) = bodies.get(entity) else {
             return Ok(None);
         };
-        if !context.registry.owns_body(entity, body.id()) {
+        if !is_active_physics_body(&context, entity, body.id(), kind) {
             return Ok(None);
         }
         if effective_sync_mode(world, &context.registry, entity, mode, kind)
@@ -870,7 +887,7 @@ pub fn sync_boxddd_transforms_to_bevy(
     };
 
     for (entity, body, parent, mode, kind) in &bodies {
-        if !context.registry.owns_body(entity, body.id()) {
+        if !is_active_physics_body(&context, entity, body.id(), kind) {
             continue;
         }
         if effective_sync_mode(world, &context.registry, entity, mode, kind)

@@ -1,5 +1,6 @@
 //! Capture IDs while components are still readable, even across paused fixed ticks.
 use super::*;
+use bevy_ecs::component::ComponentIdFor;
 use bevy_ecs::prelude::{DetectChanges, Discard, Local, On, Or, Remove, ResMut, Resource};
 use bevy_ecs::query::QueryItem;
 use std::collections::HashMap;
@@ -133,9 +134,17 @@ pub(crate) fn queue_shape(
 
 pub(crate) fn queue_shape_rebuild(
     event: On<Remove<(PhysicsMaterial, ChildOf, Transform)>>,
+    collider_id: ComponentIdFor<Collider>,
     context: Option<NonSendMut<BoxdddPhysicsContext>>,
     mut rebuilds: Option<ResMut<PendingShapeRebuilds>>,
 ) {
+    if !event
+        .trigger()
+        .new_archetype
+        .is_some_and(|archetype| archetype.contains(*collider_id))
+    {
+        return;
+    }
     if let Some(rebuilds) = rebuilds.as_mut() {
         rebuilds.0.insert(event.entity);
     }
@@ -587,4 +596,49 @@ pub(crate) fn cleanup_removed_joints(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::world::World;
+
+    #[test]
+    fn shape_rebuild_queue_ignores_non_colliders_and_despawns() {
+        let mut world = World::new();
+        world.init_resource::<PendingShapeRebuilds>();
+        world.add_observer(queue_shape_rebuild);
+
+        // Non-physics entities losing Transform or despawning must not accumulate.
+        let ui = world.spawn(Transform::IDENTITY).id();
+        world.entity_mut(ui).remove::<Transform>();
+        let vfx = world.spawn(Transform::IDENTITY).id();
+        world.despawn(vfx);
+        assert!(world.resource::<PendingShapeRebuilds>().0.is_empty());
+
+        // Despawning a collider or removing Collider alongside PhysicsMaterial is a forced removal.
+        let despawned = world
+            .spawn((Collider::sphere(1.0), Transform::IDENTITY))
+            .id();
+        world.despawn(despawned);
+        let stripped = world
+            .spawn((Collider::sphere(1.0), PhysicsMaterial::default()))
+            .id();
+        world
+            .entity_mut(stripped)
+            .remove::<(Collider, PhysicsMaterial)>();
+        assert!(world.resource::<PendingShapeRebuilds>().0.is_empty());
+
+        // Removing an optional component while Collider remains must be recorded.
+        let surviving = world
+            .spawn((Collider::sphere(1.0), PhysicsMaterial::default()))
+            .id();
+        world.entity_mut(surviving).remove::<PhysicsMaterial>();
+        assert!(
+            world
+                .resource::<PendingShapeRebuilds>()
+                .0
+                .contains(&surviving)
+        );
+    }
 }

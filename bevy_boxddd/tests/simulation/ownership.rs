@@ -857,3 +857,95 @@ fn clone_resolves_deep_endpoints_in_later_branches_before_creating_handles() {
     assert!(clone_physics_hierarchy(app.world_mut(), copy).is_none());
     handles(&app, second, second, link);
 }
+
+#[test]
+fn removing_rigid_body_between_reconcile_and_transforms_does_not_overwrite_pose() {
+    #[derive(Resource)]
+    struct Target(Entity, bool);
+
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(0.0, 5.0, 0.0),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+
+    let desired = Vec3::new(12.0, 34.0, 56.0);
+    app.insert_resource(Target(entity, true));
+    app.add_systems(
+        bevy::app::FixedUpdate,
+        (move |mut commands: Commands, mut target: ResMut<Target>| {
+            if std::mem::take(&mut target.1) {
+                commands
+                    .entity(target.0)
+                    .remove::<RigidBody>()
+                    .insert(Transform::from_translation(desired));
+            }
+        })
+        .after(BoxdddPhysicsSet::Reconcile)
+        .before(BoxdddPhysicsSet::Transforms),
+    );
+    app.update();
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation,
+        desired
+    );
+    // Next tick cleans up the native body and handle without clobbering the pose.
+    app.update();
+    assert!(app.world().get::<BoxdddBody>(entity).is_none());
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation,
+        desired
+    );
+}
+
+#[test]
+fn switching_static_to_dynamic_between_reconcile_and_inputs_preserves_impulse() {
+    #[derive(Resource)]
+    struct Switch(Entity, bool);
+
+    let mut app = physics_app(BoxdddPhysicsSettings {
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    });
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::sphere(0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+
+    app.insert_resource(Switch(entity, true));
+    app.add_systems(
+        bevy::app::FixedUpdate,
+        (|mut commands: Commands, mut switch: ResMut<Switch>| {
+            if std::mem::take(&mut switch.1) {
+                commands.entity(switch.0).insert((
+                    RigidBody::Dynamic,
+                    ExternalImpulse::at_center(Vec3::new(10.0, 0.0, 0.0)),
+                ));
+            }
+        })
+        .after(BoxdddPhysicsSet::Reconcile)
+        .before(BoxdddPhysicsSet::Inputs),
+    );
+    // Tick 1: body is still native Static during Inputs, so the impulse must remain pending.
+    app.update();
+    assert!(app.world().get::<ExternalImpulse>(entity).is_some());
+    // Tick 2: Reconcile transitions the native body to Dynamic, then Inputs consumes the impulse.
+    app.update();
+    assert!(app.world().get::<ExternalImpulse>(entity).is_none());
+    let body_id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    let velocity = physics_world(&app).body_linear_velocity(body_id).unwrap();
+    assert!(
+        velocity.x > 1.0,
+        "expected impulse velocity, got {velocity:?}"
+    );
+}
