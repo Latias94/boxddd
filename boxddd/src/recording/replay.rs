@@ -60,7 +60,8 @@ impl RecQueryType {
 pub struct RecPlayerInfo {
     /// Number of recorded frames.
     pub frame_count: i32,
-    /// Worker count used by the recording.
+    /// Requested worker count for the current replay world.
+    /// [`RecPlayer::set_worker_count`] updates this value during playback.
     pub worker_count: i32,
     /// Simulation time step for the frame.
     pub time_step: f32,

@@ -16,18 +16,85 @@ use std::rc::Rc;
 /// Height-field material marker that makes a cell behave as a hole.
 pub const HEIGHT_FIELD_HOLE: u8 = ffi::B3_HEIGHT_FIELD_HOLE as u8;
 
-fn validate_scale(rows: i32, cols: i32, scale: Vec3) -> Result<Vec3> {
+fn invalid_scale() -> crate::error::Error {
+    validation::invalid("height_field.scale", InvalidValueReason::OutOfRange)
+}
+
+fn validate_scale(rows: i32, cols: i32, scale: Vec3) -> Result<(f32, f32)> {
     validate_positive_vec3("height_field.scale", scale)?;
     let limit = validation::native_abi().huge(validation::length_units_per_meter()?);
-    for extent in [(cols - 1) as f32 * scale.x, (rows - 1) as f32 * scale.z] {
-        if !extent.is_finite() || extent <= 0.0 || extent > limit {
-            return Err(validation::invalid(
-                "height_field.scale",
-                InvalidValueReason::OutOfRange,
-            ));
+    let steps = |count: i32, spacing: f32| {
+        let extent = (count - 1) as f32 * spacing;
+        if !extent.is_finite() || extent > limit || count - 1 > 1 << 24 {
+            return Err(invalid_scale());
+        }
+        let (mut min, mut max) = (spacing, spacing);
+        let mut previous = spacing;
+        for index in 2..count {
+            let next = index as f32 * spacing;
+            let step = next - previous;
+            min = min.min(step);
+            max = max.max(step);
+            previous = next;
+        }
+        Ok((min, max))
+    };
+    let (min_x, sx) = steps(cols, scale.x)?;
+    let (min_z, sz) = steps(rows, scale.z)?;
+    let min_area = min_x * min_z;
+    let max_area = sx * sz;
+    if min_area * min_area <= 0.0 || !(max_area * max_area).is_finite() {
+        return Err(invalid_scale());
+    }
+    Ok((sx, sz))
+}
+
+fn validate_sloped_normals((sx, sz): (f32, f32), max_dh: f32) -> Result<()> {
+    let (nx, ny, nz) = (max_dh * sz, sx * sz, sx * max_dh);
+    let edge_squared = sx * sx + max_dh * max_dh + sz * sz;
+    let normal_squared = nx * nx + ny * ny + nz * nz;
+    if !edge_squared.is_finite()
+        || !normal_squared.is_finite()
+        || (max_dh > 0.0 && (nx == 0.0 || nz == 0.0))
+    {
+        return Err(invalid_scale());
+    }
+    Ok(())
+}
+
+fn max_cell_delta(heights: &[f32], cols: usize, min: f32, max: f32, sy: f32) -> Result<f32> {
+    if min == max {
+        return Ok(0.0);
+    }
+    let slop = validation::native_abi().linear_slop(validation::length_units_per_meter()?);
+    let step = (max - min).max(slop) / f32::from(u16::MAX);
+    let inverse = step.recip();
+    if !inverse.is_finite() {
+        return Err(invalid_scale());
+    }
+    let decode = |height: f32| {
+        let quantized = ((height - min) * inverse) as u16;
+        (min + step * f32::from(quantized)) * sy
+    };
+    let mut largest = 0.0_f32;
+    for (index, &height) in heights.iter().enumerate() {
+        let scaled = decode(height);
+        if !scaled.is_finite() {
+            return Err(invalid_scale());
+        }
+        let delta =
+            |neighbor: f32| ((height - neighbor).abs() * sy).max((scaled - decode(neighbor)).abs());
+        if index % cols != 0 {
+            largest = largest.max(delta(heights[index - 1]));
+        }
+        if index >= cols {
+            largest = largest.max(delta(heights[index - cols]));
+            if index % cols != cols - 1 {
+                largest = largest.max(delta(heights[index - cols + 1]));
+            }
         }
     }
-    Ok(scale)
+    Ok(largest)
 }
 
 fn clamp_height_field_query_bounds(
@@ -190,7 +257,7 @@ impl HeightField {
                 InvalidValueReason::InvalidCombination,
             ));
         }
-        validate_scale(row_count, column_count, scale)?;
+        let spacing = validate_scale(row_count, column_count, scale)?;
 
         let cell_count = (row_count as usize - 1) * (column_count as usize - 1);
         if let Some(material_indices) = material_indices
@@ -215,6 +282,14 @@ impl HeightField {
                 InvalidValueReason::OutOfRange,
             ));
         }
+        let max_dh = max_cell_delta(
+            heights,
+            column_count as usize,
+            global_minimum_height,
+            global_maximum_height,
+            scale.y,
+        )?;
+        validate_sloped_normals(spacing, max_dh)?;
         let mut heights = heights.to_vec();
         let mut materials = material_indices.map(<[u8]>::to_vec);
         let def = ffi::b3HeightFieldDef {
@@ -243,7 +318,8 @@ impl HeightField {
         callback_state::check_not_in_callback()?;
         let scale = scale.into();
         layout::height_count(row_count, column_count)?;
-        let scale = validate_scale(row_count, column_count, scale)?;
+        let spacing = validate_scale(row_count, column_count, scale)?;
+        validate_sloped_normals(spacing, 0.0)?;
         Self::from_native(|| unsafe {
             ffi::b3CreateGrid(row_count, column_count, scale.into_raw(), make_holes)
         })
@@ -261,7 +337,9 @@ impl HeightField {
         callback_state::check_not_in_callback()?;
         let scale = scale.into();
         layout::height_count(row_count, column_count)?;
-        let scale = validate_scale(row_count, column_count, scale)?;
+        let spacing = validate_scale(row_count, column_count, scale)?;
+        let max_dh = (2.0 + 512.0 / f32::from(u16::MAX)) * scale.y;
+        validate_sloped_normals(spacing, max_dh)?;
         validation::finite("height_field.row_frequency", row_frequency)?;
         validation::finite("height_field.column_frequency", column_frequency)?;
         if !(std::f32::consts::TAU * row_frequency * (row_count - 1) as f32).is_finite()

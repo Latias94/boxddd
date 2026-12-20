@@ -22,6 +22,7 @@ use crate::resources::{
     BoxdddPhysicsContext, BoxdddPhysicsSettings, PhysicsRegistry, ShapeDescriptor,
     ShapeLocalTransform,
 };
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::hierarchy::ChildOf;
 use bevy_ecs::message::{Message, MessageWriter};
@@ -240,6 +241,19 @@ pub type ChangedBodyTypes<'w, 's> = Query<
     ),
 >;
 
+/// Collider declarations that constrain body types even during shape rebuilds.
+pub type DeclaredColliders<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Collider,
+        Has<RigidBody>,
+        Option<&'static ChildOf>,
+    ),
+    Allow<Disabled>,
+>;
+
 /// Updates existing native bodies in place before applying inputs or stepping.
 /// Failed requests are retried after collider cleanup on each fixed tick until
 /// the requested type changes, the transition succeeds, or the body is removed.
@@ -248,6 +262,7 @@ pub fn apply_body_types(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: ChangedBodyTypes,
+    colliders: DeclaredColliders,
 ) {
     let Some((world, registry)) = context.world_and_registry_mut() else {
         return;
@@ -265,9 +280,31 @@ pub fn apply_body_types(
             registry.pending_body_types.remove(&entity);
         }
     }
+    if registry.pending_body_types.is_empty() {
+        return;
+    }
+
+    // Cleanup can detach a shape until create_missing_shapes runs later this tick.
+    // Use the declared owner even when the native body temporarily has no shapes.
+    let mut static_only_bodies = EntityHashSet::default();
+    for (entity, collider, has_own_rigid_body, parent) in &colliders {
+        if !collider.requires_static_body() {
+            continue;
+        }
+        if has_own_rigid_body {
+            static_only_bodies.insert(entity);
+        } else if let Some(parent) = parent {
+            static_only_bodies.insert(parent.parent());
+        }
+    }
+
     let mut pending = std::mem::take(&mut registry.pending_body_types);
     pending.retain(|&entity, &mut (id, kind)| {
-        let result = world.set_body_type(id, kind.into());
+        let result = if kind != RigidBody::Static && static_only_bodies.contains(&entity) {
+            Err(invalid_combination("body.type"))
+        } else {
+            world.set_body_type(id, kind.into())
+        };
         if result.is_ok() {
             registry.invalidate_synced_pose(entity, id);
             return false;

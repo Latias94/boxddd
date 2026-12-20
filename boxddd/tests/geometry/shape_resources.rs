@@ -641,3 +641,12 @@ fn height_field_filters_siblings_and_includes_outer_grid_touches() -> boxddd::Re
     assert_eq!(t.a.y.min(t.b.y).min(t.c.y), 0.0);
     Ok(())
 }
+
+#[path = "../support/height_field.rs"]
+mod height_field;
+
+#[test]
+fn height_field_includes_internal_grid_touches() -> boxddd::Result<()> {
+    foundation();
+    height_field::check_internal_boundaries(|field, bounds| field.query_triangles(bounds))
+}

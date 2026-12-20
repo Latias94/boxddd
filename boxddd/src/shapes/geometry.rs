@@ -1,8 +1,8 @@
 use super::validate_positive_vec3;
 use crate::Foundation;
 use crate::core::{callback_state, validation};
-use crate::error::{Error, Result};
-use crate::types::{Transform, Vec3};
+use crate::error::{InvalidValueReason, Result};
+use crate::types::{Quat, Transform, Vec3};
 use boxddd_sys::ffi;
 
 #[repr(C)]
@@ -119,60 +119,34 @@ impl BoxHull {
     pub fn cube(half_width: f32) -> Result<Self> {
         callback_state::check_not_in_callback()?;
         validation::positive("box_hull.half_width", half_width)?;
-        let _call = Foundation::enter_transient_call()?;
-        Ok(Self {
-            raw: unsafe { ffi::b3MakeCubeHull(half_width) },
-        })
+        Self::new(half_width, half_width, half_width)
     }
 
     #[inline]
     /// Creates an axis-aligned box hull from positive half-widths.
     pub fn new(hx: f32, hy: f32, hz: f32) -> Result<Self> {
-        callback_state::check_not_in_callback()?;
-        let half_widths = validate_box_half_widths(Vec3::new(hx, hy, hz))?;
-        let _call = Foundation::enter_transient_call()?;
-        Ok(Self {
-            raw: unsafe { ffi::b3MakeBoxHull(half_widths.x, half_widths.y, half_widths.z) },
-        })
+        Self::transformed(hx, hy, hz, Transform::IDENTITY)
     }
 
     #[inline]
     /// Creates an axis-aligned box hull offset from the local origin.
     pub fn offset(hx: f32, hy: f32, hz: f32, offset: impl Into<Vec3>) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        let half_widths = validate_box_half_widths(Vec3::new(hx, hy, hz))?;
         let offset = offset.into();
         validation::vec3("box_hull.offset", offset)?;
-        let _call = Foundation::enter_transient_call()?;
-        Ok(Self {
-            raw: unsafe {
-                ffi::b3MakeOffsetBoxHull(
-                    half_widths.x,
-                    half_widths.y,
-                    half_widths.z,
-                    offset.into_raw(),
-                )
-            },
-        })
+        Self::transformed(hx, hy, hz, Transform::new(offset, Quat::IDENTITY))
     }
 
     #[inline]
     /// Creates a box hull with a local transform baked into the hull data.
     pub fn transformed(hx: f32, hy: f32, hz: f32, transform: Transform) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        let half_widths = validate_box_half_widths(Vec3::new(hx, hy, hz))?;
+        validate_box_half_widths(Vec3::new(hx, hy, hz))?;
         validation::transform("box_hull.transform", transform)?;
         let _call = Foundation::enter_transient_call()?;
-        Ok(Self {
-            raw: unsafe {
-                ffi::b3MakeTransformedBoxHull(
-                    half_widths.x,
-                    half_widths.y,
-                    half_widths.z,
-                    transform.into_raw(),
-                )
-            },
-        })
+        let raw = unsafe { ffi::b3MakeTransformedBoxHull(hx, hy, hz, transform.into_raw()) };
+        validate_box_hull(&raw)?;
+        Ok(Self { raw })
     }
 
     #[inline]
@@ -183,20 +157,9 @@ impl BoxHull {
         post_scale: impl Into<Vec3>,
     ) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        let half_widths = validate_box_half_widths(half_widths.into())?;
-        validation::transform("box_hull.transform", transform)?;
-        let post_scale = post_scale.into();
-        validation::vec3("box_hull.post_scale", post_scale)?;
-        let _call = Foundation::enter_transient_call()?;
-        Ok(Self {
-            raw: unsafe {
-                ffi::b3MakeScaledBoxHull(
-                    half_widths.into_raw(),
-                    transform.into_raw(),
-                    post_scale.into_raw(),
-                )
-            },
-        })
+        let min = 4.0 * validation::native_abi().linear_slop(validation::length_units_per_meter()?);
+        Self::scaled_hull(half_widths.into(), transform, post_scale.into(), min)
+            .map(|(hull, _)| hull)
     }
 
     /// Scales box half-widths and transform while preserving a minimum half-width.
@@ -207,33 +170,59 @@ impl BoxHull {
         min_half_width: f32,
     ) -> Result<ScaledBox> {
         callback_state::check_not_in_callback()?;
-        let mut half_widths = validate_box_half_widths(half_widths.into())?.into_raw();
-        validation::transform("box_hull.transform", transform)?;
-        let mut transform = transform.into_raw();
-        let post_scale = post_scale.into();
-        validation::vec3("box_hull.post_scale", post_scale)?;
-        validation::positive("box_hull.min_half_width", min_half_width)?;
-        let _call = Foundation::enter_transient_call()?;
-
-        unsafe {
-            ffi::b3ScaleBox(
-                &mut half_widths,
-                &mut transform,
-                post_scale.into_raw(),
-                min_half_width,
-            );
-        }
-
-        let half_widths = Vec3::from_raw(half_widths);
-        let transform = Transform::from_raw(transform);
-        validation::vec3("box_hull.scaled_half_widths", half_widths)
-            .map_err(|_| Error::NativeFailure)?;
-        validation::transform("box_hull.scaled_transform", transform)
-            .map_err(|_| Error::NativeFailure)?;
-        Ok(ScaledBox {
-            half_widths,
+        Self::scaled_hull(
+            half_widths.into(),
             transform,
-        })
+            post_scale.into(),
+            min_half_width,
+        )
+        .map(|(_, scaled)| scaled)
+    }
+
+    fn scaled_hull(
+        half_widths: Vec3,
+        transform: Transform,
+        scale: Vec3,
+        min: f32,
+    ) -> Result<(Self, ScaledBox)> {
+        validate_box_half_widths(half_widths)?;
+        validation::transform("box_hull.transform", transform)?;
+        validation::vec3("box_hull.post_scale", scale)?;
+        validation::positive("box_hull.min_half_width", min)?;
+        let position = transform.p;
+        validation::vec3(
+            "box_hull.transform.position",
+            Vec3::new(
+                position.x * scale.x,
+                position.y * scale.y,
+                position.z * scale.z,
+            ),
+        )?;
+        validate_positive_vec3(
+            "box_hull.scaled_half_widths",
+            Vec3::new(
+                half_widths.x * scale.x.abs(),
+                half_widths.y * scale.y.abs(),
+                half_widths.z * scale.z.abs(),
+            ),
+        )?;
+
+        let mut widths = half_widths.into_raw();
+        let mut xf = transform.into_raw();
+        {
+            let _call = Foundation::enter_transient_call()?;
+            unsafe { ffi::b3ScaleBox(&mut widths, &mut xf, scale.into_raw(), min) };
+        }
+        let half_widths = Vec3::from_raw(widths);
+        let transform = Transform::from_raw(xf);
+        let hull = Self::transformed(half_widths.x, half_widths.y, half_widths.z, transform)?;
+        Ok((
+            hull,
+            ScaledBox {
+                half_widths,
+                transform,
+            },
+        ))
     }
 
     #[inline]
@@ -317,6 +306,46 @@ fn raw_planes_eq(a: &[ffi::b3Plane; 6], b: &[ffi::b3Plane; 6]) -> bool {
     a.iter()
         .zip(b)
         .all(|(a, b)| raw_vec3_eq(a.normal, b.normal) && a.offset == b.offset)
+}
+
+fn validate_box_hull(raw: &ffi::b3BoxHull) -> Result<()> {
+    let base = &raw.base;
+    let inertia = &base.centralInertia;
+    for vector in [
+        base.center,
+        base.aabb.lowerBound,
+        base.aabb.upperBound,
+        inertia.cx,
+        inertia.cy,
+        inertia.cz,
+    ]
+    .iter()
+    .chain(&raw.boxPoints)
+    {
+        validation::vec3("box_hull.geometry", Vec3::from_raw(*vector))?;
+    }
+    for value in [base.volume, base.surfaceArea, base.innerRadius] {
+        validation::positive("box_hull.geometry", value)?;
+    }
+    for plane in &raw.boxPlanes {
+        let normal = plane.normal;
+        validation::vec3("box_hull.plane", Vec3::from_raw(normal))?;
+        validation::finite("box_hull.plane", plane.offset)?;
+        let separation = |point: ffi::b3Vec3| {
+            normal.x * point.x + normal.y * point.y + normal.z * point.z - plane.offset
+        };
+        let center = separation(base.center);
+        if !center.is_finite() || center >= 0.0 {
+            return Err(validation::invalid(
+                "box_hull.plane",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+        for &point in &raw.boxPoints {
+            validation::finite("box_hull.vertex_separation", separation(point))?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_box_half_widths(half_widths: Vec3) -> Result<Vec3> {

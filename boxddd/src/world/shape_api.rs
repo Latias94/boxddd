@@ -365,6 +365,9 @@ impl World {
         let translation = translation.into().validate()?;
         let _call = self.enter_shape_call(shape_id)?;
         validation::ray_max_fraction("shape.cast_ray.max_fraction", 1.0)?;
+        let body = unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) };
+        let transform = WorldTransform::from_raw(unsafe { ffi::b3Body_GetTransform(body) });
+        body_api::validate_local_ray(transform, origin, translation)?;
         let raw = unsafe {
             ffi::b3Shape_RayCast(
                 shape_id.into_raw(),

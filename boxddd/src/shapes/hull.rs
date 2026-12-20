@@ -32,6 +32,43 @@ impl HullInner {
     }
 }
 
+fn validate_hull_tolerance(points: &[Vec3]) -> Result<()> {
+    let origin = points[0];
+    let mut max_abs = Vec3::ZERO;
+    for point in points {
+        let shifted = Vec3::new(point.x - origin.x, point.y - origin.y, point.z - origin.z);
+        validation::vec3("hull.points", shifted)?;
+        max_abs.x = max_abs.x.max(shifted.x.abs());
+        max_abs.y = max_abs.y.max(shifted.y.abs());
+        max_abs.z = max_abs.z.max(shifted.z.abs());
+    }
+    let max_sum = max_abs.x + max_abs.y + max_abs.z;
+    let max_coord = max_abs.x.max(max_abs.y).max(max_abs.z);
+    let max_distance = (3.0_f32.sqrt() * max_coord).min(max_sum);
+    let tolerance = (3.0 * max_distance * 1.01 + max_coord) * f32::EPSILON;
+    let min_radius = 4.0 * tolerance;
+    let min_outside = 2.0 * min_radius;
+    let limit = min_outside + 3.0 * f32::EPSILON;
+    let intermediates = [
+        max_sum,
+        max_distance,
+        tolerance,
+        min_radius,
+        min_outside,
+        limit,
+    ];
+    if !intermediates.into_iter().all(f32::is_finite)
+        || (max_coord > 0.0 && tolerance == 0.0)
+        || min_radius >= limit
+    {
+        return Err(validation::invalid(
+            "hull.points",
+            InvalidValueReason::OutOfRange,
+        ));
+    }
+    Ok(())
+}
+
 impl Hull {
     /// Builds a convex hull from points with an upper bound on generated vertices.
     /// `max_vertex_count` must be in `4..=B3_MAX_HULL_VERTICES` so a tetrahedron fits.
@@ -45,9 +82,7 @@ impl Hull {
                 InvalidValueReason::OutOfRange,
             ));
         }
-        for point in points {
-            validation::vec3("hull.points", *point)?;
-        }
+        validate_hull_tolerance(points)?;
         Self::from_native(|| unsafe {
             ffi::b3CreateHull(points.as_ptr().cast(), point_count, max_vertex_count)
         })

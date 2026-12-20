@@ -391,8 +391,8 @@ impl Collider {
         Self::transformed_hull(HullDescriptor::rock(radius), translation, rotation, scale)
     }
 
-    /// Returns true for native resource shapes that Box3D only supports on static bodies here.
-    pub const fn requires_static_body(self) -> bool {
+    /// Returns whether this collider requires a [`RigidBody::Static`] owner in Box3D.
+    pub const fn requires_static_body(&self) -> bool {
         matches!(
             self,
             Self::MeshBox { .. }

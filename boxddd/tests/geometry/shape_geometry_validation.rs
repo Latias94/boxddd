@@ -500,3 +500,78 @@ fn vertex_ring_rejects_more_than_u16_boundary_entries() -> boxddd::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn height_field_checks_quantized_slopes_and_flat_normals() -> boxddd::Result<()> {
+    foundation();
+    let invalid = Error::InvalidValue {
+        context: "height_field.scale",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    for (samples, scale) in [
+        ([0., 1., 0., 1.], Vec3::new(1., 1e37, 100.)),
+        ([0., 1., 1., 0.], Vec3::new(1., 1.4e19, 1.)),
+        ([0., 0., 1., 1.], Vec3::new(100., 1e37, 1.)),
+        ([0., 1., -1., 0.], Vec3::new(0.1, 1e19, 0.1)),
+    ] {
+        let field = HeightField::from_samples(2, 2, samples, scale, None, false);
+        assert_eq!(field.unwrap_err(), invalid);
+    }
+    assert_eq!(
+        HeightField::grid(2, 2, [1e-20, 1., 1e-20], false).unwrap_err(),
+        invalid
+    );
+    assert_eq!(
+        HeightField::wave(3, 3, [1., 1e37, 100.], 0.25, 0.25, false).unwrap_err(),
+        invalid
+    );
+    HeightField::from_samples(2, 2, [1e30; 4], [1.; 3], None, false)?;
+    HeightField::from_samples(2, 3, [0., 1., 2., 0., 1., 2.], [1., 1e19, 1.], None, false)?;
+    Ok(())
+}
+
+#[test]
+fn hull_checks_shifted_points_and_tolerance_before_cooking() {
+    foundation();
+    let far = Vec3::new(f32::MAX, 0., 0.);
+    assert_eq!(
+        Hull::from_points([Vec3::ZERO, far, Vec3::Y, Vec3::Z], 4).unwrap_err(),
+        Error::InvalidValue {
+            context: "hull.points",
+            reason: InvalidValueReason::OutOfRange,
+        }
+    );
+    assert!(matches!(
+        Hull::from_points([far, Vec3::new(-f32::MAX, 0., 0.), Vec3::Y, Vec3::Z], 4),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert_eq!(
+        Hull::from_points([Vec3::ZERO; 4], 4).unwrap_err(),
+        Error::NativeFailure
+    );
+}
+
+#[test]
+fn box_hulls_reject_collapsed_planes_and_nonfinite_derived_geometry() {
+    use boxddd::Quat;
+    foundation();
+    let far = Transform::new(Vec3::new(f32::MAX, 0., 0.), Quat::IDENTITY);
+    let scale = Vec3::new(2., 1., 1.);
+    let offset = Vec3::new(33_554_432., 0., 0.);
+    for result in [
+        BoxHull::scaled([1.; 3], far, scale),
+        BoxHull::offset(1., 1., 1., offset),
+        BoxHull::transformed(1., 1., 1., Transform::new(offset, Quat::IDENTITY)),
+        BoxHull::cube(1e9),
+        BoxHull::new(1e20, 1e20, 1e20),
+        BoxHull::scaled([f32::MAX, 1., 1.], Transform::IDENTITY, scale),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidValue { .. })));
+    }
+    for xf in [far, Transform::new(offset, Quat::IDENTITY)] {
+        assert!(matches!(
+            BoxHull::scale_box([1.; 3], xf, scale, 0.1),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+}

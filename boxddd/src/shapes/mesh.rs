@@ -496,7 +496,8 @@ impl MeshData {
         unsafe { self.inner().raw.as_ref().materialCount }
     }
 
-    /// Collects triangles whose bounds overlap an AABB at the given scale.
+    /// Collects scaled triangles that intersect the AABB using Box3D’s exact
+    /// separating axis test (SAT).
     pub fn query_triangles(
         &self,
         bounds: Aabb,
@@ -507,7 +508,8 @@ impl MeshData {
         Ok(out)
     }
 
-    /// Writes triangles whose bounds overlap an AABB into `out`.
+    /// Writes scaled triangles that pass the exact triangle–AABB intersection
+    /// test (SAT) into `out`.
     pub fn query_triangles_into(
         &self,
         bounds: Aabb,
@@ -523,7 +525,8 @@ impl MeshData {
         })
     }
 
-    /// Visits triangles whose bounds overlap an AABB at the given scale.
+    /// Visits scaled triangles that intersect the AABB. Box3D uses the separating
+    /// axis theorem (SAT) to test each candidate triangle against the box.
     ///
     /// Return `false` from the visitor to stop traversal early.
     pub fn visit_triangles<F>(&self, bounds: Aabb, scale: impl Into<Vec3>, visitor: F) -> Result<()>

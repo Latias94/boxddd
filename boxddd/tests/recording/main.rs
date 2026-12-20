@@ -680,3 +680,115 @@ fn stepping_or_seeking_forward_preserves_the_pre_step_ray() -> boxddd::Result<()
     assert_eq!(finish_frame(|player| player.seek_frame(1))?, stepped);
     Ok(())
 }
+
+#[test]
+fn replay_preserves_the_final_ray_at_eof_and_on_seek() -> boxddd::Result<()> {
+    let _guard = replay_test_lock();
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    let shape =
+        world.create_sphere_shape(body, &foundation.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+    let mut recording = Recording::new()?;
+    let mut session = world.record(&mut recording)?;
+    let hits = session
+        .world()
+        .cast_ray([-2., 0., 0.], [4., 0., 0.], QueryFilter::new().id(42))?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].shape_id, shape);
+    session.world().step(1. / 60., 4)?.into_result()?;
+    session.finish()?;
+    drop(world);
+
+    for sub_step in [false, true] {
+        let mut player = foundation.create_replay_player(&recording, 1)?;
+        if sub_step {
+            player.sub_step_frame()?;
+        } else {
+            assert!(player.step_frame()?);
+        }
+        let check_ray = |player: &boxddd::RecPlayer| -> boxddd::Result<()> {
+            assert_eq!(player.frame()?, 1);
+            assert_eq!(player.frame_query_count()?, 1);
+            assert_eq!(player.frame_query(0)?.id, 42);
+            assert_eq!(player.frame_query_hit(0, 0)?.fraction, 0.25);
+            Ok(())
+        };
+        check_ray(&player)?;
+        if sub_step {
+            player.sub_step_frame()?;
+        } else {
+            assert!(!player.step_frame()?);
+        }
+        assert!(player.is_at_end()?);
+        check_ray(&player)?;
+        player.seek_frame(1)?;
+        check_ray(&player)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn live_shape_snapshots_are_independent_of_resource_addresses() -> boxddd::Result<()> {
+    use boxddd::{Compound, HeightField, Hull, MeshData, SurfaceMaterial};
+    const CASE: &str = "BOXDDD_SNAPSHOT_ALLOCATION";
+    if let Ok(allocation) = std::env::var(CASE) {
+        let foundation = foundation();
+        let _extra = (allocation == "extra")
+            .then(|| Hull::from_points([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 4))
+            .transpose()?;
+        let mut world = foundation.create_world(foundation.world_def())?;
+        let body = world.create_body(foundation.body_def())?;
+        let def = foundation.shape_def();
+        let hull = Hull::from_points([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 4)?;
+        world.create_created_hull_shape(body, &def, &hull)?;
+        let mesh = MeshData::box_mesh(Vec3::ZERO, [1.; 3], true)?;
+        world.create_mesh_shape(body, &def, mesh, [1.; 3])?;
+        let field = HeightField::grid(2, 3, [1.; 3], false)?;
+        world.create_height_field_shape(body, &def, field)?;
+        let compound =
+            Compound::single_sphere(Sphere::new(Vec3::ZERO, 0.5), SurfaceMaterial::default())?;
+        world.create_compound_shape(body, &def, compound)?;
+        let mut recording = Recording::new()?;
+        let mut session = world.record(&mut recording)?;
+        session.world().step(1. / 60., 4)?.into_result()?;
+        session.finish()?;
+        println!("\nrecording={:?}", recording.bytes()?);
+        return Ok(());
+    }
+
+    let record_first_world = |allocation: &str| -> Vec<u8> {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "live_shape_snapshots_are_independent_of_resource_addresses",
+                "--nocapture",
+            ])
+            .env(CASE, allocation)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let bytes = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("recording="))
+            .unwrap();
+        serde_json::from_str(bytes).unwrap()
+    };
+    let first = record_first_world("normal");
+    let second = record_first_world("extra");
+    assert_eq!(first.len(), second.len());
+    assert_eq!(
+        first
+            .iter()
+            .zip(&second)
+            .position(|(left, right)| left != right),
+        None,
+        "first differing byte"
+    );
+    Ok(())
+}

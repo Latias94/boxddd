@@ -3,6 +3,7 @@ use super::*;
 use crate::collision::{ShapeCastInput, ShapeProxy, normalize_ray, restore_ray_fraction};
 use crate::error::InvalidValueReason;
 use crate::query::{BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter};
+use crate::types::Transform;
 
 const INITIAL_BODY_MOVER_PLANE_CAPACITY: usize = 4;
 const MAX_BODY_MOVER_PLANE_CAPACITY: usize = 64;
@@ -51,8 +52,8 @@ impl World {
         let origin = origin.into().validate()?;
         let translation = translation.into().validate()?;
         mover.validate()?;
-        validate_world_transform(start)?;
-        validate_world_transform(end)?;
+        relative_query_transform(start, origin)?;
+        relative_query_transform(end, origin)?;
         let hit = unsafe {
             ffi::b3Body_TimeOfImpactMover(
                 body_id.into_raw(),
@@ -764,7 +765,7 @@ impl World {
         let translation = translation.into().validate()?;
         validation::ray_max_fraction("body.cast_ray.max_fraction", max_fraction)?;
         let (translation, max_fraction, scale) = normalize_ray(translation, max_fraction)?;
-        validate_world_transform(body_transform)?;
+        validate_local_ray(body_transform, origin, translation)?;
         let _call = self.enter_body_call(body_id)?;
         let mut raw = unsafe {
             ffi::b3Body_CastRay(
@@ -809,7 +810,22 @@ impl World {
         callback_state::check_not_in_callback()?;
         let origin = origin.into().validate()?;
         let input = input.validate()?;
-        validate_world_transform(body_transform)?;
+        let relative = relative_query_transform(body_transform, origin)?;
+        let translation = local_translation(relative.q, input.translation)?;
+        let fraction = input.max_fraction;
+        let sweep = Vec3::new(
+            fraction * translation.x,
+            fraction * translation.y,
+            fraction * translation.z,
+        );
+        for &point in input.proxy.points() {
+            let local = relative.inverse_point(point);
+            validation::vec3("body.cast_shape.local_point", local)?;
+            validation::vec3(
+                "body.cast_shape.end",
+                Vec3::new(local.x + sweep.x, local.y + sweep.y, local.z + sweep.z),
+            )?;
+        }
         let raw_input = input.raw();
         let _call = self.enter_body_call(body_id)?;
         let raw = unsafe {
@@ -855,7 +871,7 @@ impl World {
     ) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         let origin = origin.into().validate()?;
-        validate_world_transform(body_transform)?;
+        relative_query_transform(body_transform, origin)?;
         let raw_proxy = proxy.raw();
         let _call = self.enter_body_call(body_id)?;
         Ok(unsafe {
@@ -915,7 +931,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         let origin = origin.into().validate()?;
         mover.validate()?;
-        validate_world_transform(body_transform)?;
+        relative_query_transform(body_transform, origin)?;
 
         let _call = self.enter_body_call(body_id)?;
         let count = unsafe { ffi::b3Body_GetShapeCount(body_id.into_raw()) }.max(0) as usize;
@@ -1046,7 +1062,39 @@ impl World {
 }
 
 #[inline]
-fn validate_world_transform(transform: WorldTransform) -> Result<()> {
+fn relative_query_transform(transform: WorldTransform, origin: Pos) -> Result<Transform> {
     validation::position("body.query_transform.position", transform.p)?;
-    validation::quaternion("body.query_transform.rotation", transform.q)
+    validation::quaternion("body.query_transform.rotation", transform.q)?;
+    let position = transform.p;
+    #[cfg(feature = "double-precision")]
+    let delta = Vec3::new(
+        (position.x - origin.x) as f32,
+        (position.y - origin.y) as f32,
+        (position.z - origin.z) as f32,
+    );
+    #[cfg(not(feature = "double-precision"))]
+    let delta = Vec3::new(
+        position.x - origin.x,
+        position.y - origin.y,
+        position.z - origin.z,
+    );
+    validation::vec3("body.query_transform.relative_position", delta)?;
+    Ok(Transform::new(delta, transform.q))
+}
+
+fn local_translation(rotation: Quat, translation: Vec3) -> Result<Vec3> {
+    let local = Transform::new(Vec3::ZERO, rotation).inverse_point(translation);
+    validation::vec3("body.query_transform.local_translation", local)?;
+    Ok(local)
+}
+
+pub(super) fn validate_local_ray(
+    transform: WorldTransform,
+    origin: Pos,
+    translation: Vec3,
+) -> Result<()> {
+    let relative = relative_query_transform(transform, origin)?;
+    validation::vec3("ray_cast.local_origin", relative.inverse_point(Vec3::ZERO))?;
+    local_translation(relative.q, translation)?;
+    Ok(())
 }

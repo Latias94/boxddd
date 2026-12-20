@@ -251,6 +251,150 @@ fn failed_dynamic_transition_keeps_static_sync_and_applies_impulse_once_after_me
 }
 
 #[test]
+fn mesh_grid_material_rebuild_preserves_pending_dynamic_transition() {
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::mesh_grid(4, 2, 1.0, 2, Vec3::ONE, true),
+            PhysicsMaterial::default(),
+        ))
+        .id();
+    check_mesh_grid_material_rebuild(&mut app, entity, entity, 0.2);
+}
+
+#[test]
+fn child_mesh_grid_material_rebuild_preserves_pending_dynamic_transition() {
+    use bevy_ecs::hierarchy::ChildOf;
+
+    let mut app = physics_app(Default::default());
+    let parent = app.world_mut().spawn(RigidBody::Static).id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(parent),
+            Collider::mesh_grid(4, 2, 1.0, 2, Vec3::ONE, true),
+            PhysicsMaterial::default(),
+        ))
+        .id();
+    check_mesh_grid_material_rebuild(&mut app, parent, child, 0.3);
+}
+
+fn check_mesh_grid_material_rebuild(
+    app: &mut bevy_app::App,
+    owner: bevy_ecs::entity::Entity,
+    collider: bevy_ecs::entity::Entity,
+    friction: f32,
+) {
+    use bevy_ecs::message::Messages;
+
+    run_fixed_frames(app, 2);
+    let body = app.world().get::<BoxdddBody>(owner).unwrap().id();
+    let original = app.world().get::<BoxdddShape>(collider).unwrap().id();
+    let impulse = ExternalImpulse::at_center(Vec3::X);
+    app.world_mut()
+        .entity_mut(owner)
+        .insert((RigidBody::Dynamic, impulse));
+
+    let assert_pending = |app: &mut bevy_app::App| {
+        assert_eq!(
+            physics_world(app).body_type(body),
+            Ok(boxddd::BodyType::Static)
+        );
+        assert_eq!(app.world().get::<ExternalImpulse>(owner), Some(&impulse));
+        let mut errors = app
+            .world_mut()
+            .resource_mut::<Messages<BoxdddErrorMessage>>();
+        assert_eq!(
+            errors.drain().collect::<Vec<_>>(),
+            [BoxdddErrorMessage {
+                operation: BoxdddOperation::ApplyBodyControl,
+                entity: Some(owner),
+                error: boxddd::Error::InvalidValue {
+                    context: "body.type",
+                    reason: boxddd::error::InvalidValueReason::InvalidCombination,
+                },
+            }]
+        );
+    };
+    app.update();
+    assert_pending(app);
+
+    app.world_mut()
+        .get_mut::<PhysicsMaterial>(collider)
+        .unwrap()
+        .friction = friction;
+    app.update();
+    assert_pending(app);
+    let rebuilt = app.world().get::<BoxdddShape>(collider).unwrap().id();
+    let world = physics_world(app);
+    assert_ne!(rebuilt, original);
+    assert_eq!(world.shape_body(rebuilt), Ok(body));
+    assert_eq!(world.shape_type(rebuilt), Ok(boxddd::ShapeType::Mesh));
+    assert_eq!(world.shape_friction(rebuilt), Ok(friction));
+
+    app.world_mut()
+        .entity_mut(collider)
+        .insert(Collider::sphere(0.5));
+    app.update();
+    let world = physics_world(app);
+    assert_eq!(world.body_type(body), Ok(boxddd::BodyType::Dynamic));
+    assert!(app.world().get::<ExternalImpulse>(owner).is_none());
+    let vx = world.body_linear_velocity(body).unwrap().x;
+    assert!(vx > 0.0);
+    assert!((vx - world.body_inverse_mass(body).unwrap()).abs() < 1e-5);
+    app.update();
+    assert!((physics_world(app).body_linear_velocity(body).unwrap().x - vx).abs() < 1e-5);
+}
+
+#[test]
+fn disabled_mesh_blocks_parent_transition_until_it_has_its_own_body() {
+    use bevy_ecs::entity_disabling::Disabled;
+    use bevy_ecs::hierarchy::ChildOf;
+
+    let mut app = physics_app(Default::default());
+    let parent = app.world_mut().spawn(RigidBody::Static).id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(parent),
+            Collider::mesh_box(Vec3::ZERO, Vec3::ONE, Vec3::ONE, true),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let body = app.world().get::<BoxdddBody>(parent).unwrap().id();
+    let mesh = app.world().get::<BoxdddShape>(child).unwrap().id();
+
+    // Cleanup retires the old mesh, but the disabled child still declares it.
+    app.world_mut().entity_mut(child).insert((
+        Disabled,
+        PhysicsMaterial {
+            friction: 0.2,
+            ..Default::default()
+        },
+    ));
+    app.world_mut()
+        .entity_mut(parent)
+        .insert(RigidBody::Kinematic);
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(world.contains_shape(mesh), Ok(false));
+    assert_eq!(world.body_type(body), Ok(boxddd::BodyType::Static));
+
+    app.world_mut()
+        .entity_mut(child)
+        .remove::<Disabled>()
+        .insert(RigidBody::Static);
+    app.update();
+    let world = physics_world(&app);
+    assert_eq!(world.body_type(body), Ok(boxddd::BodyType::Kinematic));
+    let child_body = app.world().get::<BoxdddBody>(child).unwrap().id();
+    let mesh = app.world().get::<BoxdddShape>(child).unwrap().id();
+    assert_eq!(world.shape_body(mesh), Ok(child_body));
+}
+
+#[test]
 fn pending_type_changes_follow_new_requests_and_stop_on_despawn() {
     use bevy_ecs::message::Messages;
 

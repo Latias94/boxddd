@@ -544,3 +544,42 @@ fn sliding_joints_measure_both_perpendicular_axes_in_frame_a() -> boxddd::Result
     }
     Ok(())
 }
+
+#[test]
+fn constrained_rotation_uses_the_shortest_quaternion_arc() -> boxddd::Result<()> {
+    use boxddd::Transform;
+    let (mut world, body_a, body_b) = body_pair();
+    let frame = Transform::new(Vec3::ZERO, Quat::new(Vec3::ZERO, -1.));
+    let prismatic =
+        world.create_joint(PrismaticJointDef::new(body_a, body_b).local_frame_b(frame))?;
+    let weld = world.create_joint(
+        WeldJointDef::new(body_a, body_b)
+            .angular_tuning(0., 0.)
+            .local_frame_b(frame),
+    )?;
+    for joint in [prismatic, weld] {
+        assert_angle(world.joint_angular_separation(joint)?, 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn hinge_separation_counts_swing_and_only_excess_twist() -> boxddd::Result<()> {
+    use boxddd::Transform;
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+    let (mut world, body_a, body_b) = body_pair();
+    let mixed = Transform::new(Vec3::ZERO, Quat::new([0.5; 3].into(), 0.5));
+    let parallel =
+        world.create_joint(ParallelJointDef::new(body_a, body_b).local_frame_b(mixed))?;
+    let hinge = world.create_joint(RevoluteJointDef::new(body_a, body_b).local_frame_b(mixed))?;
+    for joint in [parallel, hinge] {
+        assert_angle(world.joint_angular_separation(joint)?, FRAC_PI_2);
+    }
+    let limited = world.create_joint(
+        RevoluteJointDef::new(body_a, body_b)
+            .limit(true, -FRAC_PI_4, FRAC_PI_4)
+            .local_frame_b(Transform::new(Vec3::ZERO, z_rotation(90.))),
+    )?;
+    assert_angle(world.joint_angular_separation(limited)?, FRAC_PI_4);
+    Ok(())
+}

@@ -549,3 +549,146 @@ fn borrowed_height_field_queries_match_owned_triangles() -> boxddd::Result<()> {
     assert_eq!(view.query_triangles(high)?, sloped);
     Ok(())
 }
+
+#[test]
+fn invalid_box_hulls_cannot_be_attached_to_a_body() -> boxddd::Result<()> {
+    use boxddd::{BoxHull, Quat, Transform, Vec3};
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    let def = foundation.shape_def();
+    let far = Transform::new(Vec3::new(f32::MAX, 0., 0.), Quat::IDENTITY);
+    for hull in [
+        BoxHull::scaled([1.; 3], far, [2., 1., 1.]),
+        BoxHull::offset(1., 1., 1., [33_554_432., 0., 0.]),
+    ] {
+        let result = hull.and_then(|hull| world.create_hull_shape(body, &def, &hull));
+        assert!(matches!(result, Err(Error::InvalidValue { .. })));
+    }
+    assert!(world.body_shapes(body)?.is_empty());
+    world.create_hull_shape(body, &def, &BoxHull::cube(1.)?)?;
+    Ok(())
+}
+
+#[test]
+fn body_queries_reject_unrepresentable_relative_transforms() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat, QueryFilter, ShapeCastInput, ShapeProxy, Vec3, WorldTransform};
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    let shape =
+        world.create_sphere_shape(body, &foundation.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+    let filter = QueryFilter::default();
+    let mover = Capsule::new(Vec3::ZERO, Vec3::Y, 0.25);
+    let proxy = ShapeProxy::sphere(0.25)?;
+    for distance in [
+        Pos::from([f32::MAX, 0., 0.]).x,
+        #[cfg(feature = "double-precision")]
+        1e39,
+    ] {
+        let origin = Pos::new(-distance, 0., 0.);
+        let far = WorldTransform::new(Pos::new(distance, 0., 0.), Quat::IDENTITY);
+        let near = WorldTransform::new(origin, Quat::IDENTITY);
+        let cast = ShapeCastInput::new(proxy.clone(), Vec3::X)?;
+        let invalid = world
+            .body_cast_ray_with_options(body, origin, Vec3::X, filter, 1., far)
+            .unwrap_err();
+        assert!(matches!(invalid, Error::InvalidValue { .. }));
+        assert_eq!(
+            world
+                .body_cast_ray_with_transform(body, origin, Vec3::X, filter, far)
+                .unwrap_err(),
+            invalid
+        );
+        assert_eq!(
+            world
+                .body_overlap_shape_with_transform(body, origin, &proxy, filter, far)
+                .unwrap_err(),
+            invalid
+        );
+        assert_eq!(
+            world
+                .body_cast_shape_with_transform(body, origin, cast, filter, far)
+                .unwrap_err(),
+            invalid
+        );
+        assert_eq!(
+            world
+                .body_collide_mover_with_transform(body, origin, &mover, filter, far)
+                .unwrap_err(),
+            invalid
+        );
+        for (start, end) in [(near, far), (far, near)] {
+            assert_eq!(
+                world
+                    .body_time_of_impact_mover(body, origin, &mover, Vec3::X, filter, start, end)
+                    .unwrap_err(),
+                invalid
+            );
+        }
+        world.body_cast_ray_with_transform(body, origin, Vec3::X, filter, near)?;
+    }
+    #[cfg(feature = "double-precision")]
+    assert!(matches!(
+        world.shape_cast_ray(shape, Pos::new(-1e39, 0., 0.), Vec3::X),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert!(
+        world
+            .shape_cast_ray(shape, [-2., 0., 0.], [4., 0., 0.])?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn body_and_shape_queries_check_rotated_origins_and_sweeps() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat, QueryFilter, ShapeCastInput, ShapeProxy, Vec3};
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(
+        foundation
+            .body_def_builder()
+            .rotation(Quat::new(Vec3::Z, 0.))
+            .build(),
+    )?;
+    let shape =
+        world.create_sphere_shape(body, &foundation.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+    let filter = QueryFilter::default();
+    let huge = Vec3::new(f32::MAX, 0., 0.);
+    for (origin, translation) in [(Pos::from(huge), Vec3::X), (Pos::ZERO, huge)] {
+        assert!(matches!(
+            world.body_cast_ray(body, origin, translation, filter),
+            Err(Error::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            world.shape_cast_ray(shape, origin, translation),
+            Err(Error::InvalidValue { .. })
+        ));
+        let cast = ShapeCastInput::new(ShapeProxy::sphere(0.25)?, translation)?;
+        assert!(matches!(
+            world.body_cast_shape(body, origin, cast, filter),
+            Err(Error::InvalidValue { .. })
+        ));
+    }
+    let cast = ShapeCastInput::with_options(ShapeProxy::sphere(0.25)?, [1e38, 0., 0.], 4., false)?;
+    assert!(matches!(
+        world.body_cast_shape(body, Pos::ZERO, cast, filter),
+        Err(Error::InvalidValue { .. })
+    ));
+    Ok(())
+}
+
+#[path = "../support/height_field.rs"]
+mod height_field;
+
+#[test]
+fn borrowed_height_field_includes_internal_grid_touches() -> boxddd::Result<()> {
+    let foundation = foundation();
+    let mut world = foundation.create_world(foundation.world_def())?;
+    let body = world.create_body(foundation.body_def())?;
+    height_field::check_internal_boundaries(|field, bounds| {
+        let shape = world.create_height_field_shape(body, &foundation.shape_def(), field)?;
+        world.shape_height_field(shape)?.query_triangles(bounds)
+    })
+}

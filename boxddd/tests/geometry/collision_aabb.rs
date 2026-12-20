@@ -33,7 +33,7 @@ fn height_field_queries_reject_unsafe_grid_coordinates_and_skip_distant_bounds()
         Error, Quat, RayCastInput, ShapeCastInput, ray_cast_height_field, shape_cast_height_field,
     };
     Foundation::initialize_default()?;
-    let tiny = HeightField::grid(3, 3, [1e-20, 1.0, 1e-20], false)?;
+    let tiny = HeightField::grid(3, 3, [1e-12, 1.0, 1e-5], false)?;
     let distant = Transform::new(Vec3::new(1e30, 0.0, 0.0), Quat::IDENTITY);
     assert!(!overlap_height_field(
         &tiny,
