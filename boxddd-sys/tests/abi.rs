@@ -4,11 +4,18 @@ use std::fs;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 
 use boxddd_sys::ffi;
 
+/// Serialize raw FFI world create/destroy tests within this binary so `cargo test`
+/// (which runs tests on multiple threads inside one process) never races Box3D's
+/// unlocked global world slot table.
+static WORLD_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn runtime_abi_and_world_smoke() {
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let version = unsafe { ffi::b3GetVersion() };
     assert!(version.major >= 0);
 
@@ -42,6 +49,7 @@ fn runtime_abi_and_world_smoke() {
 
 #[test]
 fn ccd_with_null_pre_solve_callback_does_not_crash() {
+    let _guard = WORLD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut def = unsafe { ffi::b3DefaultWorldDef() };
     def.enableContinuous = true;
     let world = unsafe { create_world(&def) };
@@ -182,7 +190,8 @@ int main(void) {
         .opt_level(0)
         .get_compiler();
 
-    let mut cmd = Command::new(compiler.path());
+    // Preserve cc-discovered toolchain env (INCLUDE/LIB/PATH on MSVC) and default args.
+    let mut cmd = compiler.to_command();
     if compiler.is_like_msvc() {
         cmd.arg("/nologo")
             .arg("/std:c17")

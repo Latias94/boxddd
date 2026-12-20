@@ -214,6 +214,8 @@ fn generate_bindings(config: &NativeConfig) {
         .blocklist_item("^B3_DEFAULT_MASK_BITS$")
         // Depends on build-time BOX3D_VALIDATE + NDEBUG; exposed via boxddd_sys::COMPILED_VALIDATION_ENABLED.
         .blocklist_item("^B3_ENABLE_VALIDATION$")
+        // Omitted from C object files when NDEBUG is defined; internal assertion hook only.
+        .blocklist_function("^b3InternalAssert$")
         .raw_line("pub const B3_DEFAULT_CATEGORY_BITS: u64 = u64::MAX;")
         .raw_line("pub const B3_DEFAULT_MASK_BITS: u64 = u64::MAX;")
         .layout_tests(false);
@@ -282,6 +284,25 @@ fn prepare_solver_c(original: &Path, out_dir: &Path) -> PathBuf {
     out_path
 }
 
+/// Upstream `src/timer.c` caches `SetThreadDescription` in unsynchronized `static` variables
+/// (`pfn` and `resolved`) initialized lazily from worker threads on Windows, which is a C data
+/// race when spawning multiple workers. Compile a race-free local-lookup copy in `OUT_DIR` while
+/// keeping the git submodule clean until upstream fixes it.
+fn prepare_timer_c(original: &Path, out_dir: &Path) -> PathBuf {
+    let source = fs::read_to_string(original)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
+    let needle = "\tstatic b3SetThreadDescriptionFn pfn = NULL;\n\tstatic int resolved = 0;\n\n\tif ( resolved == 0 )";
+    if !source.contains(needle) {
+        return original.to_path_buf();
+    }
+    let replacement =
+        "\tb3SetThreadDescriptionFn pfn = NULL;\n\tint resolved = 0;\n\n\tif ( resolved == 0 )";
+    let patched = source.replacen(needle, replacement, 1);
+    let out_path = out_dir.join("timer_win_thread_name_safe.c");
+    write_if_changed(&out_path, patched.as_bytes());
+    out_path
+}
+
 fn configure_common_cc(
     build: &mut cc::Build,
     config: &NativeConfig,
@@ -300,7 +321,7 @@ fn configure_common_cc(
             .any(|feature| feature == "crt-static");
         build.static_crt(use_static_crt);
         build.flag_if_supported("/std:c17");
-        if compiler.is_like_clang() {
+        if compiler.is_like_clang_cl() {
             // clang-cl defaults to FP contraction on and ignores GNU -ffp-contract=off
             build.flag_if_supported("/clang:-ffp-contract=off");
         }
@@ -341,7 +362,7 @@ fn build_box3d_from_source(config: &NativeConfig) {
 
     let compiler = main_build.get_compiler();
     let msvc_separate_wide8 = compiler.is_like_msvc()
-        && !compiler.is_like_clang()
+        && !compiler.is_like_clang_cl()
         && !config.disable_simd
         && matches!(config.target_arch.as_str(), "x86" | "x86_64");
 
@@ -350,6 +371,9 @@ fn build_box3d_from_source(config: &NativeConfig) {
         match path.file_name().and_then(|n| n.to_str()) {
             Some("solver.c") => {
                 main_build.file(prepare_solver_c(&path, &config.out_dir));
+            }
+            Some("timer.c") => {
+                main_build.file(prepare_timer_c(&path, &config.out_dir));
             }
             Some("wide8.c") if msvc_separate_wide8 => {
                 wide8_path = Some(path);

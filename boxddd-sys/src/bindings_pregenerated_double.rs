@@ -228,14 +228,6 @@ unsafe extern "C" {
     pub fn b3SetAssertFcn(assertFcn: b3AssertFcn);
 }
 unsafe extern "C" {
-    /// Internal assertion handler. Allows for host intervention.
-    pub fn b3InternalAssert(
-        condition: *const ::std::os::raw::c_char,
-        fileName: *const ::std::os::raw::c_char,
-        lineNumber: ::std::os::raw::c_int,
-    ) -> ::std::os::raw::c_int;
-}
-unsafe extern "C" {
     /// Override the default logging callback.
     pub fn b3SetLogFcn(logFcn: b3LogFcn);
 }

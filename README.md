@@ -34,7 +34,7 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 4.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(body, &foundation.shape_def(), &BoxHull::cube(0.5)?)?;
 

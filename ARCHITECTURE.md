@@ -111,13 +111,15 @@ Discard cached handles when replacing the world.
 It maps Bevy entities to physics IDs and maps query hits and events back to entities.
 Apps in the same process must agree on the Foundation configuration.
 
-During `FixedUpdate`, the plugin reconciles the ECS scene with the physics world in dependency order.
+During `FixedUpdate`, the plugin runs seven ordered `BoxdddPhysicsSet` stages:
 
-1. Remove obsolete joints and shapes before removing their bodies.
-2. Create missing bodies, apply settings and reconcile colliders and joints once their owners exist.
-3. Apply velocity, force and impulse commands. Copy Bevy-driven transforms into the world.
-4. Step once, collect enabled debug data and publish physics messages for an advanced tick.
-5. Write simulated transforms back to Bevy and deliver pending errors through `BoxdddErrorMessage`.
+1. `Reconcile`: cascade-clean removed bodies (and their attached shapes/joints), apply settings to existing bodies, create missing bodies, clean removed colliders and joints, apply `RigidBody` type changes (retrying failed transitions after incompatible colliders detach), then create missing shapes and joints.
+2. `Inputs`: apply velocity, force and impulse commands, then copy Bevy-driven transforms into the world.
+3. `Step`: advance the physics world once via `World::step`.
+4. `Events`: publish body movement, contact and sensor messages from borrowed event views.
+5. `Transforms`: write simulated transforms back to Bevy.
+6. `DebugDraw`: collect enabled debug draw commands and synchronize `DebugAssetStore` updates.
+7. `ReportErrors`: emit pending step or reconciliation errors through `BoxdddErrorMessage`.
 
 Static and kinematic bodies follow Bevy by default. Dynamic bodies follow physics.
 `TransformSyncMode` selects the writer per entity to avoid feedback between the two systems.
