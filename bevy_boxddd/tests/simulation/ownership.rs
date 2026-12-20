@@ -156,6 +156,118 @@ fn replacing_context_rebuilds_the_full_graph_in_one_tick() {
 }
 
 #[test]
+fn collider_removal_before_a_context_swap_survives_identical_reinsertion() {
+    let (mut app, body, shape, joint) = scene();
+    let (b, s, j) = handles(&app, body, shape, joint);
+    app.world_mut()
+        .entity_mut(shape)
+        .remove::<Collider>()
+        .insert(Collider::sphere(0.5));
+    let context_a = switch_to_fresh_context(&mut app);
+    app.insert_non_send(context_a);
+    app.update();
+
+    let (same_b, new_s, same_j) = handles(&app, body, shape, joint);
+    assert_eq!((same_b, same_j), (b, j));
+    assert_ne!(new_s, s);
+    assert_eq!(physics_world(&app).contains_shape(s.id()), Ok(false));
+}
+
+#[test]
+fn collider_removal_immediately_after_restoring_context_still_rebuilds() {
+    let (mut app, body, shape, joint) = scene();
+    let (b, s, j) = handles(&app, body, shape, joint);
+    let context_a = switch_to_fresh_context(&mut app);
+    app.insert_non_send(context_a);
+    // The entity still carries context B's handle until context A reconciles.
+    app.world_mut()
+        .entity_mut(shape)
+        .remove::<Collider>()
+        .insert(Collider::sphere(0.5));
+    app.update();
+
+    let (same_b, new_s, same_j) = handles(&app, body, shape, joint);
+    assert_eq!((same_b, same_j), (b, j));
+    assert_ne!(new_s, s);
+    assert_eq!(physics_world(&app).contains_shape(s.id()), Ok(false));
+}
+
+fn assert_joint_removal_survives_swap<C: Component + Copy>() {
+    let (mut app, body, shape, joint) = scene();
+    let (b, s, j) = handles(&app, body, shape, joint);
+    let declaration = *app.world().get::<C>(joint).unwrap();
+    app.world_mut()
+        .entity_mut(joint)
+        .remove::<C>()
+        .insert(declaration);
+    let context_a = switch_to_fresh_context(&mut app);
+    app.insert_non_send(context_a);
+    app.update();
+
+    let (same_b, same_s, new_j) = handles(&app, body, shape, joint);
+    assert_eq!((same_b, same_s), (b, s));
+    assert_ne!(new_j, j);
+    assert_eq!(physics_world(&app).contains_joint(j.id()), Ok(false));
+}
+
+#[test]
+fn joint_removal_before_a_context_swap_survives_identical_reinsertion() {
+    assert_joint_removal_survives_swap::<Joint>();
+}
+
+#[test]
+fn joint_target_removal_before_a_context_swap_survives_identical_reinsertion() {
+    assert_joint_removal_survives_swap::<JointTarget>();
+}
+
+#[test]
+fn body_removal_before_a_context_swap_survives_identical_reinsertion() {
+    let (mut app, body, shape, joint) = scene();
+    let (b, s, j) = handles(&app, body, shape, joint);
+    app.world_mut()
+        .entity_mut(body)
+        .remove::<RigidBody>()
+        .insert(RigidBody::Dynamic);
+    let context_a = switch_to_fresh_context(&mut app);
+    app.insert_non_send(context_a);
+    app.update();
+
+    let (new_b, new_s, new_j) = handles(&app, body, shape, joint);
+    assert_ne!(new_b, b);
+    assert_ne!(new_s, s);
+    assert_ne!(new_j, j);
+    let world = physics_world(&app);
+    assert_eq!(world.contains_body(b.id()), Ok(false));
+    assert_eq!(world.contains_shape(s.id()), Ok(false));
+    assert_eq!(world.contains_joint(j.id()), Ok(false));
+}
+
+#[test]
+fn observers_ignore_declaration_and_handle_removals_while_context_is_absent() {
+    let (mut app, body, shape, joint) = scene();
+    let original = handles(&app, body, shape, joint);
+    let ecs = app.world_mut();
+    let context = ecs.remove_non_send::<BoxdddPhysicsContext>().unwrap();
+    ecs.entity_mut(body)
+        .remove::<RigidBody>()
+        .insert(RigidBody::Dynamic)
+        .remove::<BoxdddBody>();
+    ecs.entity_mut(shape)
+        .insert(PhysicsMaterial::default())
+        .remove::<PhysicsMaterial>()
+        .remove::<Collider>()
+        .insert(Collider::sphere(0.5))
+        .remove::<BoxdddShape>();
+    ecs.entity_mut(joint)
+        .remove::<Joint>()
+        .insert(Joint::Filter)
+        .remove::<BoxdddJoint>();
+    app.insert_non_send(context);
+    app.update();
+    assert_eq!(handles(&app, body, shape, joint), original);
+}
+
+#[test]
 fn restoring_context_reconnects_survivors_and_retires_offline_despawns() {
     let (mut app, body, shape, joint) = scene();
     let doomed = app
@@ -345,6 +457,46 @@ fn failed_shape_removal_retries_once_per_tick_until_mass_recovers() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn failed_shape_removal_retries_after_identical_reinsertion_and_context_swap() {
+    let (mut app, sibling, shape, old) = sibling_spheres();
+    let body = physics_world(&app).shape_body(old).unwrap();
+    set_density(&mut app, sibling, f32::MAX);
+    app.world_mut().entity_mut(shape).remove::<Collider>();
+    app.update();
+    assert_eq!(drain_destroy_shape_errors(&mut app, shape), 1);
+    assert_eq!(physics_world(&app).contains_shape(old), Ok(true));
+
+    app.world_mut()
+        .entity_mut(shape)
+        .insert(Collider::sphere(1.0));
+    let context_a = switch_to_fresh_context(&mut app);
+    assert_ne!(app.world().get::<BoxdddShape>(shape).unwrap().id(), old);
+    assert_eq!(drain_destroy_shape_errors(&mut app, shape), 0);
+    app.insert_non_send(context_a);
+    app.update();
+    assert_eq!(drain_destroy_shape_errors(&mut app, shape), 1);
+    assert!(app.world().get::<BoxdddShape>(shape).is_none());
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.shape_entity(old), Some(shape));
+    let world = physics_world(&app);
+    assert_eq!(world.contains_shape(old), Ok(true));
+    assert_eq!(world.body_shapes(body).unwrap().len(), 2);
+
+    set_density(&mut app, sibling, 1.0);
+    app.update();
+    assert_eq!(drain_destroy_shape_errors(&mut app, shape), 0);
+    let new = app.world().get::<BoxdddShape>(shape).unwrap().id();
+    assert_ne!(new, old);
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.shape_entity(old), None);
+    assert_eq!(context.shape_entity(new), Some(shape));
+    let world = physics_world(&app);
+    assert_eq!(world.contains_shape(old), Ok(false));
+    assert_eq!(world.shape_body(new), Ok(body));
+    assert_eq!(world.body_shapes(body).unwrap().len(), 2);
 }
 
 #[test]

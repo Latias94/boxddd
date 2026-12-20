@@ -207,7 +207,11 @@ impl World {
         let position = position.into().validate()?;
         rotation.validate()?;
         let _call = self.enter_body_call(body_id)?;
-        let transform = WorldTransform::new(position, rotation).into_raw();
+        let transform = WorldTransform::new(position, rotation);
+        let local_center =
+            Vec3::from_raw(unsafe { ffi::b3Body_GetLocalCenter(body_id.into_raw()) });
+        validate_world_center_budget(transform, local_center, "body.transform")?;
+        let transform = transform.into_raw();
         for shape in self.state().storage.attached_shapes(body_id)? {
             shape_api::validate_attached_shape(shape, transform)?;
         }
@@ -1101,18 +1105,37 @@ fn offset_position(p: Pos, offset: Pos) -> Pos {
     Pos::new(p.x + offset.x, p.y + offset.y, p.z + offset.z)
 }
 
-// Match b3TransformWorldPoint and b3SubPos. Rotate in f32, then subtract
-// the centers in world precision before narrowing the displacement to f32.
+fn validate_world_center_budget(
+    transform: WorldTransform,
+    local: Vec3,
+    context: &'static str,
+) -> Result<Pos> {
+    validation::rotatable_vec3(context, local)?;
+    let out_of_range = |_| validation::invalid(context, InvalidValueReason::OutOfRange);
+    // Match b3TransformWorldPoint: rotate in f32, then add in world precision.
+    let q = transform.q;
+    let inner = vec3_cross(q.v, local).plus(local.scaled(q.s));
+    let rotated = local.plus(vec3_cross(q.v, inner).scaled(2.));
+    validation::vec3(context, rotated).map_err(out_of_range)?;
+    let center = offset_position(transform.p, rotated.into());
+    validation::position(context, center).map_err(out_of_range)?;
+
+    // The solver reconstructs the origin as center - R * local after each turn.
+    let reach = local.x.abs() + local.y.abs() + local.z.abs();
+    for extent in [reach, -reach] {
+        let origin = offset_position(center, [extent; 3].into());
+        validation::position(context, origin).map_err(out_of_range)?;
+    }
+    Ok(center)
+}
+
 fn center_displacement(
     body: ffi::b3BodyId,
     transform: WorldTransform,
     local: Vec3,
     context: &'static str,
 ) -> Result<Vec3> {
-    let q = transform.q;
-    let inner = vec3_cross(q.v, local).plus(local.scaled(q.s));
-    let rotated = local.plus(vec3_cross(q.v, inner).scaled(2.));
-    let center = offset_position(transform.p, rotated.into());
+    let center = validate_world_center_budget(transform, local, context)?;
     let old = Pos::from_raw(unsafe { ffi::b3Body_GetWorldCenter(body) });
     validation::relative_position(context, center, old)
         .map_err(|_| validation::invalid(context, InvalidValueReason::OutOfRange))

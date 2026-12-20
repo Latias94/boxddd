@@ -35,6 +35,29 @@ impl World {
             ));
         }
         let _call = self.enter_world_call()?;
+        if time_step > 0.0 {
+            let max_linear_speed = unsafe { ffi::b3World_GetMaximumLinearSpeed(self.raw()) };
+            // Match the solver's f32 time scales and reserve room for swept bounds.
+            let sub_steps = sub_step_count as f32;
+            let inv_dt = 1.0_f32 / time_step;
+            let h = time_step / sub_steps;
+            let inv_h = sub_steps * inv_dt;
+            let max_step_displacement = time_step * max_linear_speed;
+            if !(h > 0.0
+                && h.is_finite()
+                && time_step <= f32::MAX / 16.0
+                && inv_dt.is_finite()
+                && inv_h.is_finite()
+                && (std::f32::consts::TAU * inv_h).is_finite()
+                && max_step_displacement.is_finite()
+                && max_step_displacement <= f32::MAX / 16.0)
+            {
+                return Err(validation::invalid(
+                    "world.step.time_step",
+                    InvalidValueReason::OutOfRange,
+                ));
+            }
+        }
         for body in &self.state().storage.dirty_mass_bodies {
             if unsafe { ffi::b3Body_IsEnabled(body.into_raw()) } {
                 return Err(validation::invalid(

@@ -3,6 +3,7 @@
 use crate::components::{
     BodySettings, BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial, RigidBody,
 };
+use crate::systems::PendingRemovals;
 use bevy_ecs::prelude::{Commands, Entity, Resource};
 use bevy_math::{Quat, Vec3};
 use boxddd::{BodyId, Foundation, JointId, ShapeId, World};
@@ -57,6 +58,7 @@ struct FoundationWorld {
 pub struct BoxdddPhysicsContext {
     runtime: Option<FoundationWorld>,
     pub(crate) registry: PhysicsRegistry,
+    pub(crate) pending_removals: PendingRemovals,
     pub(crate) last_step_failed: bool,
     pub(crate) pending_step_error: Option<boxddd::Error>,
 }
@@ -81,6 +83,7 @@ impl BoxdddPhysicsContext {
         Self {
             runtime: None,
             registry: PhysicsRegistry::default(),
+            pending_removals: PendingRemovals::default(),
             last_step_failed: true,
             pending_step_error: None,
         }
@@ -90,6 +93,7 @@ impl BoxdddPhysicsContext {
         Self {
             runtime: Some(FoundationWorld { foundation, world }),
             registry: PhysicsRegistry::default(),
+            pending_removals: PendingRemovals::default(),
             last_step_failed: false,
             pending_step_error: None,
         }
@@ -106,7 +110,18 @@ impl BoxdddPhysicsContext {
     }
 
     pub(crate) fn world_and_registry_mut(&mut self) -> Option<(&mut World, &mut PhysicsRegistry)> {
-        Some((&mut self.runtime.as_mut()?.world, &mut self.registry))
+        let (world, registry, _) = self.runtime_parts_mut()?;
+        Some((world, registry))
+    }
+
+    pub(crate) fn runtime_parts_mut(
+        &mut self,
+    ) -> Option<(&mut World, &mut PhysicsRegistry, &mut PendingRemovals)> {
+        Some((
+            &mut self.runtime.as_mut()?.world,
+            &mut self.registry,
+            &mut self.pending_removals,
+        ))
     }
 
     /// Returns the Foundation paired with the native world, if startup succeeded.

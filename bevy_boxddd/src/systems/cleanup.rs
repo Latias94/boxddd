@@ -1,15 +1,15 @@
 //! Capture IDs while components are still readable, even across paused fixed ticks.
 use super::*;
-use bevy_ecs::prelude::{Discard, On, Or, Remove, ResMut, Resource};
+use bevy_ecs::prelude::{Discard, On, Or, Remove};
 use bevy_ecs::query::QueryItem;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemovalReason {
     Forced,
     Rebuild,
 }
 
-#[derive(Resource, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct PendingRemovals {
     bodies: Vec<(Entity, BodyId)>,
     shapes: Vec<(Entity, ShapeId, RemovalReason)>,
@@ -17,8 +17,20 @@ pub(crate) struct PendingRemovals {
 }
 
 impl PendingRemovals {
+    pub(crate) fn has_body(&self, entity: Entity, id: BodyId) -> bool {
+        self.bodies.contains(&(entity, id))
+    }
+
+    pub(crate) fn has_forced_shape(&self, entity: Entity, id: ShapeId) -> bool {
+        self.shapes.contains(&(entity, id, RemovalReason::Forced))
+    }
+
+    pub(crate) fn has_forced_joint(&self, entity: Entity, id: JointId) -> bool {
+        self.joints.contains(&(entity, id, RemovalReason::Forced))
+    }
+
     fn push_body(&mut self, entity: Entity, id: BodyId) {
-        if !self.bodies.contains(&(entity, id)) {
+        if !self.has_body(entity, id) {
             self.bodies.push((entity, id));
         }
     }
@@ -51,41 +63,55 @@ fn push_unique<Id: PartialEq>(
 
 pub(crate) fn queue_body(
     event: On<Remove<RigidBody>>,
-    handles: Query<&BoxdddBody, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(body) = handles.get(event.entity) {
-        pending.push_body(event.entity, body.id());
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Some(id) = context.registry.body_id(event.entity) {
+        context.pending_removals.push_body(event.entity, id);
     }
 }
 
 pub(crate) fn queue_shape(
     event: On<Remove<Collider>>,
-    handles: Query<&BoxdddShape, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(shape) = handles.get(event.entity) {
-        pending.push_shape(event.entity, shape.id(), RemovalReason::Forced);
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Some(id) = context.registry.shape_id(event.entity) {
+        context
+            .pending_removals
+            .push_shape(event.entity, id, RemovalReason::Forced);
     }
 }
 
 pub(crate) fn queue_shape_rebuild(
     event: On<Remove<(PhysicsMaterial, ChildOf, Transform)>>,
-    handles: Query<&BoxdddShape, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(shape) = handles.get(event.entity) {
-        pending.push_shape(event.entity, shape.id(), RemovalReason::Rebuild);
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Some(id) = context.registry.shape_id(event.entity) {
+        context
+            .pending_removals
+            .push_shape(event.entity, id, RemovalReason::Rebuild);
     }
 }
 
 pub(crate) fn queue_joint(
     event: On<Remove<(JointTarget, Joint)>>,
-    handles: Query<&BoxdddJoint, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(joint) = handles.get(event.entity) {
-        pending.push_joint(event.entity, joint.id(), RemovalReason::Forced);
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Some(id) = context.registry.joint_id(event.entity) {
+        context
+            .pending_removals
+            .push_joint(event.entity, id, RemovalReason::Forced);
     }
 }
 
@@ -94,30 +120,51 @@ pub(crate) fn queue_joint(
 pub(crate) fn discard_body(
     event: On<Discard<BoxdddBody>>,
     handles: Query<&BoxdddBody, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(handle) = handles.get(event.entity) {
-        pending.push_body(event.entity, handle.id());
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Ok(handle) = handles.get(event.entity)
+        && context.registry.owns_body(event.entity, handle.id())
+    {
+        context
+            .pending_removals
+            .push_body(event.entity, handle.id());
     }
 }
 
 pub(crate) fn discard_shape(
     event: On<Discard<BoxdddShape>>,
     handles: Query<&BoxdddShape, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(handle) = handles.get(event.entity) {
-        pending.push_shape(event.entity, handle.id(), RemovalReason::Forced);
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Ok(handle) = handles.get(event.entity)
+        && context.registry.owns_shape(event.entity, handle.id())
+    {
+        context
+            .pending_removals
+            .push_shape(event.entity, handle.id(), RemovalReason::Forced);
     }
 }
 
 pub(crate) fn discard_joint(
     event: On<Discard<BoxdddJoint>>,
     handles: Query<&BoxdddJoint, Allow<Disabled>>,
-    mut pending: ResMut<PendingRemovals>,
+    context: Option<NonSendMut<BoxdddPhysicsContext>>,
 ) {
-    if let Ok(handle) = handles.get(event.entity) {
-        pending.push_joint(event.entity, handle.id(), RemovalReason::Forced);
+    let Some(mut context) = context else {
+        return;
+    };
+    if let Ok(handle) = handles.get(event.entity)
+        && context.registry.owns_joint(event.entity, handle.id())
+    {
+        context
+            .pending_removals
+            .push_joint(event.entity, handle.id(), RemovalReason::Forced);
     }
 }
 
@@ -140,7 +187,6 @@ pub(crate) fn reconcile_stale_handles(
     shapes: Query<(Entity, &BoxdddShape), Allow<Disabled>>,
     joints: Query<(Entity, &BoxdddJoint), Allow<Disabled>>,
     declarations: Declarations,
-    mut pending: ResMut<PendingRemovals>,
 ) {
     for (entity, handle) in &bodies {
         let id = handle.id();
@@ -181,7 +227,9 @@ pub(crate) fn reconcile_stale_handles(
 
     // A restored context can own objects whose handles disappeared while another
     // context was active. Matching handles already passed the native checks above.
-    let Some((world, registry)) = context.world_and_registry_mut() else {
+    // Keep forced removals detached through retries. Rebuilds can still be
+    // cancelled if the declaration matches the original descriptor again.
+    let Some((world, registry, pending)) = context.runtime_parts_mut() else {
         return;
     };
     let mut dead_bodies = Vec::new();
@@ -195,7 +243,7 @@ pub(crate) fn reconcile_stale_handles(
             dead_bodies.push(id);
         } else if declaration.is_err() {
             pending.push_body(entity, id);
-        } else {
+        } else if !pending.has_body(entity, id) {
             restored_bodies.push((entity, id));
         }
     }
@@ -217,7 +265,7 @@ pub(crate) fn reconcile_stale_handles(
             dead_shapes.push(id);
         } else if declaration.is_err() {
             pending.push_shape(entity, id, RemovalReason::Forced);
-        } else {
+        } else if !pending.has_forced_shape(entity, id) {
             commands.entity(entity).insert(BoxdddShape(id));
         }
     }
@@ -235,7 +283,7 @@ pub(crate) fn reconcile_stale_handles(
             dead_joints.push(id);
         } else if declaration.is_err() {
             pending.push_joint(entity, id, RemovalReason::Forced);
-        } else {
+        } else if !pending.has_forced_joint(entity, id) {
             commands.entity(entity).insert(BoxdddJoint(id));
         }
     }
@@ -251,20 +299,18 @@ pub(crate) fn cleanup_removed_bodies(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    mut pending: ResMut<PendingRemovals>,
 ) {
+    let Some((world, registry, pending)) = context.runtime_parts_mut() else {
+        return;
+    };
     pending.bodies.retain(|&(entity, id)| {
-        if !context.registry.owns_body(entity, id) {
+        if !registry.owns_body(entity, id) {
             return false;
         }
-        match context
-            .world_mut()
-            .expect("registered body")
-            .destroy_body(id)
-        {
+        match world.destroy_body(id) {
             Ok(())
             | Err(boxddd::Error::StaleHandle { .. } | boxddd::Error::ForeignHandle { .. }) => {
-                context.registry.remove_body(id, &mut commands);
+                registry.remove_body(id, &mut commands);
                 commands.entity(entity).try_remove::<BoxdddBody>();
                 false
             }
@@ -332,35 +378,33 @@ pub(crate) fn cleanup_removed_colliders(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    mut pending: ResMut<PendingRemovals>,
     shapes: ChangedShapes,
     current: Query<ShapeDeclaration, Allow<Disabled>>,
 ) {
+    let Some((world, registry, pending)) = context.runtime_parts_mut() else {
+        return;
+    };
     for (entity, shape, declaration) in &shapes {
-        if !shape_matches(&context.registry, entity, shape.id(), declaration) {
+        if !shape_matches(registry, entity, shape.id(), declaration) {
             pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
         }
     }
     pending.shapes.retain(|&(entity, id, reason)| {
-        if !context.registry.owns_shape(entity, id) {
+        if !registry.owns_shape(entity, id) {
             return false;
         }
         // Optional component removals and retries can leave the descriptor unchanged.
         if reason == RemovalReason::Rebuild
             && current
                 .get(entity)
-                .is_ok_and(|declaration| shape_matches(&context.registry, entity, id, declaration))
+                .is_ok_and(|declaration| shape_matches(registry, entity, id, declaration))
         {
             return false;
         }
-        match context
-            .world_mut()
-            .expect("registered shape")
-            .destroy_shape(id, true)
-        {
+        match world.destroy_shape(id, true) {
             Ok(())
             | Err(boxddd::Error::StaleHandle { .. } | boxddd::Error::ForeignHandle { .. }) => {
-                context.registry.remove_shape(id);
+                registry.remove_shape(id);
                 commands.entity(entity).try_remove::<BoxdddShape>();
                 false
             }
@@ -406,34 +450,32 @@ pub(crate) fn cleanup_removed_joints(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    mut pending: ResMut<PendingRemovals>,
     joints: ChangedJoints,
     current: Query<JointDeclaration, Allow<Disabled>>,
 ) {
+    let Some((world, registry, pending)) = context.runtime_parts_mut() else {
+        return;
+    };
     for (entity, joint, declaration) in &joints {
-        if !joint_matches(&context.registry, joint.id(), declaration) {
+        if !joint_matches(registry, joint.id(), declaration) {
             pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
         }
     }
     pending.joints.retain(|&(entity, id, reason)| {
-        if !context.registry.owns_joint(entity, id) {
+        if !registry.owns_joint(entity, id) {
             return false;
         }
         if reason == RemovalReason::Rebuild
             && current
                 .get(entity)
-                .is_ok_and(|declaration| joint_matches(&context.registry, id, declaration))
+                .is_ok_and(|declaration| joint_matches(registry, id, declaration))
         {
             return false;
         }
-        match context
-            .world_mut()
-            .expect("registered joint")
-            .destroy_joint(id, true)
-        {
+        match world.destroy_joint(id, true) {
             Ok(())
             | Err(boxddd::Error::StaleHandle { .. } | boxddd::Error::ForeignHandle { .. }) => {
-                context.registry.remove_joint(id);
+                registry.remove_joint(id);
                 commands.entity(entity).try_remove::<BoxdddJoint>();
                 false
             }

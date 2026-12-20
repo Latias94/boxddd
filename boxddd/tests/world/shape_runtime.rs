@@ -389,6 +389,36 @@ fn body_mover_returns_more_than_one_batch_of_planes() -> boxddd::Result<()> {
 }
 
 #[test]
+fn translated_height_field_keeps_its_upper_edge_in_the_static_tree() -> boxddd::Result<()> {
+    use boxddd::{Aabb, HeightField, Pos, Quat, QueryFilter};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Static)
+            .position(Pos::new(0., -16_777_216., 0.))
+            .rotation(Quat::IDENTITY)
+            .build(),
+    )?;
+    // The midpoint rounds down in f32 before the translation cancels the offset.
+    let samples = [16_777_216., 16_777_218., 16_777_218., 16_777_218.];
+    let field = HeightField::from_samples(2, 2, samples, [1.; 3], None, false)?;
+    let shape = world.create_height_field_shape(body, &f.shape_def(), field)?;
+    let bounds = world.shape_aabb(shape)?;
+    assert!(
+        bounds.lower_bound.y <= 0. && bounds.upper_bound.y >= 2.,
+        "{bounds:?}"
+    );
+    let query = Aabb {
+        lower_bound: [0.1, 1.9, 0.1].into(),
+        upper_bound: [0.9, 2.1, 0.9].into(),
+    };
+    let hits = world.overlap_aabb(query, QueryFilter::default())?;
+    assert!(hits.iter().any(|hit| hit.shape_id == shape));
+    Ok(())
+}
+
+#[test]
 fn tiny_height_field_overlaps_clip_to_the_only_cell() -> boxddd::Result<()> {
     use boxddd::{HeightField, QueryFilter, ShapeProxy};
     let f = foundation();

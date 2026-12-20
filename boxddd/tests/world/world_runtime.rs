@@ -1,10 +1,46 @@
-use boxddd::error::HandleKind;
+use boxddd::error::{HandleKind, InvalidValueReason};
 use boxddd::{
-    BodyType, DistanceJointDef, Error, Foundation, QueryFilter, ShapeProxy, Sphere, Vec3,
+    BodyId, BodyType, DistanceJointDef, Error, Foundation, MassData, Matrix3, QueryFilter,
+    ShapeProxy, Sphere, Vec3, World,
 };
 
 fn foundation() -> &'static Foundation {
     Foundation::initialize_default().unwrap()
+}
+
+fn free_sphere(kind: BodyType, linear: Vec3, angular: Vec3) -> boxddd::Result<(World, BodyId)> {
+    let f = foundation();
+    let mut world = f.create_world(
+        f.world_def_builder()
+            .gravity(Vec3::ZERO)
+            .enable_continuous(false)
+            .build(),
+    )?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(kind)
+            .linear_velocity(linear)
+            .angular_velocity(angular)
+            .linear_damping(0.)
+            .angular_damping(0.)
+            .allow_fast_rotation(false)
+            .build(),
+    )?;
+    world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+    assert!(world.body_awake(body)?);
+    Ok((world, body))
+}
+
+fn unit_mass(center: Vec3) -> MassData {
+    MassData {
+        mass: 1.,
+        center,
+        inertia: Matrix3 {
+            cx: Vec3::X,
+            cy: Vec3::Y,
+            cz: Vec3::Z,
+        },
+    }
 }
 
 #[test]
@@ -493,7 +529,7 @@ fn last_offset_shape_removal_preserves_body_origin_and_velocity() -> boxddd::Res
 
 #[test]
 fn mass_overrides_only_apply_to_dynamic_bodies() -> boxddd::Result<()> {
-    use boxddd::{Pos, compute_sphere_mass, error::InvalidValueReason};
+    use boxddd::{Pos, compute_sphere_mass};
     let f = foundation();
     let mass = compute_sphere_mass(&Sphere::new(Vec3::ZERO, 1.), 1.)?;
     let mut world = f.create_world(f.world_def_builder().gravity([0., -10., 0.]).build())?;
@@ -600,9 +636,115 @@ fn world_cast_clips_never_widen_across_body_types() -> boxddd::Result<()> {
         world.visit_cast_ray(Pos::ZERO, delta, QueryFilter::default(), |_| 1.1),
         Err(Error::InvalidValue {
             context: "world.cast.clip_fraction",
-            reason: boxddd::error::InvalidValueReason::OutOfRange,
+            reason: InvalidValueReason::OutOfRange,
         })
     );
+    Ok(())
+}
+
+#[test]
+fn both_step_apis_reject_unsafe_time_scales_before_advancing() -> boxddd::Result<()> {
+    let spin = Vec3::new(1e20, 0., 0.);
+    let motion = Vec3::new(4., 0., 0.);
+    for (kind, linear, angular, dt, count, limit) in [
+        (BodyType::Dynamic, Vec3::ZERO, spin, 1e-39, 1, 400.),
+        (BodyType::Dynamic, Vec3::ZERO, spin, 1e-37, 100, 400.),
+        // Only TAU * inv_h overflows.
+        (BodyType::Dynamic, Vec3::ZERO, spin, 1.5e-38, 1, 400.),
+        (BodyType::Kinematic, motion, Vec3::ZERO, 1e38, 1, 400.),
+        // The displacement fits in f32 but leaves too little headroom.
+        (BodyType::Kinematic, motion, Vec3::ZERO, 1e38, 1, 1.),
+    ] {
+        let (mut world, body) = free_sphere(kind, linear, angular)?;
+        world.set_maximum_linear_speed(limit)?;
+        let transform = world.body_transform(body)?;
+        let bounds = world.body_aabb(body)?;
+        assert!(transform.is_valid() && bounds.is_valid());
+        for tasks in [false, true] {
+            let result = if tasks {
+                world.step_with_tasks(dt, count, |_| panic!("invalid step dispatched"))
+            } else {
+                world.step(dt, count)
+            };
+            assert_eq!(
+                result.unwrap_err(),
+                Error::InvalidValue {
+                    context: "world.step.time_step",
+                    reason: InvalidValueReason::OutOfRange,
+                },
+                "dt={dt}, count={count}, limit={limit}, tasks={tasks}"
+            );
+            assert_eq!(world.body_transform(body)?, transform);
+            assert_eq!(world.body_aabb(body)?, bounds);
+            assert_eq!(world.body_linear_velocity(body)?, linear);
+            assert_eq!(world.body_angular_velocity(body)?, angular);
+            assert!(world.body_awake(body)?);
+        }
+        world.step(1. / 60., 1)?.into_result()?;
+        assert!(world.body_transform(body)?.is_valid());
+        assert!(world.body_aabb(body)?.is_valid());
+        assert!(world.body_linear_velocity(body)?.is_valid());
+        assert!(world.body_angular_velocity(body)?.is_valid());
+    }
+    Ok(())
+}
+
+#[test]
+fn both_step_apis_accept_zero_time_without_moving() -> boxddd::Result<()> {
+    let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::X, Vec3::Z)?;
+    let before = world.body_transform(body)?;
+    world.step(0., 1)?.into_result()?;
+    world.step_with_tasks(0., 1, |_| {})?.into_result()?;
+    assert_eq!(world.body_transform(body)?, before);
+    Ok(())
+}
+
+#[test]
+fn speed_clamp_respects_the_limit_when_squared_speed_overflows() -> boxddd::Result<()> {
+    let limit = Vec3::new(1e21, 0., 0.);
+    let axial = Vec3::new(1e20, 0., 0.);
+    let diagonal = Vec3::new(1e20, 1e20, 0.);
+    for kind in [BodyType::Kinematic, BodyType::Dynamic] {
+        for (initial, expected) in [
+            (axial, axial),
+            (diagonal, diagonal),
+            (limit, limit),
+            (Vec3::new(2e21, 0., 0.), limit),
+        ] {
+            let (mut world, body) = free_sphere(kind, initial, Vec3::ZERO)?;
+            world.set_maximum_linear_speed(limit.x)?;
+            world.step(1. / 60., 1)?.into_result()?;
+            assert_eq!(
+                world.body_linear_velocity(body)?,
+                expected,
+                "{kind:?} {initial:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn saturated_force_cancels_exactly_before_integration() -> boxddd::Result<()> {
+    let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+    world.set_body_mass_data(body, unit_mass(Vec3::ZERO))?;
+    for x in [2e38, 2e38, -f32::MAX] {
+        world.apply_force_to_center(body, [x, 0., 0.], true)?;
+    }
+    world.step(1. / 60., 1)?.into_result()?;
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+    Ok(())
+}
+
+#[test]
+fn saturated_torque_cancels_exactly_before_integration() -> boxddd::Result<()> {
+    let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+    world.set_body_mass_data(body, unit_mass(Vec3::ZERO))?;
+    for x in [2e38, 2e38, -f32::MAX] {
+        world.apply_torque(body, [x, 0., 0.], true)?;
+    }
+    world.step(1. / 60., 1)?.into_result()?;
+    assert_eq!(world.body_angular_velocity(body)?, Vec3::ZERO);
     Ok(())
 }
 
@@ -635,7 +777,6 @@ fn accumulated_forces_keep_velocity_finite_even_at_zero_dt() -> boxddd::Result<(
 
 #[test]
 fn gyroscopic_overflow_keeps_angular_velocity_finite() -> boxddd::Result<()> {
-    use boxddd::{MassData, Matrix3};
     let f = foundation();
     let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
     let body = world.create_body(
@@ -669,7 +810,7 @@ fn gyroscopic_overflow_keeps_angular_velocity_finite() -> boxddd::Result<()> {
 
 #[test]
 fn target_transform_rejects_overflow_before_changing_velocity() -> boxddd::Result<()> {
-    use boxddd::{Pos, Quat, WorldTransform, error::InvalidValueReason};
+    use boxddd::{Pos, Quat, WorldTransform};
     let f = foundation();
     let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
     let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
@@ -715,27 +856,80 @@ fn target_transform_rejects_overflow_before_changing_velocity() -> boxddd::Resul
 }
 
 #[test]
+fn stationary_body_rejects_a_mass_center_that_cannot_rotate_safely() -> boxddd::Result<()> {
+    let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+    let before = world.body_mass_data(body)?;
+    assert_eq!(
+        world.set_body_mass_data(body, unit_mass(Vec3::new(2e38, 0., 0.))),
+        Err(Error::InvalidValue {
+            context: "body.mass_center",
+            reason: InvalidValueReason::OutOfRange,
+        })
+    );
+    assert_eq!(world.body_mass_data(body)?, before);
+    Ok(())
+}
+
+#[cfg(not(feature = "double-precision"))]
+#[test]
+fn transform_rejects_overflow_of_the_center_or_a_future_origin() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat};
+    let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+    world.set_body_mass_data(body, unit_mass(Vec3::new(1e37, 0., 0.)))?;
+    let before = world.body_transform(body)?;
+    for (x, rotation) in [
+        (3.35e38, Quat::IDENTITY),
+        // The center fits, but a half turn would put the origin out of range.
+        (3.25e38, Quat::IDENTITY),
+        (-3.25e38, Quat::new(Vec3::Z, 0.)),
+    ] {
+        assert_eq!(
+            world.set_body_transform(body, Pos::new(x, 0., 0.), rotation),
+            Err(Error::InvalidValue {
+                context: "body.transform",
+                reason: InvalidValueReason::OutOfRange,
+            })
+        );
+        assert_eq!(world.body_transform(body)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn rotating_about_a_large_mass_offset_keeps_the_body_finite() -> boxddd::Result<()> {
+    for offset in [1e6, 1e36] {
+        let (mut world, body) = free_sphere(BodyType::Dynamic, Vec3::ZERO, Vec3::ZERO)?;
+        world.set_body_mass_data(body, unit_mass(Vec3::new(offset, 0., 0.)))?;
+        world.set_body_angular_velocity(body, Vec3::Z)?;
+        let initial = world.body_transform(body)?;
+        for _ in 0..10 {
+            world.step(0.5, 1)?.into_result()?;
+            assert!(world.body_transform(body)?.is_valid());
+            assert!(world.body_world_center_of_mass(body)?.is_valid());
+            assert!(world.body_linear_velocity(body)?.is_valid());
+            assert!(world.body_angular_velocity(body)?.is_valid());
+            assert!(world.body_aabb(body)?.is_valid());
+        }
+        assert_ne!(world.body_position(body)?, initial.p);
+        assert_ne!(world.body_rotation(body)?, initial.q);
+    }
+    Ok(())
+}
+
+#[test]
 fn mass_center_shift_rejects_velocity_overflow_before_mutation() -> boxddd::Result<()> {
-    use boxddd::{MassData, Matrix3, error::InvalidValueReason};
     let f = foundation();
     let mut world = f.create_world(f.world_def())?;
     let body = world.create_body(
         f.body_def_builder()
             .body_type(BodyType::Dynamic)
-            .angular_velocity([0., 0., 2.])
+            .angular_velocity([0., 0., 20.])
             .build(),
     )?;
     assert!(world.body_awake(body)?);
     let before = world.body_mass_data(body)?;
-    let mass = MassData {
-        mass: 1.,
-        center: Vec3::new(2e38, 0., 0.),
-        inertia: Matrix3 {
-            cx: Vec3::X,
-            cy: Vec3::Y,
-            cz: Vec3::Z,
-        },
-    };
+    // The offset fits the rotation budget, but omega cross offset overflows.
+    let mass = unit_mass(Vec3::new(2e37, 0., 0.));
     let expected = Error::InvalidValue {
         context: "body.mass_center",
         reason: InvalidValueReason::OutOfRange,
@@ -759,10 +953,7 @@ fn mass_center_shift_rejects_velocity_overflow_before_mutation() -> boxddd::Resu
     // The cross product fits here, but adding it to the initial velocity does not.
     let velocity = Vec3::new(0., 2e38, 0.);
     world.set_body_linear_velocity(body, velocity)?;
-    let offset = MassData {
-        center: Vec3::X,
-        ..mass
-    };
+    let offset = unit_mass(Vec3::X);
     assert_eq!(
         world.set_body_mass_data(body, offset).unwrap_err(),
         expected
