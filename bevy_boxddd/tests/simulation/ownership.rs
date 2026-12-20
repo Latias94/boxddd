@@ -305,6 +305,106 @@ fn restoring_context_rebuilds_collider_when_optional_material_was_removed_offlin
 }
 
 #[test]
+fn in_place_context_swap_round_trip_still_rebuilds_removed_material() {
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            PhysicsMaterial {
+                friction: 0.9,
+                ..Default::default()
+            },
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let original = app.world().get::<BoxdddShape>(entity).unwrap().id();
+
+    let foundation = app
+        .world()
+        .get_non_send::<BoxdddPhysicsContext>()
+        .unwrap()
+        .foundation()
+        .unwrap();
+    let settings = app.world().resource::<BoxdddPhysicsSettings>().clone();
+    let mut other = BoxdddPhysicsContext::new(foundation, &settings).unwrap();
+    std::mem::swap(
+        &mut *app.world_mut().non_send_mut::<BoxdddPhysicsContext>(),
+        &mut other,
+    );
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<PhysicsMaterial>();
+    std::mem::swap(
+        &mut *app.world_mut().non_send_mut::<BoxdddPhysicsContext>(),
+        &mut other,
+    );
+    app.update();
+
+    let rebuilt = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    assert_ne!(rebuilt, original);
+    assert_eq!(physics_world(&app).contains_shape(original), Ok(false));
+    assert_eq!(
+        physics_world(&app).shape_friction(rebuilt),
+        Ok(PhysicsMaterial::default().friction)
+    );
+}
+
+#[test]
+fn foreign_body_handle_inserted_after_reconcile_does_not_overwrite_unrelated_transform() {
+    use bevy_app::FixedUpdate;
+    use bevy_ecs::schedule::IntoScheduleConfigs;
+
+    #[derive(Resource, Copy, Clone)]
+    struct CopyBodyHandle {
+        src: Entity,
+        dst: Entity,
+    }
+
+    fn copy_handle_after_reconcile(
+        mut commands: Commands,
+        pair: Option<Res<CopyBodyHandle>>,
+        bodies: Query<&BoxdddBody>,
+    ) {
+        if let Some(pair) = pair
+            && let Ok(&handle) = bodies.get(pair.src)
+        {
+            commands.entity(pair.dst).insert(handle);
+        }
+    }
+
+    let mut app = physics_app(Default::default());
+    app.add_systems(
+        FixedUpdate,
+        copy_handle_after_reconcile
+            .after(BoxdddPhysicsSet::Reconcile)
+            .before(BoxdddPhysicsSet::Transforms),
+    );
+    let real_body = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(0.0, 10.0, 0.0),
+        ))
+        .id();
+    let unrelated = app
+        .world_mut()
+        .spawn(Transform::from_xyz(42.0, 42.0, 42.0))
+        .id();
+    app.insert_resource(CopyBodyHandle {
+        src: real_body,
+        dst: unrelated,
+    });
+    run_fixed_frames(&mut app, 3);
+    assert_eq!(
+        app.world().get::<Transform>(unrelated).unwrap().translation,
+        Vec3::new(42.0, 42.0, 42.0)
+    );
+}
+
+#[test]
 fn restoring_context_reconnects_survivors_and_retires_offline_despawns() {
     let (mut app, body, shape, joint) = scene();
     let doomed = app

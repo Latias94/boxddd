@@ -1168,6 +1168,8 @@ pub fn prepare_timer_c(original: &Path, source: &str) -> String {
         .unwrap_or_else(|| source.replace("\r\n", "\n"))
 }
 
+/// Keep sensor overlaps in relative precision, honor positive `groupIndex` override
+/// in broadphase tree pre-filtering, and zero `b3Visitor` padding before storing entries.
 pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
     let context = "b3WorldTransform transform;\n} b3SensorQueryContext;";
     let transform = "b3WorldTransform transform = b3GetBodyTransformQuick( world, body );";
@@ -1176,10 +1178,26 @@ pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
         "\tb3Transform otherTransform = b3ToRelativeTransform( b3GetBodyTransform( world, otherShape->bodyId ), queryContext->transform.p );\n\n",
         "\tbool overlap = b3OverlapSensor( sensorShape, sensorTransform, otherShape, otherTransform );",
     );
+    let visitor_init = concat!(
+        "\tb3Visitor* shapeRef = b3Array_Emplace( sensor->overlaps2 );\n",
+        "\tmemset( shapeRef, 0, sizeof( b3Visitor ) );\n",
+        "\tshapeRef->shapeId = shapeId;\n",
+        "\tshapeRef->generation = otherShape->generation;",
+    );
+    let query_mask = concat!(
+        "\t\t// Positive groupIndex overrides category/mask filtering in b3ShouldShapesCollide.\n",
+        "\t\tuint64_t queryMask = sensorShape->filter.groupIndex > 0 ? B3_DEFAULT_MASK_BITS : sensorShape->filter.maskBits;\n",
+        "\t\tb3DynamicTree_Query( trees + 0, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\t\t\t\t\t\t &queryContext );\n",
+        "\t\tb3DynamicTree_Query( trees + 1, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\t\t\t\t\t\t &queryContext );\n",
+        "\t\tb3DynamicTree_Query( trees + 2, queryBounds, queryMask, false, b3SensorQueryCallback,\n",
+        "\t\t\t\t\t\t\t &queryContext );",
+    );
     patch_c_source(
         original,
         source,
-        &[context, transform, overlap],
+        &[context, transform, overlap, visitor_init, query_mask],
         &[
             ("b3Transform transform;\n} b3SensorQueryContext;", context),
             (
@@ -1192,6 +1210,26 @@ pub fn prepare_sensor_c(original: &Path, source: &str) -> String {
                     "\tbool overlap = b3OverlapSensor( sensorShape, queryContext->transform, otherShape, otherTransform );",
                 ),
                 overlap,
+            ),
+            (
+                concat!(
+                    "\tb3Visitor* shapeRef = b3Array_Emplace( sensor->overlaps2 );\n",
+                    "\tshapeRef->shapeId = shapeId;\n",
+                    "\tshapeRef->generation = otherShape->generation;",
+                ),
+                visitor_init,
+            ),
+            (
+                concat!(
+                    "\t\t// Query all trees\n",
+                    "\t\tb3DynamicTree_Query( trees + 0, queryBounds, sensorShape->filter.maskBits, false, b3SensorQueryCallback,\n",
+                    "\t\t\t\t\t\t\t &queryContext );\n",
+                    "\t\tb3DynamicTree_Query( trees + 1, queryBounds, sensorShape->filter.maskBits, false, b3SensorQueryCallback,\n",
+                    "\t\t\t\t\t\t\t &queryContext );\n",
+                    "\t\tb3DynamicTree_Query( trees + 2, queryBounds, sensorShape->filter.maskBits, false, b3SensorQueryCallback,\n",
+                    "\t\t\t\t\t\t\t &queryContext );",
+                ),
+                query_mask,
             ),
         ],
     )
@@ -1309,18 +1347,48 @@ void b3Body_ApplyAngularImpulse"#,
     .unwrap()
 }
 
-/// Zero the geometry union on every shape slot before raw snapshot serialization
-/// so live heap pointers never leak into deterministic recording bytes.
+/// Zero the geometry union on every shape slot and serialize `b3Visitor` arrays through
+/// zeroed byte buffers so uninitialized struct padding never leaks into deterministic recording bytes.
 pub fn prepare_world_snapshot_c(original: &Path, source: &str) -> String {
-    let needle = r#"		// Zero the geometry union so free-slot images have deterministic bytes
+    let shape_needle = r#"		// Zero the geometry union so free-slot images have deterministic bytes
 		if ( !isLive )
 		{
 			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
 		}"#;
-    let replacement = r#"		// Zero the geometry union and trailing padding for every slot; live geometry is serialized separately.
+    let shape_replacement = r#"		// Zero the geometry union and trailing padding for every slot; live geometry is serialized separately.
 		memset( &shape.capsule, 0, sizeof( b3Shape ) - offsetof( b3Shape, capsule ) );"#;
-    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
-        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+    let sensor_helper_needle = "// POD array: count + raw bytes";
+    let sensor_helper_replacement = r#"static void b3SerVisitorArray( b3RecBuffer* buf, const b3Visitor* data, int count )
+{
+	b3SnapW_I32( buf, count );
+	for ( int i = 0; i < count; ++i )
+	{
+		uint8_t raw[sizeof( b3Visitor )];
+		memset( raw, 0, sizeof( raw ) );
+		memcpy( raw + offsetof( b3Visitor, shapeId ), &data[i].shapeId, sizeof( data[i].shapeId ) );
+		memcpy( raw + offsetof( b3Visitor, generation ), &data[i].generation, sizeof( data[i].generation ) );
+		b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+	}
+}
+
+// POD array: count + raw bytes"#;
+    let sensor_arrays_needle = r#"			b3SerPodArray( buf, s->hits );
+			b3SerPodArray( buf, s->overlaps1 );
+			b3SerPodArray( buf, s->overlaps2 );"#;
+    let sensor_arrays_replacement = r#"			b3SerVisitorArray( buf, s->hits.data, s->hits.count );
+			b3SerVisitorArray( buf, s->overlaps1.data, s->overlaps1.count );
+			b3SerVisitorArray( buf, s->overlaps2.data, s->overlaps2.count );"#;
+    patch_c_source(
+        original,
+        source,
+        &[shape_replacement, sensor_arrays_replacement],
+        &[
+            (shape_needle, shape_replacement),
+            (sensor_helper_needle, sensor_helper_replacement),
+            (sensor_arrays_needle, sensor_arrays_replacement),
+        ],
+    )
+    .unwrap_or_else(|| source.replace("\r\n", "\n"))
 }
 
 /// Account for joint local frames, shortest-arc quaternions, swing/twist limits,

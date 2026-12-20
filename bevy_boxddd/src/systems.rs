@@ -855,6 +855,9 @@ pub fn sync_boxddd_transforms_to_bevy(
         let Ok((_, body, _, mode, kind)) = bodies.get(entity) else {
             return Ok(None);
         };
+        if !context.registry.owns_body(entity, body.id()) {
+            return Ok(None);
+        }
         if effective_sync_mode(world, &context.registry, entity, mode, kind)
             != TransformSyncMode::PhysicsToBevy
         {
@@ -867,6 +870,9 @@ pub fn sync_boxddd_transforms_to_bevy(
     };
 
     for (entity, body, parent, mode, kind) in &bodies {
+        if !context.registry.owns_body(entity, body.id()) {
+            continue;
+        }
         if effective_sync_mode(world, &context.registry, entity, mode, kind)
             != TransformSyncMode::PhysicsToBevy
         {

@@ -792,3 +792,87 @@ fn live_shape_snapshots_are_independent_of_resource_addresses() -> boxddd::Resul
     );
     Ok(())
 }
+
+#[test]
+fn sensor_overlap_snapshots_are_byte_deterministic_and_replayable() -> boxddd::Result<()> {
+    const CASE: &str = "BOXDDD_TEST_SENSOR_SNAPSHOT_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        let churn = if case == "poison" { 64 } else { 0 };
+        let poison: Vec<Vec<u8>> = (0..churn).map(|i| vec![0xA5u8 ^ (i as u8); 128]).collect();
+        std::hint::black_box(&poison);
+        drop(poison);
+
+        let f = foundation();
+        let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+        let sensor_body = world.create_body(f.body_def())?;
+        world.create_sphere_shape(
+            sensor_body,
+            &f.shape_def_builder()
+                .sensor(true)
+                .enable_sensor_events(true)
+                .build(),
+            &Sphere::new(Vec3::ZERO, 1.0),
+        )?;
+        let visitor_body =
+            world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+        world.create_sphere_shape(
+            visitor_body,
+            &f.shape_def_builder()
+                .density(1.0)
+                .enable_sensor_events(true)
+                .build(),
+            &Sphere::new(Vec3::ZERO, 0.5),
+        )?;
+        world.step(1.0 / 60.0, 4)?.into_result()?;
+        let mut begins = 0;
+        world.with_sensor_events_view(|begin, _| begins = begin.count())?;
+        assert_eq!(begins, 1);
+
+        let mut recording = Recording::new()?;
+        let mut session = world.record(&mut recording)?;
+        session.world().step(1.0 / 60.0, 4)?.into_result()?;
+        session.finish()?;
+        let bytes = recording.bytes()?.to_vec();
+        drop(world);
+        let mut player = f.create_replay_player(&recording, 1)?;
+        assert!(player.step_frame()?);
+        println!("\nrecording={bytes:?}");
+        return Ok(());
+    }
+
+    let record_first_world = |case: &str| -> Vec<u8> {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sensor_overlap_snapshots_are_byte_deterministic_and_replayable",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let bytes = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("recording="))
+            .unwrap();
+        serde_json::from_str(bytes).unwrap()
+    };
+
+    let first = record_first_world("clean");
+    let second = record_first_world("poison");
+    assert_eq!(first.len(), second.len());
+    assert_eq!(
+        first
+            .iter()
+            .zip(&second)
+            .position(|(left, right)| left != right),
+        None,
+        "first differing byte"
+    );
+    Ok(())
+}

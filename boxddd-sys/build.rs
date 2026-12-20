@@ -376,9 +376,47 @@ fn build_box3d_from_source(config: &NativeConfig) {
         && !config.disable_simd
         && matches!(config.target_arch.as_str(), "x86" | "x86_64");
 
+    let layouts_header = staged_src.join("boxddd_private_layouts.h");
+    let probe = staged_src.join("boxddd_abi_probe.c");
+    let mut expected_names = std::collections::HashSet::with_capacity(src_files.len() + 2);
+    for path in &src_files {
+        expected_names.insert(path.file_name().unwrap().to_os_string());
+    }
+    expected_names.insert(layouts_header.file_name().unwrap().to_os_string());
+    expected_names.insert(probe.file_name().unwrap().to_os_string());
+    if staged_src.exists() {
+        let entries = fs::read_dir(&staged_src).unwrap_or_else(|err| {
+            panic!(
+                "failed to list staged Box3D source directory {}: {err}",
+                staged_src.display()
+            )
+        });
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!(
+                    "failed to read entry in staged Box3D source directory {}: {err}",
+                    staged_src.display()
+                )
+            });
+            if !expected_names.contains(&entry.file_name()) {
+                let stale = entry.path();
+                let res = if stale.is_dir() {
+                    fs::remove_dir_all(&stale)
+                } else {
+                    fs::remove_file(&stale)
+                };
+                res.unwrap_or_else(|err| {
+                    panic!(
+                        "failed to remove stale staged Box3D entry {}: {err}",
+                        stale.display()
+                    )
+                });
+            }
+        }
+    }
+
     let mut wide8_path: Option<PathBuf> = None;
     let mut applied_overlays = Vec::new();
-    let mut staged_names = std::collections::HashSet::new();
     for path in src_files {
         let name = path.file_name().and_then(|n| n.to_str());
         let is_c = path.extension().and_then(|e| e.to_str()) == Some("c");
@@ -389,9 +427,6 @@ fn build_box3d_from_source(config: &NativeConfig) {
             applied_overlays.push(overlay_name);
         }
         let staged = stage_source_file(&path, &staged_src, overlay.map(|(_, prepare)| prepare));
-        if let Some(file_name) = staged.file_name() {
-            staged_names.insert(file_name.to_os_string());
-        }
         if !is_c {
             continue;
         }
@@ -429,10 +464,7 @@ fn build_box3d_from_source(config: &NativeConfig) {
             "} b3MeshInstance;"
         ),
     );
-    let layouts_header = staged_src.join("boxddd_private_layouts.h");
     write_if_changed(&layouts_header, layouts.as_bytes());
-    staged_names.insert(layouts_header.file_name().unwrap().to_os_string());
-    let probe = staged_src.join("boxddd_abi_probe.c");
     let source = format!(
         "#define BOXDDD_EXPECT_DOUBLE {}\n\
          #define BOXDDD_EXPECT_VALIDATION {}\n\
@@ -443,15 +475,6 @@ fn build_box3d_from_source(config: &NativeConfig) {
         include_str!("build/abi_probe.c"),
     );
     write_if_changed(&probe, source.as_bytes());
-    staged_names.insert(probe.file_name().unwrap().to_os_string());
-    if let Ok(entries) = fs::read_dir(&staged_src) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && !staged_names.contains(&entry.file_name()) {
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
     main_build.file(probe);
     main_build.compile("box3d");
 

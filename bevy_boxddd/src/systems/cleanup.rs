@@ -1,6 +1,6 @@
 //! Capture IDs while components are still readable, even across paused fixed ticks.
 use super::*;
-use bevy_ecs::prelude::{DetectChanges, Discard, Local, On, Or, Remove};
+use bevy_ecs::prelude::{DetectChanges, Discard, Local, On, Or, Remove, ResMut, Resource};
 use bevy_ecs::query::QueryItem;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -66,6 +66,12 @@ impl<Id: Copy + Eq + Hash> PendingQueue<Id> {
     }
 }
 
+/// Context-independent set of entities whose optional collider components
+/// (`PhysicsMaterial`, `ChildOf`, `Transform`) were removed between fixed ticks,
+/// including across same-tick in-place `mem::swap` context swaps.
+#[derive(Resource, Default)]
+pub(crate) struct PendingShapeRebuilds(EntityHashSet);
+
 #[derive(Debug, Default)]
 pub(crate) struct PendingRemovals {
     bodies: PendingQueue<BodyId>,
@@ -128,7 +134,11 @@ pub(crate) fn queue_shape(
 pub(crate) fn queue_shape_rebuild(
     event: On<Remove<(PhysicsMaterial, ChildOf, Transform)>>,
     context: Option<NonSendMut<BoxdddPhysicsContext>>,
+    mut rebuilds: Option<ResMut<PendingShapeRebuilds>>,
 ) {
+    if let Some(rebuilds) = rebuilds.as_mut() {
+        rebuilds.0.insert(event.entity);
+    }
     let Some(mut context) = context else {
         return;
     };
@@ -419,27 +429,44 @@ type ChangedShapes<'w, 's> = Query<
     ),
 >;
 
+#[derive(SystemParam)]
+pub(crate) struct ShapeCleanupQueries<'w, 's> {
+    changed: ChangedShapes<'w, 's>,
+    all: Query<'w, 's, (Entity, &'static BoxdddShape, ShapeDeclaration), Allow<Disabled>>,
+    current: Query<'w, 's, ShapeDeclaration, Allow<Disabled>>,
+}
+
 pub(crate) fn cleanup_removed_colliders(
     mut commands: Commands,
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    shapes: ChangedShapes,
-    all_shapes: Query<(Entity, &BoxdddShape, ShapeDeclaration), Allow<Disabled>>,
-    current: Query<ShapeDeclaration, Allow<Disabled>>,
+    mut rebuilds: ResMut<PendingShapeRebuilds>,
+    queries: ShapeCleanupQueries,
 ) {
     let resync_all = std::mem::take(&mut context.needs_shape_resync);
     let Some((world, registry, pending)) = context.runtime_parts_mut() else {
+        rebuilds.0.clear();
         return;
     };
+    for entity in rebuilds.0.drain() {
+        if let Some(id) = registry.shape_id(entity)
+            && !queries
+                .current
+                .get(entity)
+                .is_ok_and(|declaration| shape_matches(registry, entity, id, declaration))
+        {
+            pending.push_shape(entity, id, RemovalReason::Rebuild);
+        }
+    }
     if resync_all {
-        for (entity, shape, declaration) in &all_shapes {
+        for (entity, shape, declaration) in &queries.all {
             if !shape_matches(registry, entity, shape.id(), declaration) {
                 pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
             }
         }
     } else {
-        for (entity, shape, declaration) in &shapes {
+        for (entity, shape, declaration) in &queries.changed {
             if !shape_matches(registry, entity, shape.id(), declaration) {
                 pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
             }
@@ -451,7 +478,8 @@ pub(crate) fn cleanup_removed_colliders(
         }
         // Optional component removals and retries can leave the descriptor unchanged.
         if reason == RemovalReason::Rebuild
-            && current
+            && queries
+                .current
                 .get(entity)
                 .is_ok_and(|declaration| shape_matches(registry, entity, id, declaration))
         {
