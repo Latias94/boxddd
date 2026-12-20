@@ -367,26 +367,34 @@ fn build_box3d_from_source(config: &NativeConfig) {
         && matches!(config.target_arch.as_str(), "x86" | "x86_64");
 
     let mut wide8_path: Option<PathBuf> = None;
+    let mut applied_overlays = Vec::new();
     for path in sources {
-        let checked = |prepare| prepare_checked_source(&path, &config.out_dir, prepare);
-        let source = match path.file_name().and_then(|n| n.to_str()) {
-            Some("body.c") => checked(overlay::prepare_body_c),
-            Some("height_field.c") => checked(overlay::prepare_height_field_c),
-            Some("joint.c") => checked(overlay::prepare_joint_c),
-            Some("mesh.c") => checked(overlay::prepare_mesh_c),
-            Some("recording.c") => checked(overlay::prepare_recording_c),
-            Some("replay.c") => checked(overlay::prepare_replay_c),
-            Some("sensor.c") => checked(overlay::prepare_sensor_c),
-            Some("solver.c") => checked(overlay::prepare_solver_c),
-            Some("timer.c") => checked(overlay::prepare_timer_c),
-            Some("wide8.c") if msvc_separate_wide8 => {
-                wide8_path = Some(path);
-                continue;
-            }
-            _ => path,
+        let name = path.file_name().and_then(|n| n.to_str());
+        if name == Some("wide8.c") && msvc_separate_wide8 {
+            wide8_path = Some(path);
+            continue;
+        }
+        let source = if let Some((overlay_name, prepare)) = name
+            .and_then(|file| overlay::OVERLAYS.iter().find(|&&(entry, _)| entry == file))
+            .copied()
+        {
+            applied_overlays.push(overlay_name);
+            prepare_checked_source(&path, &config.out_dir, prepare)
+        } else {
+            path
         };
         main_build.file(source);
     }
+    let missing_overlays: Vec<_> = overlay::OVERLAYS
+        .iter()
+        .map(|&(name, _)| name)
+        .filter(|name| !applied_overlays.contains(name))
+        .collect();
+    assert!(
+        missing_overlays.is_empty(),
+        "expected Box3D overlay targets missing from {}: {missing_overlays:?}",
+        box3d_src.display()
+    );
 
     // Embed Cargo's expectations independently of CFLAGS, then compile the probe
     // alongside the engine with the same target compiler and options.

@@ -1,5 +1,21 @@
 use std::path::Path;
 
+pub type PrepareOverlay = fn(&Path, &str) -> String;
+
+/// Single source of truth for all Box3D C overlays, shared by `build.rs` and `tests/overlay.rs`.
+pub const OVERLAYS: &[(&str, PrepareOverlay)] = &[
+    ("body.c", prepare_body_c),
+    ("height_field.c", prepare_height_field_c),
+    ("joint.c", prepare_joint_c),
+    ("mesh.c", prepare_mesh_c),
+    ("recording.c", prepare_recording_c),
+    ("replay.c", prepare_replay_c),
+    ("sensor.c", prepare_sensor_c),
+    ("solver.c", prepare_solver_c),
+    ("timer.c", prepare_timer_c),
+    ("world_snapshot.c", prepare_world_snapshot_c),
+];
+
 /// Return `None` only for a recognized upstream fix. Check every edit against
 /// the original text so one edit cannot hide a missing or duplicate match.
 pub fn patch_c_source(
@@ -102,7 +118,22 @@ pub fn prepare_body_c(original: &Path, source: &str) -> String {
         .unwrap_or_else(|| source.replace("\r\n", "\n"))
 }
 
-/// Account for joint local frames and full 3D perpendicular distance in separation queries.
+/// Zero the geometry union on every shape slot before raw snapshot serialization
+/// so live heap pointers never leak into deterministic recording bytes.
+pub fn prepare_world_snapshot_c(original: &Path, source: &str) -> String {
+    let needle = r#"		// Zero the geometry union so free-slot images have deterministic bytes
+		if ( !isLive )
+		{
+			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
+		}"#;
+    let replacement = r#"		// Zero the geometry union and trailing padding for every slot; live geometry is serialized separately.
+		memset( &shape.capsule, 0, sizeof( b3Shape ) - offsetof( b3Shape, capsule ) );"#;
+    patch_c_source(original, source, &[replacement], &[(needle, replacement)])
+        .unwrap_or_else(|| source.replace("\r\n", "\n"))
+}
+
+/// Account for joint local frames, shortest-arc quaternions, swing/twist limits,
+/// and full 3D perpendicular distance in separation queries.
 pub fn prepare_joint_c(original: &Path, source: &str) -> String {
     patch_c_source(
         original,
@@ -141,13 +172,70 @@ pub fn prepare_joint_c(original: &Path, source: &str) -> String {
                 r#"	b3WorldTransform xfA = b3GetBodyTransform( world, joint->edges[0].bodyId );
 	b3WorldTransform xfB = b3GetBodyTransform( world, joint->edges[1].bodyId );
 
-	b3Quat relQ = b3InvMulQuat( xfA.q, xfB.q );"#,
+	b3Quat relQ = b3InvMulQuat( xfA.q, xfB.q );
+
+	switch ( joint->type )
+	{
+		case b3_parallelJoint:
+		{
+			// Remove hinge angle
+			relQ.v.z = 0.0f;
+			return b3GetQuatAngle( relQ );
+		}"#,
                 r#"	b3WorldTransform xfA = b3GetBodyTransform( world, joint->edges[0].bodyId );
 	b3WorldTransform xfB = b3GetBodyTransform( world, joint->edges[1].bodyId );
 
 	b3Quat qA = b3MulQuat( xfA.q, base->localFrameA.q );
 	b3Quat qB = b3MulQuat( xfB.q, base->localFrameB.q );
-	b3Quat relQ = b3InvMulQuat( qA, qB );"#,
+	b3Quat relQ = b3InvMulQuat( qA, qB );
+	if ( relQ.s < 0.0f )
+	{
+		relQ.v = b3Neg( relQ.v );
+		relQ.s = -relQ.s;
+	}
+
+	switch ( joint->type )
+	{
+		case b3_parallelJoint:
+		{
+			return b3GetSwingAngle( relQ );
+		}"#,
+            ),
+            (
+                r#"		case b3_revoluteJoint:
+		{
+			b3RevoluteJoint* revoluteJoint = &base->revoluteJoint;
+			if ( revoluteJoint->enableLimit )
+			{
+				float angle = b3GetTwistAngle( relQ );
+				if ( angle < revoluteJoint->lowerAngle )
+				{
+					return b3GetQuatAngle( relQ );
+				}
+
+				if ( revoluteJoint->upperAngle < angle )
+				{
+					return b3GetQuatAngle( relQ );
+				}
+			}
+
+			// Remove hinge angle
+			relQ.v.z = 0.0f;
+			return b3GetQuatAngle( relQ );
+		}"#,
+                r#"		case b3_revoluteJoint:
+		{
+			b3RevoluteJoint* revoluteJoint = &base->revoluteJoint;
+			float sum = b3GetSwingAngle( relQ );
+			if ( revoluteJoint->enableLimit )
+			{
+				float angle = b3GetTwistAngle( relQ );
+				sum += b3MaxFloat( 0.0f, revoluteJoint->lowerAngle - angle );
+				sum += b3MaxFloat( 0.0f, angle - revoluteJoint->upperAngle );
+			}
+
+			return sum;
+		}"#,
             ),
         ],
     )
@@ -262,7 +350,43 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 
 	// Reset the per-frame query store before this frame's records are dispatched.
 	player->frameQueryCount = 0;
-	player->frameHitCount = 0;"#,
+	player->frameHitCount = 0;
+
+	// A frame is its leading inputs (queries and between-step mutators), one Step, and the Step's
+	// trailing StateHash. Queries are recorded before the Step they belong to, so they stash here
+	// against the world state they were computed for.
+	bool stepped = false;
+	for ( ;; )
+	{
+		if ( player->rdr.cursor >= player->registryEnd || !player->rdr.ok )
+		{
+			player->atEnd = true;
+			return stepped;
+		}
+
+		// Once stepped, the StateHash is the only record still belonging to this frame. Anything else
+		// begins the next frame, so stop and let the next StepFrame consume it. Capture a keyframe at
+		// the boundary.
+		if ( stepped && player->rdr.data[player->rdr.cursor] != b3_recOpStateHash )
+		{
+			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
+			{
+				b3RecCaptureKeyframe( player );
+			}
+			return true;
+		}
+
+		int op = b3RecDispatchOne( &player->rdr );
+		if ( op < 0 )
+		{
+			player->atEnd = true;
+			return stepped;
+		}
+		if ( op == b3_recOpDestroyWorld ) // end of recording
+		{
+			player->atEnd = true;
+			return stepped;
+		}"#,
                 r#"bool b3RecPlayer_StepFrame( b3RecPlayer* player )
 {
 	bool wasAtPreStep = player->atPreStep;
@@ -274,12 +398,193 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		return false;
 	}
 
-	// Reset the per-frame query store only when starting a new frame.
+	// Reset the per-frame query store only when starting a new frame, keeping a
+	// fallback snapshot in case only trailing EOF markers remain.
+	int savedQueryCount = player->frameQueryCount;
+	int savedHitCount = player->frameHitCount;
 	if ( wasAtPreStep == false )
 	{
 		player->frameQueryCount = 0;
 		player->frameHitCount = 0;
-	}"#,
+	}
+
+	// A frame is its leading inputs (queries and between-step mutators), one Step, and the Step's
+	// trailing StateHash. Queries are recorded before the Step they belong to, so they stash here
+	// against the world state they were computed for.
+	bool stepped = false;
+	for ( ;; )
+	{
+		if ( player->rdr.cursor >= player->registryEnd || !player->rdr.ok )
+		{
+			player->atEnd = true;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return stepped;
+		}
+
+		// Once stepped, the StateHash is the only record still belonging to this frame. Anything else
+		// begins the next frame, so stop and let the next StepFrame consume it. Capture a keyframe at
+		// the boundary.
+		if ( stepped && player->rdr.data[player->rdr.cursor] != b3_recOpStateHash )
+		{
+			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
+			{
+				b3RecCaptureKeyframe( player );
+			}
+			return true;
+		}
+
+		int op = b3RecDispatchOne( &player->rdr );
+		if ( op < 0 )
+		{
+			player->atEnd = true;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return stepped;
+		}
+		if ( op == b3_recOpDestroyWorld ) // end of recording
+		{
+			player->atEnd = true;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return stepped;
+		}"#,
+            ),
+            (
+                r#"	// Reset the per-frame query store before this frame's records are dispatched.
+	if ( player->atPreStep == false )
+	{
+		player->frameQueryCount = 0;
+		player->frameHitCount = 0;
+	}
+
+	// A frame is its leading inputs (queries and between-step mutators), one Step, and the Step's
+	// trailing StateHash. Queries are recorded before the Step they belong to, so they stash here
+	// against the world state they were computed for.
+	bool stepped = false;
+	bool haveCreateBodyOp = false;
+	for ( ;; )
+	{
+		if ( player->rdr.cursor >= player->registryEnd || !player->rdr.ok )
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			return;
+		}
+
+		// Once stepped, the StateHash is the only record still belonging to this frame. Anything else
+		// begins the next frame, so stop and let the next StepFrame consume it. Capture a keyframe at
+		// the boundary.
+		uint8_t currentOpCode = player->rdr.data[player->rdr.cursor];
+		if ( stepped && currentOpCode != b3_recOpStateHash )
+		{
+			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
+			{
+				b3RecCaptureKeyframe( player );
+			}
+			return;
+		}
+
+		if ( player->atPreStep == false && haveCreateBodyOp == true && currentOpCode == b3_recOpStep )
+		{
+			player->atPreStep = true;
+			return;
+		}
+
+		int op = b3RecDispatchOne( &player->rdr );
+		if ( op < 0 )
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			return;
+		}
+		if ( op == b3_recOpDestroyWorld ) // end of recording
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			return;
+		}"#,
+                r#"	// Reset the per-frame query store before this frame's records are dispatched,
+	// preserving the previous frame if only trailing EOF markers remain.
+	bool wasAtPreStep = player->atPreStep;
+	int savedQueryCount = player->frameQueryCount;
+	int savedHitCount = player->frameHitCount;
+	if ( wasAtPreStep == false )
+	{
+		player->frameQueryCount = 0;
+		player->frameHitCount = 0;
+	}
+
+	// A frame is its leading inputs (queries and between-step mutators), one Step, and the Step's
+	// trailing StateHash. Queries are recorded before the Step they belong to, so they stash here
+	// against the world state they were computed for.
+	bool stepped = false;
+	bool haveCreateBodyOp = false;
+	for ( ;; )
+	{
+		if ( player->rdr.cursor >= player->registryEnd || !player->rdr.ok )
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return;
+		}
+
+		// Once stepped, the StateHash is the only record still belonging to this frame. Anything else
+		// begins the next frame, so stop and let the next StepFrame consume it. Capture a keyframe at
+		// the boundary.
+		uint8_t currentOpCode = player->rdr.data[player->rdr.cursor];
+		if ( stepped && currentOpCode != b3_recOpStateHash )
+		{
+			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
+			{
+				b3RecCaptureKeyframe( player );
+			}
+			return;
+		}
+
+		if ( player->atPreStep == false && haveCreateBodyOp == true && currentOpCode == b3_recOpStep )
+		{
+			player->atPreStep = true;
+			return;
+		}
+
+		int op = b3RecDispatchOne( &player->rdr );
+		if ( op < 0 )
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return;
+		}
+		if ( op == b3_recOpDestroyWorld ) // end of recording
+		{
+			player->atEnd = true;
+			player->atPreStep = false;
+			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			{
+				player->frameQueryCount = savedQueryCount;
+				player->frameHitCount = savedHitCount;
+			}
+			return;
+		}"#,
             ),
             (
                 r#"	player->atPreStep = false;
