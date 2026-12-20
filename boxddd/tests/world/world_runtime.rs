@@ -962,3 +962,176 @@ fn mass_center_shift_rejects_velocity_overflow_before_mutation() -> boxddd::Resu
     assert_eq!(world.body_mass_data(body)?, before);
     Ok(())
 }
+
+#[cfg(not(feature = "double-precision"))]
+#[test]
+fn extreme_world_coordinate_advance_clamps_instead_of_overflowing_broadphase() -> boxddd::Result<()>
+{
+    use boxddd::Pos;
+    for tasks in [false, true] {
+        let f = foundation();
+        let mut world = f.create_world(
+            f.world_def_builder()
+                .gravity(Vec3::ZERO)
+                .maximum_linear_speed(2e37)
+                .build(),
+        )?;
+        let body = world.create_body(
+            f.body_def_builder()
+                .body_type(BodyType::Kinematic)
+                .position(Pos::new(3.3e38, 0., 0.))
+                .linear_velocity([2e37, 0., 0.])
+                .linear_damping(0.)
+                .build(),
+        )?;
+        world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.))?;
+        if tasks {
+            world
+                .step_with_tasks(1.0, 1, |batch| {
+                    for task in batch {
+                        task.run();
+                    }
+                })?
+                .into_result()?;
+        } else {
+            world.step(1.0, 1)?.into_result()?;
+        }
+        assert!(world.body_transform(body)?.is_valid());
+        assert!(world.body_aabb(body)?.is_valid());
+        assert!(world.body_linear_velocity(body)?.is_valid());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn double_precision_bullet_proxy_span_overflow_is_clamped_before_tree_update() -> boxddd::Result<()>
+{
+    use boxddd::Pos;
+    let speed = 2.0_f32.powi(54);
+    for tasks in [false, true] {
+        let f = foundation();
+        let mut world = f.create_world(
+            f.world_def_builder()
+                .gravity(Vec3::ZERO)
+                .maximum_linear_speed(speed)
+                .build(),
+        )?;
+        let body = world.create_body(
+            f.body_def_builder()
+                .body_type(BodyType::Dynamic)
+                .position(Pos::new(4.0, 0.0, 0.0))
+                .linear_velocity([speed, 0., 0.])
+                .linear_damping(0.)
+                .bullet(true)
+                .build(),
+        )?;
+        let shape = world.create_sphere_shape(
+            body,
+            &f.shape_def_builder().density(1.).build(),
+            &Sphere::new(Vec3::ZERO, 1.),
+        )?;
+        if tasks {
+            world
+                .step_with_tasks(1.0, 1, |batch| {
+                    for task in batch {
+                        task.run();
+                    }
+                })?
+                .into_result()?;
+        } else {
+            world.step(1.0, 1)?.into_result()?;
+        }
+        assert!(world.body_transform(body)?.is_valid());
+        let aabb = world.shape_aabb(shape)?;
+        assert!(aabb.is_valid());
+        assert!((aabb.upper_bound.x - aabb.lower_bound.x).is_finite());
+        assert!(world.body_linear_velocity(body)?.is_valid());
+    }
+    Ok(())
+}
+
+#[test]
+fn extreme_motor_joint_spring_frequencies_remain_finite_through_relaxation() -> boxddd::Result<()> {
+    use boxddd::{MotorJointDef, Pos, Quat};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let anchor = world.create_body(f.body_def())?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .position(Pos::new(0., 1., 0.))
+            .rotation(Quat::new(Vec3::new(0., 0., 0.5_f32.sqrt()), 0.5_f32.sqrt()))
+            .build(),
+    )?;
+    world.create_sphere_shape(
+        body,
+        &f.shape_def_builder().density(1.).build(),
+        &Sphere::new(Vec3::ZERO, 1.),
+    )?;
+    let joint = world.create_joint(
+        MotorJointDef::new(anchor, body)
+            .angular_spring(1e22, 1.0, 1.0)
+            .linear_spring(1e22, 1.0, 1.0),
+    )?;
+    for _ in 0..3 {
+        world.step(1. / 60., 1)?.into_result()?;
+        assert!(world.body_linear_velocity(body)?.is_valid());
+        assert!(world.body_angular_velocity(body)?.is_valid());
+        assert!(world.body_transform(body)?.is_valid());
+    }
+    world.set_motor_joint_angular_hertz(joint, f32::MAX)?;
+    world.set_motor_joint_linear_hertz(joint, f32::MAX)?;
+    world.step(1. / 60., 1)?.into_result()?;
+    assert!(world.body_linear_velocity(body)?.is_valid());
+    assert!(world.body_angular_velocity(body)?.is_valid());
+    Ok(())
+}
+
+#[test]
+fn speed_clamp_handles_tiny_limits_and_underflowing_squared_speeds() -> boxddd::Result<()> {
+    for (initial, limit) in [
+        (Vec3::new(1e38, 0., 0.), 1e-7_f32),
+        (Vec3::new(1e38, 0., 0.), 1e-8_f32),
+        (Vec3::new(1e-24, 0., 0.), 1e-30_f32),
+    ] {
+        let (mut world, body) = free_sphere(BodyType::Kinematic, initial, Vec3::ZERO)?;
+        world.set_maximum_linear_speed(limit)?;
+        world.step(1. / 60., 1)?.into_result()?;
+        let v = world.body_linear_velocity(body)?;
+        assert!(v.is_valid(), "initial={initial:?}, limit={limit}, v={v:?}");
+        assert!(
+            (v.x - limit).abs() <= limit * 1e-5,
+            "initial={initial:?}, limit={limit}, v={v:?}"
+        );
+        assert_eq!((v.y, v.z), (0., 0.));
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_rotation_large_angle_delta_preserves_rotated_orientation() -> boxddd::Result<()> {
+    use boxddd::Quat;
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Kinematic)
+            .rotation(Quat::new(Vec3::Z, 0.))
+            .angular_velocity([1e20, 0., 0.])
+            .angular_damping(0.)
+            .allow_fast_rotation(true)
+            .build(),
+    )?;
+    world.step(1.0, 1)?.into_result()?;
+    let q = world.body_rotation(body)?;
+    assert!(q.is_valid());
+    // Integrating a huge X spin onto a half turn about Z yields a half turn about Y,
+    // never silently resetting to identity via f32 quaternion lengthSq overflow.
+    assert!(q.s.abs() < 1e-4, "unexpected reset to identity: {q:?}");
+    assert!(
+        (q.v.y.abs() - 1.0).abs() < 1e-4,
+        "unexpected orientation: {q:?}"
+    );
+    Ok(())
+}

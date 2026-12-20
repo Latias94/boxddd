@@ -848,3 +848,70 @@ fn extended_body_point_casts_preserve_hit_fractions_and_misses() -> boxddd::Resu
     }
     Ok(())
 }
+
+#[test]
+fn rotated_large_offset_height_field_bounds_enclose_f32_transformed_vertex() -> boxddd::Result<()> {
+    use boxddd::{
+        Aabb, HeightField, Pos, Quat, QueryFilter, Transform, Vec3, compute_height_field_aabb,
+    };
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let field = HeightField::from_samples(2, 2, [16_777_216.0; 4], [1.0; 3], None, false)?;
+    let q = Quat::new(Vec3::new(0.0, 0.0, 0.70710677), 0.70710677);
+    let p_vec = Vec3::new(16_777_215.0, 0.0, 0.0);
+    let standalone = compute_height_field_aabb(&field, Transform::new(p_vec, q))?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .position(Pos::from(p_vec))
+            .rotation(q)
+            .build(),
+    )?;
+    let shape = world.create_height_field_shape(body, &f.shape_def(), field)?;
+    let vertex = world.body_world_point(body, Vec3::new(0.0, 16_777_216.0, 0.0))?;
+    #[cfg(feature = "double-precision")]
+    let [vx, vy, vz] = [vertex.x, vertex.y, vertex.z];
+    #[cfg(not(feature = "double-precision"))]
+    let [vx, vy, vz] = [
+        f64::from(vertex.x),
+        f64::from(vertex.y),
+        f64::from(vertex.z),
+    ];
+
+    assert!(
+        f64::from(standalone.lower_bound.x) <= vx && vx <= f64::from(standalone.upper_bound.x),
+        "standalone={standalone:?}, vertex={vertex:?}"
+    );
+    assert!(
+        f64::from(standalone.lower_bound.y) <= vy && vy <= f64::from(standalone.upper_bound.y),
+        "standalone={standalone:?}, vertex={vertex:?}"
+    );
+    assert!(
+        f64::from(standalone.lower_bound.z) <= vz && vz <= f64::from(standalone.upper_bound.z),
+        "standalone={standalone:?}, vertex={vertex:?}"
+    );
+
+    let shape_aabb = world.shape_aabb(shape)?;
+    assert!(
+        f64::from(shape_aabb.lower_bound.x) <= vx && vx <= f64::from(shape_aabb.upper_bound.x),
+        "shape_aabb={shape_aabb:?}, vertex={vertex:?}"
+    );
+    assert!(
+        f64::from(shape_aabb.lower_bound.y) <= vy && vy <= f64::from(shape_aabb.upper_bound.y),
+        "shape_aabb={shape_aabb:?}, vertex={vertex:?}"
+    );
+    assert!(
+        f64::from(shape_aabb.lower_bound.z) <= vz && vz <= f64::from(shape_aabb.upper_bound.z),
+        "shape_aabb={shape_aabb:?}, vertex={vertex:?}"
+    );
+
+    let query = Aabb {
+        lower_bound: Vec3::new((vx - 0.01) as f32, (vy - 0.01) as f32, (vz - 0.01) as f32),
+        upper_bound: Vec3::new((vx + 0.01) as f32, (vy + 0.01) as f32, (vz + 0.01) as f32),
+    };
+    let hits = world.overlap_aabb(query, QueryFilter::default())?;
+    assert!(
+        hits.iter().any(|hit| hit.shape_id == shape),
+        "expected rotated heightfield hit around {vertex:?}, shape_aabb={shape_aabb:?}, hits={hits:?}"
+    );
+    Ok(())
+}

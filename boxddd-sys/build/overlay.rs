@@ -13,6 +13,7 @@ pub const OVERLAYS: &[(&str, PrepareOverlay)] = &[
     ("replay.c", prepare_replay_c),
     ("sensor.c", prepare_sensor_c),
     ("solver.c", prepare_solver_c),
+    ("solver.h", prepare_solver_h),
     ("timer.c", prepare_timer_c),
     ("world_snapshot.c", prepare_world_snapshot_c),
 ];
@@ -124,8 +125,101 @@ pub fn prepare_hull_c(original: &Path, source: &str) -> String {
     .unwrap()
 }
 
-/// Guard optional pre-solve callbacks in CCD and make speed clamping + gyroscopic
-/// torque overflow-safe so extreme forces or angular speeds never synthesize NaN.
+/// Compute constraint spring softness in double precision so extreme finite frequencies
+/// approach the rigid limit (biasRate = 1/h, massScale = 1, impulseScale = 0) without NaN.
+pub fn prepare_solver_h(original: &Path, source: &str) -> String {
+    patch_c_source(
+        original,
+        source,
+        &[],
+        &[
+            (
+                "#include <stdint.h>",
+                "#include <float.h>\n#include <math.h>\n#include <stdint.h>",
+            ),
+            (
+                r#"static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
+{
+	if ( hertz == 0.0f )
+	{
+		return B3_LITERAL( b3Softness ){
+			.biasRate = 0.0f,
+			.massScale = 0.0f,
+			.impulseScale = 0.0f,
+		};
+	}
+
+	float omega = 2.0f * B3_PI * hertz;
+	float a1 = 2.0f * zeta + h * omega;
+	float a2 = h * omega * a1;
+	float a3 = 1.0f / ( 1.0f + a2 );
+
+	// bias = w / (2 * z + hw)
+	// massScale = hw * (2 * z + hw) / (1 + hw * (2 * z + hw))
+	// impulseScale = 1 / (1 + hw * (2 * z + hw))
+
+	// If z == 0
+	// bias = 1/h
+	// massScale = hw^2 / (1 + hw^2)
+	// impulseScale = 1 / (1 + hw^2)
+
+	// w -> inf
+	// bias = 1/h
+	// massScale = 1
+	// impulseScale = 0
+
+	// if w = pi / 4  * inv_h
+	// massScale = (pi/4)^2 / (1 + (pi/4)^2) = pi^2 / (16 + pi^2) ~= 0.38
+	// impulseScale = 1 / (1 + (pi/4)^2) = 16 / (16 + pi^2) ~= 0.62
+
+	// In all cases:
+	// massScale + impulseScale == 1
+
+	return ( b3Softness ){
+		.biasRate = omega / a1,
+		.massScale = a2 * a3,
+		.impulseScale = a3,
+	};
+}"#,
+                r#"static inline b3Softness b3MakeSoft( float hertz, float zeta, float h )
+{
+	if ( !( hertz > 0.0f ) || !( h > 0.0f ) || !isfinite( hertz ) || !isfinite( zeta ) || !isfinite( h ) )
+	{
+		return B3_LITERAL( b3Softness ){
+			.biasRate = 0.0f,
+			.massScale = 0.0f,
+			.impulseScale = 0.0f,
+		};
+	}
+
+	double hd = (double)h;
+	double zd = zeta > 0.0f ? (double)zeta : 0.0;
+	double omega = 2.0 * (double)B3_PI * (double)hertz;
+	double hw = hd * omega;
+	double a1 = 2.0 * zd + hw;
+	double a2 = hw * a1;
+	double bias = omega / a1;
+	double a3 = 1.0 / ( 1.0 + a2 );
+	double massScale = a2 * a3;
+	if ( !isfinite( bias ) || bias > (double)FLT_MAX )
+	{
+		bias = (double)FLT_MAX;
+	}
+
+	return ( b3Softness ){
+		.biasRate = (float)bias,
+		.massScale = (float)massScale,
+		.impulseScale = (float)a3,
+	};
+}"#,
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// Guard optional pre-solve callbacks in CCD and make speed clamping, rotation integration,
+/// gyroscopic torque, and broadphase proxy commits overflow-safe across f32/f64 precision.
 pub fn prepare_solver_c(original: &Path, source: &str) -> String {
     const SAFE_CLAMP: &str = r#"#include <math.h>
 
@@ -139,28 +233,20 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 		}
 		return b3Vec3_zero;
 	}
-	float lenSq = b3Dot( v, v );
-	if ( isfinite( lenSq ) && isfinite( maxSpeed ) && lenSq <= maxSpeed * maxSpeed )
-	{
-		return v;
-	}
 	float safeLimit = isfinite( maxSpeed ) ? maxSpeed : FLT_MAX;
 	if ( b3IsValidVec3( v ) )
 	{
-		float maxAbs = b3MaxFloat( fabsf( v.x ), b3MaxFloat( fabsf( v.y ), fabsf( v.z ) ) );
-		if ( !( maxAbs > 0.0f ) )
-		{
-			return b3Vec3_zero;
-		}
-		b3Vec3 scaled = b3MulSV( 1.0f / maxAbs, v );
-		double trueLen = (double)maxAbs * (double)b3Length( scaled );
+		double vx = (double)v.x;
+		double vy = (double)v.y;
+		double vz = (double)v.z;
+		double trueLen = sqrt( vx * vx + vy * vy + vz * vz );
 		if ( trueLen <= (double)maxSpeed )
 		{
 			return v;
 		}
 		*capped = true;
-		float scale = (float)( (double)safeLimit / trueLen );
-		return b3MulSV( scale, v );
+		double scale = (double)safeLimit / trueLen;
+		return (b3Vec3){ (float)( vx * scale ), (float)( vy * scale ), (float)( vz * scale ) };
 	}
 	b3Vec3 dir = v;
 	if ( isinf( dir.x ) || isinf( dir.y ) || isinf( dir.z ) )
@@ -175,8 +261,71 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 		return b3Vec3_zero;
 	}
 	*capped = true;
-	float len = b3Length( dir );
-	return len > 0.0f ? b3MulSV( safeLimit / len, dir ) : b3Vec3_zero;
+	double invLen = 1.0 / sqrt( (double)dir.x * (double)dir.x + (double)dir.y * (double)dir.y + (double)dir.z * (double)dir.z );
+	double scale = (double)safeLimit * invLen;
+	return (b3Vec3){ (float)( (double)dir.x * scale ), (float)( (double)dir.y * scale ), (float)( (double)dir.z * scale ) };
+}
+
+static b3Quat b3IntegrateRotationSafe( b3Quat q1, b3Vec3 deltaRotation )
+{
+	double q1x = (double)q1.v.x, q1y = (double)q1.v.y, q1z = (double)q1.v.z, q1s = (double)q1.s;
+	double dx = 0.5 * (double)deltaRotation.x;
+	double dy = 0.5 * (double)deltaRotation.y;
+	double dz = 0.5 * (double)deltaRotation.z;
+	double qdx = ( dy * q1z - dz * q1y ) + q1s * dx;
+	double qdy = ( dz * q1x - dx * q1z ) + q1s * dy;
+	double qdz = ( dx * q1y - dy * q1x ) + q1s * dz;
+	double qds = -( dx * q1x + dy * q1y + dz * q1z );
+	double q2x = q1x + qdx;
+	double q2y = q1y + qdy;
+	double q2z = q1z + qdz;
+	double q2s = q1s + qds;
+	double lenSq = q2x * q2x + q2y * q2y + q2z * q2z + q2s * q2s;
+	if ( isfinite( lenSq ) && lenSq > 0.0 )
+	{
+		double invLen = 1.0 / sqrt( lenSq );
+		return (b3Quat){ { (float)( q2x * invLen ), (float)( q2y * invLen ), (float)( q2z * invLen ) }, (float)( q2s * invLen ) };
+	}
+	return q1;
+}
+
+static bool b3IsValidPosSafe( b3Pos p )
+{
+	return isfinite( p.x ) && isfinite( p.y ) && isfinite( p.z );
+}
+
+static bool b3IsValidProxyAABB( b3AABB aabb )
+{
+	if ( !b3IsValidAABB( aabb ) )
+	{
+		return false;
+	}
+	float huge = B3_HUGE;
+	float dx = aabb.upperBound.x - aabb.lowerBound.x;
+	float dy = aabb.upperBound.y - aabb.lowerBound.y;
+	float dz = aabb.upperBound.z - aabb.lowerBound.z;
+	return isfinite( dx ) && dx < huge && isfinite( dy ) && dy < huge && isfinite( dz ) && dz < huge;
+}
+
+static bool b3BodyPoseHasValidProxies( b3World* world, b3Body* body, b3WorldTransform transform, b3Pos center, float speculativeScalar )
+{
+	if ( !b3IsValidPosSafe( center ) || !b3IsValidPosSafe( transform.p ) || !b3IsValidQuat( transform.q ) )
+	{
+		return false;
+	}
+	int shapeId = body->headShapeId;
+	while ( shapeId != B3_NULL_INDEX )
+	{
+		b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+		b3AABB aabb = b3ComputeFatShapeAABB( shape, transform, speculativeScalar );
+		b3AABB fat = b3AABB_Inflate( aabb, shape->aabbMargin );
+		if ( !b3IsValidProxyAABB( aabb ) || !b3IsValidProxyAABB( fat ) )
+		{
+			return false;
+		}
+		shapeId = shape->nextShapeId;
+	}
+	return true;
 }"#;
     patch_c_source(
         original,
@@ -253,7 +402,7 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 			w = b3MulSV( ratio, w );
 			state->flags |= b3_isSpeedCapped;
 		}"#,
-                r#"		// Clamp to max linear speed without 0 * Inf = NaN
+                r#"		// Clamp to max linear speed without 0 * Inf = NaN or underflow/narrowing loss
 		{
 			bool capped = false;
 			v = b3ClampSpeedSafe( v, maxLinearSpeed, &capped );
@@ -298,11 +447,217 @@ static b3Vec3 b3ClampSpeedSafe( b3Vec3 v, float maxSpeed, bool* capped )
 			angleDelta = b3ClampSpeedSafe( angleDelta, B3_MAX_ROTATION, &rotCapped );
 			state->flags |= b3_isSpeedCapped;
 		}
-		state->deltaRotation = b3IntegrateRotation( state->deltaRotation, angleDelta );"#,
+		state->deltaRotation = b3IntegrateRotationSafe( state->deltaRotation, angleDelta );"#,
             ),
             (
                 "if ( didHit && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
                 "if ( didHit && world->preSolveFcn != NULL && ( ( shape->flags & b3_enablePreSolveEvents ) || ( fastShape->flags & b3_enablePreSolveEvents ) ) )",
+            ),
+            (
+                r#"		// xf2 is relative to the base, so translate the box back to world space, rounding outward
+		b3AABB box2 = b3OffsetAABB( b3ComputeShapeAABB( fastShape, xf2 ), base );"#,
+                r#"		// xf2 is relative to the base, so translate the box back to world space, rounding outward
+		b3AABB box2 = b3OffsetAABB( b3ComputeShapeAABB( fastShape, xf2 ), base );
+		if ( !b3IsValidProxyAABB( box2 ) || !b3IsValidProxyAABB( b3AABB_Inflate( box2, fastShape->aabbMargin ) ) )
+		{
+			box2 = b3ComputeFatShapeAABB( fastShape, fastBodySim->transform, B3_SPECULATIVE_DISTANCE );
+		}"#,
+            ),
+            (
+                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+			if ( b3AABB_Contains( *shapeFatAABB, aabb ) == false )
+			{
+				*shapeFatAABB = b3AABB_Inflate( aabb, shape->aabbMargin );
+
+				// Regular bodies mark the hierarchy as moved using atomic operations.
+				// Bullets are handled separately at a later stage.
+				if ( isBullet == false )
+				{
+					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+				}
+				else
+				{
+					fastBodySim->flags |= b3_enlargeBulletBounds;
+				}
+			}"#,
+                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+			b3AABB candidateFat = b3AABB_Inflate( aabb, shape->aabbMargin );
+			if ( b3IsValidProxyAABB( candidateFat ) && b3AABB_Contains( *shapeFatAABB, aabb ) == false )
+			{
+				*shapeFatAABB = candidateFat;
+
+				// Regular bodies mark the hierarchy as moved using atomic operations.
+				// Bullets are handled separately at a later stage.
+				if ( isBullet == false )
+				{
+					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+				}
+				else
+				{
+					fastBodySim->flags |= b3_enlargeBulletBounds;
+				}
+			}"#,
+            ),
+            (
+                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+			if ( b3AABB_Contains( *shapeFatAABB, shape->aabb ) == false )
+			{
+				*shapeFatAABB = b3AABB_Inflate( shape->aabb, shape->aabbMargin );
+
+				if ( isBullet == false )
+				{
+					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+				}
+				else
+				{
+					fastBodySim->flags |= b3_enlargeBulletBounds;
+				}
+			}"#,
+                r#"			b3AABB* shapeFatAABB = world->fatAABBs.data + shapeId;
+			b3AABB candidateFat = b3AABB_Inflate( shape->aabb, shape->aabbMargin );
+			if ( b3IsValidProxyAABB( candidateFat ) && b3AABB_Contains( *shapeFatAABB, shape->aabb ) == false )
+			{
+				*shapeFatAABB = candidateFat;
+
+				if ( isBullet == false )
+				{
+					b3BroadPhase_MarkProxyMoved( &world->broadPhase, shape->proxyKey, *shapeFatAABB );
+				}
+				else
+				{
+					fastBodySim->flags |= b3_enlargeBulletBounds;
+				}
+			}"#,
+            ),
+            (
+                r#"		b3Vec3 v = state->linearVelocity;
+		b3Vec3 w = state->angularVelocity;
+		b3Vec3 localOmega = b3InvRotateVector( sim->transform.q, w );
+		b3Vec3 localDeltaRotation = b3InvRotateVector( sim->transform.q, state->deltaRotation.v );
+
+		if ( b3IsValidVec3( v ) == false || b3IsValidVec3( w ) == false )
+		{
+			const char* name = b3FindNameWithDefault( &world->names, bodies[sim->bodyId].nameId, "NULL" );
+			b3Log( "unstable: %s", name );
+		}
+
+		B3_ASSERT( b3IsValidVec3( v ) );
+		B3_ASSERT( b3IsValidVec3( w ) );
+
+		sim->center = b3OffsetPos( sim->center, state->deltaPosition );
+		sim->transform.q = b3NormalizeQuat( b3MulQuat( state->deltaRotation, sim->transform.q ) );
+
+		// Use the velocity of the farthest point on the body to account for rotation.
+		b3Vec3 velocityArc = b3ModifiedCross( b3Abs( localOmega ), sim->maxExtent );
+		float maxVelocity = b3Length( v ) + b3Length( velocityArc );
+
+		// Sleep needs to observe position correction as well as true velocity.
+		// q = [sin(theta/2) * v, cos(theta/2)]
+		// for small angles abs(theta) ~= 2 * length(sin(theta/2) * v)
+		b3Vec3 rotationArc = b3ModifiedCross( b3Abs( localDeltaRotation ), sim->maxExtent );
+		float maxDeltaPosition = b3Length( state->deltaPosition ) + 2.0f * b3Length( rotationArc );
+
+		// Position correction is not as important for sleep as true velocity.
+		float positionSleepFactor = 0.5f;
+		float sleepVelocity = b3MaxFloat( maxVelocity, positionSleepFactor * invTimeStep * maxDeltaPosition );
+
+		// reset state deltas
+		state->deltaPosition = b3Vec3_zero;
+		state->deltaRotation = b3Quat_identity;
+
+		sim->transform.p = b3OffsetPos( sim->center, b3Neg( b3RotateVector( sim->transform.q, sim->localCenter ) ) );
+
+		// cache miss here, however I need the shape list below
+		b3Body* body = bodies + sim->bodyId;"#,
+                r#"		b3Vec3 v = state->linearVelocity;
+		b3Vec3 w = state->angularVelocity;
+		if ( !b3IsValidVec3( v ) )
+		{
+			bool capped = false;
+			v = b3ClampSpeedSafe( v, stepContext->maxLinearVelocity, &capped );
+			state->linearVelocity = v;
+			state->flags |= b3_isSpeedCapped;
+		}
+		if ( !b3IsValidVec3( w ) )
+		{
+			bool capped = false;
+			w = b3ClampSpeedSafe( w, B3_MAX_ROTATION * invTimeStep, &capped );
+			state->angularVelocity = w;
+			state->flags |= b3_isSpeedCapped;
+		}
+		b3Vec3 localOmega = b3InvRotateVector( sim->transform.q, w );
+		b3Vec3 localDeltaRotation = b3InvRotateVector( sim->transform.q, state->deltaRotation.v );
+
+		B3_ASSERT( b3IsValidVec3( v ) );
+		B3_ASSERT( b3IsValidVec3( w ) );
+
+		// cache miss here, however I need the shape list below
+		b3Body* body = bodies + sim->bodyId;
+
+		b3Pos prevCenter = sim->center;
+		b3WorldTransform prevTransform = sim->transform;
+		b3Pos nextCenter = b3OffsetPos( sim->center, state->deltaPosition );
+		b3Quat nextQ = b3NormalizeQuat( b3MulQuat( state->deltaRotation, sim->transform.q ) );
+		b3Pos nextP = b3OffsetPos( nextCenter, b3Neg( b3RotateVector( nextQ, sim->localCenter ) ) );
+		b3WorldTransform nextTransform = { nextP, nextQ };
+		bool poseClamped = false;
+		if ( b3BodyPoseHasValidProxies( world, body, nextTransform, nextCenter, speculativeScalar ) )
+		{
+			sim->center = nextCenter;
+			sim->transform = nextTransform;
+		}
+		else
+		{
+			poseClamped = true;
+			b3Pos rotP = b3OffsetPos( prevCenter, b3Neg( b3RotateVector( nextQ, sim->localCenter ) ) );
+			b3WorldTransform rotTransform = { rotP, nextQ };
+			if ( b3BodyPoseHasValidProxies( world, body, rotTransform, prevCenter, speculativeScalar ) )
+			{
+				sim->center = prevCenter;
+				sim->transform = rotTransform;
+			}
+			else
+			{
+				sim->center = prevCenter;
+				sim->transform = prevTransform;
+			}
+			v = b3Vec3_zero;
+			state->linearVelocity = b3Vec3_zero;
+			state->deltaPosition = b3Vec3_zero;
+			state->flags |= b3_isSpeedCapped;
+		}
+
+		// Use the velocity of the farthest point on the body to account for rotation.
+		b3Vec3 velocityArc = b3ModifiedCross( b3Abs( localOmega ), sim->maxExtent );
+		float maxVelocity = b3Length( v ) + b3Length( velocityArc );
+
+		// Sleep needs to observe position correction as well as true velocity.
+		// q = [sin(theta/2) * v, cos(theta/2)]
+		// for small angles abs(theta) ~= 2 * length(sin(theta/2) * v)
+		b3Vec3 rotationArc = b3ModifiedCross( b3Abs( localDeltaRotation ), sim->maxExtent );
+		float maxDeltaPosition = b3Length( state->deltaPosition ) + 2.0f * b3Length( rotationArc );
+
+		// Position correction is not as important for sleep as true velocity.
+		float positionSleepFactor = 0.5f;
+		float sleepVelocity = b3MaxFloat( maxVelocity, positionSleepFactor * invTimeStep * maxDeltaPosition );
+
+		// reset state deltas
+		state->deltaPosition = b3Vec3_zero;
+		state->deltaRotation = b3Quat_identity;"#,
+            ),
+            (
+                "if ( body->type == b3_dynamicBody && enableContinuous && maxMotion > safetyFactor * sim->minExtent )",
+                "if ( !poseClamped && body->type == b3_dynamicBody && enableContinuous && maxMotion > safetyFactor * sim->minExtent )",
+            ),
+            (
+                r#"				if ( b3AABB_Contains( treeAABB, shapeFatAABB ) == false )
+				{
+					b3DynamicTree_EnlargeProxy( dynamicTree, proxyId, shapeFatAABB );
+				}"#,
+                r#"				if ( b3IsValidProxyAABB( shapeFatAABB ) && b3AABB_Contains( treeAABB, shapeFatAABB ) == false )
+				{
+					b3DynamicTree_EnlargeProxy( dynamicTree, proxyId, shapeFatAABB );
+				}"#,
             ),
         ],
     )
@@ -568,9 +923,9 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
         r#"b3AABB b3ComputeHeightFieldAABB( const b3HeightFieldData* shape, b3Transform transform )
 {
 	b3AABB local = shape->aabb;
-	if ( transform.p.x == 0.0f && transform.p.y == 0.0f && transform.p.z == 0.0f &&
-		 transform.q.v.x == 0.0f && transform.q.v.y == 0.0f && transform.q.v.z == 0.0f &&
-		 ( transform.q.s == 1.0f || transform.q.s == -1.0f ) )
+	bool isIdentityRot = transform.q.v.x == 0.0f && transform.q.v.y == 0.0f && transform.q.v.z == 0.0f &&
+		( transform.q.s == 1.0f || transform.q.s == -1.0f );
+	if ( isIdentityRot && transform.p.x == 0.0f && transform.p.y == 0.0f && transform.p.z == 0.0f )
 	{
 		return local;
 	}
@@ -610,8 +965,37 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
 				if ( x > maxX ) maxX = x;
 				if ( y > maxY ) maxY = y;
 				if ( z > maxZ ) maxZ = z;
+				if ( !isIdentityRot )
+				{
+					b3Vec3 f32c = b3TransformPoint( transform, (b3Vec3){ (float)lx[ix], (float)ly[iy], (float)lz[iz] } );
+					if ( b3IsValidVec3( f32c ) )
+					{
+						if ( (double)f32c.x < minX ) minX = (double)f32c.x;
+						if ( (double)f32c.y < minY ) minY = (double)f32c.y;
+						if ( (double)f32c.z < minZ ) minZ = (double)f32c.z;
+						if ( (double)f32c.x > maxX ) maxX = (double)f32c.x;
+						if ( (double)f32c.y > maxY ) maxY = (double)f32c.y;
+						if ( (double)f32c.z > maxZ ) maxZ = (double)f32c.z;
+					}
+				}
 			}
 		}
+	}
+	if ( !isIdentityRot )
+	{
+		double maxLocal = fabs( lx[0] );
+		if ( fabs( lx[1] ) > maxLocal ) maxLocal = fabs( lx[1] );
+		if ( fabs( ly[0] ) > maxLocal ) maxLocal = fabs( ly[0] );
+		if ( fabs( ly[1] ) > maxLocal ) maxLocal = fabs( ly[1] );
+		if ( fabs( lz[0] ) > maxLocal ) maxLocal = fabs( lz[0] );
+		if ( fabs( lz[1] ) > maxLocal ) maxLocal = fabs( lz[1] );
+		double rotPad = 4.0 * (double)FLT_EPSILON * maxLocal;
+		minX -= rotPad;
+		minY -= rotPad;
+		minZ -= rotPad;
+		maxX += rotPad;
+		maxY += rotPad;
+		maxZ += rotPad;
 	}
 	float loX = (float)minX;
 	if ( (double)loX > minX ) loX = nextafterf( loX, -INFINITY );

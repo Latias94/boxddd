@@ -158,19 +158,41 @@ mod tests {
         );
         assert_eq!(parse_args(&["bindgen", "--help"]), Ok(CommandAction::Help));
 
-        for (argv, expected) in [
-            (&["help", "unexpected"][..], "unexpected"),
-            (&["--help", "extra"][..], "extra"),
-            (&["-h", "extra"][..], "extra"),
-            (&["bindgen", "--check", "--typo"][..], "--typo"),
-            (&["bindgen", "--help", "extra"][..], "extra"),
-            (&["bindgen", "--chek"][..], "--chek"),
-            (&["unknown"][..], "unknown"),
+        for (argv, expected_first_line) in [
+            (
+                &["help", "--unexpected-r8"][..],
+                "unknown or unexpected help argument: --unexpected-r8",
+            ),
+            (
+                &["--help", "--extra-r8"][..],
+                "unknown or unexpected help argument: --extra-r8",
+            ),
+            (
+                &["-h", "--extra-r8"][..],
+                "unknown or unexpected help argument: --extra-r8",
+            ),
+            (
+                &["bindgen", "--check", "--typo-r8"][..],
+                "unknown or unexpected bindgen argument: --typo-r8",
+            ),
+            (
+                &["bindgen", "--help", "--extra-r8"][..],
+                "unknown or unexpected bindgen argument: --extra-r8",
+            ),
+            (
+                &["bindgen", "--chek-r8"][..],
+                "unknown or unexpected bindgen argument: --chek-r8",
+            ),
+            (
+                &["unknown-cmd-r8"][..],
+                "unknown xtask command: unknown-cmd-r8",
+            ),
         ] {
             let err = parse_args(argv).unwrap_err();
-            assert!(
-                err.contains(expected),
-                "expected {expected:?} in error {err:?} for {argv:?}"
+            assert_eq!(
+                err.lines().next(),
+                Some(expected_first_line),
+                "unexpected error {err:?} for {argv:?}"
             );
         }
     }

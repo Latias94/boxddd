@@ -2,6 +2,8 @@
 use super::*;
 use bevy_ecs::prelude::{Discard, On, Or, Remove};
 use bevy_ecs::query::QueryItem;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemovalReason {
@@ -9,55 +11,91 @@ enum RemovalReason {
     Rebuild,
 }
 
+// Preserve deterministic retry order while keeping dedup and context-restore
+// lookups O(1). A discarded handle or removed declaration takes precedence
+// over a rebuild, regardless of observer order or a failed previous tick.
+#[derive(Debug)]
+struct PendingQueue<Id> {
+    order: Vec<(Entity, Id)>,
+    entries: HashMap<(Entity, Id), RemovalReason>,
+}
+
+impl<Id> Default for PendingQueue<Id> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash> PendingQueue<Id> {
+    fn push(&mut self, entity: Entity, id: Id, reason: RemovalReason) {
+        let key = (entity, id);
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if reason == RemovalReason::Forced {
+                *existing = reason;
+            }
+        } else {
+            self.entries.insert(key, reason);
+            self.order.push(key);
+        }
+    }
+
+    fn contains(&self, entity: Entity, id: Id) -> bool {
+        self.entries.contains_key(&(entity, id))
+    }
+
+    fn has_forced(&self, entity: Entity, id: Id) -> bool {
+        self.entries.get(&(entity, id)) == Some(&RemovalReason::Forced)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(Entity, Id, RemovalReason) -> bool) {
+        let entries = &mut self.entries;
+        self.order.retain(|&key| {
+            let Some(&reason) = entries.get(&key) else {
+                return false;
+            };
+            if keep(key.0, key.1, reason) {
+                true
+            } else {
+                entries.remove(&key);
+                false
+            }
+        });
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PendingRemovals {
-    bodies: Vec<(Entity, BodyId)>,
-    shapes: Vec<(Entity, ShapeId, RemovalReason)>,
-    joints: Vec<(Entity, JointId, RemovalReason)>,
+    bodies: PendingQueue<BodyId>,
+    shapes: PendingQueue<ShapeId>,
+    joints: PendingQueue<JointId>,
 }
 
 impl PendingRemovals {
     pub(crate) fn has_body(&self, entity: Entity, id: BodyId) -> bool {
-        self.bodies.contains(&(entity, id))
+        self.bodies.contains(entity, id)
     }
 
     pub(crate) fn has_forced_shape(&self, entity: Entity, id: ShapeId) -> bool {
-        self.shapes.contains(&(entity, id, RemovalReason::Forced))
+        self.shapes.has_forced(entity, id)
     }
 
     pub(crate) fn has_forced_joint(&self, entity: Entity, id: JointId) -> bool {
-        self.joints.contains(&(entity, id, RemovalReason::Forced))
+        self.joints.has_forced(entity, id)
     }
 
     fn push_body(&mut self, entity: Entity, id: BodyId) {
-        if !self.has_body(entity, id) {
-            self.bodies.push((entity, id));
-        }
+        self.bodies.push(entity, id, RemovalReason::Forced);
     }
 
     fn push_shape(&mut self, entity: Entity, id: ShapeId, reason: RemovalReason) {
-        push_unique(&mut self.shapes, entity, id, reason);
+        self.shapes.push(entity, id, reason);
     }
 
     fn push_joint(&mut self, entity: Entity, id: JointId, reason: RemovalReason) {
-        push_unique(&mut self.joints, entity, id, reason);
-    }
-}
-
-// A discarded handle or removed declaration takes precedence over a rebuild,
-// regardless of observer order or a failed attempt on a previous tick.
-fn push_unique<Id: PartialEq>(
-    queue: &mut Vec<(Entity, Id, RemovalReason)>,
-    entity: Entity,
-    id: Id,
-    reason: RemovalReason,
-) {
-    if let Some((_, _, existing)) = queue.iter_mut().find(|(e, i, _)| *e == entity && *i == id) {
-        if reason == RemovalReason::Forced {
-            *existing = reason;
-        }
-    } else {
-        queue.push((entity, id, reason));
+        self.joints.push(entity, id, reason);
     }
 }
 
@@ -303,7 +341,7 @@ pub(crate) fn cleanup_removed_bodies(
     let Some((world, registry, pending)) = context.runtime_parts_mut() else {
         return;
     };
-    pending.bodies.retain(|&(entity, id)| {
+    pending.bodies.retain(|entity, id, _| {
         if !registry.owns_body(entity, id) {
             return false;
         }
@@ -389,7 +427,7 @@ pub(crate) fn cleanup_removed_colliders(
             pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
         }
     }
-    pending.shapes.retain(|&(entity, id, reason)| {
+    pending.shapes.retain(|entity, id, reason| {
         if !registry.owns_shape(entity, id) {
             return false;
         }
@@ -461,7 +499,7 @@ pub(crate) fn cleanup_removed_joints(
             pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
         }
     }
-    pending.joints.retain(|&(entity, id, reason)| {
+    pending.joints.retain(|entity, id, reason| {
         if !registry.owns_joint(entity, id) {
             return false;
         }

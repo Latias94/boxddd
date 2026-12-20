@@ -251,7 +251,7 @@ fn generate_bindings(config: &NativeConfig) {
     }
 }
 
-fn collect_c_sources(src_dir: &Path) -> Vec<PathBuf> {
+fn collect_src_files(src_dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(src_dir)
         .unwrap_or_else(|err| {
             panic!(
@@ -261,27 +261,36 @@ fn collect_c_sources(src_dir: &Path) -> Vec<PathBuf> {
         })
         .filter_map(|entry| {
             let path = entry.ok()?.path();
-            (path.extension().and_then(|e| e.to_str()) == Some("c")).then_some(path)
+            let ext = path.extension().and_then(|e| e.to_str())?;
+            matches!(ext, "c" | "h" | "inl").then_some(path)
         })
         .collect();
     files.sort();
     assert!(
-        !files.is_empty(),
+        files
+            .iter()
+            .any(|p| p.extension().and_then(|e| e.to_str()) == Some("c")),
         "no Box3D C sources found in {}; run `git submodule update --init --recursive`",
         src_dir.display()
     );
     files
 }
 
-fn prepare_checked_source(
+fn stage_source_file(
     original: &Path,
-    out_dir: &Path,
-    prepare: fn(&Path, &str) -> String,
+    staged_dir: &Path,
+    prepare: Option<overlay::PrepareOverlay>,
 ) -> PathBuf {
-    let source = fs::read_to_string(original)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
-    let output = out_dir.join(original.file_name().unwrap());
-    write_if_changed(&output, prepare(original, &source).as_bytes());
+    let output = staged_dir.join(original.file_name().unwrap());
+    if let Some(prepare) = prepare {
+        let source = fs::read_to_string(original)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
+        write_if_changed(&output, prepare(original, &source).as_bytes());
+    } else {
+        let bytes = fs::read(original)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", original.display()));
+        write_if_changed(&output, &bytes);
+    }
     output
 }
 
@@ -355,10 +364,11 @@ fn build_box3d_from_source(config: &NativeConfig) {
     let box3d_root = config.box3d_root();
     let box3d_include = box3d_root.join("include");
     let box3d_src = box3d_root.join("src");
-    let sources = collect_c_sources(&box3d_src);
+    let staged_src = config.out_dir.join("box3d_src");
+    let src_files = collect_src_files(&box3d_src);
 
     let mut main_build = cc::Build::new();
-    configure_common_cc(&mut main_build, config, &box3d_include, &box3d_src);
+    configure_common_cc(&mut main_build, config, &box3d_include, &staged_src);
 
     let compiler = main_build.get_compiler();
     let msvc_separate_wide8 = compiler.is_like_msvc()
@@ -368,22 +378,24 @@ fn build_box3d_from_source(config: &NativeConfig) {
 
     let mut wide8_path: Option<PathBuf> = None;
     let mut applied_overlays = Vec::new();
-    for path in sources {
+    for path in src_files {
         let name = path.file_name().and_then(|n| n.to_str());
-        if name == Some("wide8.c") && msvc_separate_wide8 {
-            wide8_path = Some(path);
+        let is_c = path.extension().and_then(|e| e.to_str()) == Some("c");
+        let overlay = name
+            .and_then(|file| overlay::OVERLAYS.iter().find(|&&(entry, _)| entry == file))
+            .copied();
+        if let Some((overlay_name, _)) = overlay {
+            applied_overlays.push(overlay_name);
+        }
+        let staged = stage_source_file(&path, &staged_src, overlay.map(|(_, prepare)| prepare));
+        if !is_c {
             continue;
         }
-        let source = if let Some((overlay_name, prepare)) = name
-            .and_then(|file| overlay::OVERLAYS.iter().find(|&&(entry, _)| entry == file))
-            .copied()
-        {
-            applied_overlays.push(overlay_name);
-            prepare_checked_source(&path, &config.out_dir, prepare)
-        } else {
-            path
-        };
-        main_build.file(source);
+        if name == Some("wide8.c") && msvc_separate_wide8 {
+            wide8_path = Some(staged);
+            continue;
+        }
+        main_build.file(staged);
     }
     let missing_overlays: Vec<_> = overlay::OVERLAYS
         .iter()
@@ -414,10 +426,10 @@ fn build_box3d_from_source(config: &NativeConfig) {
         ),
     );
     write_if_changed(
-        &config.out_dir.join("boxddd_private_layouts.h"),
+        &staged_src.join("boxddd_private_layouts.h"),
         layouts.as_bytes(),
     );
-    let probe = config.out_dir.join("boxddd_abi_probe.c");
+    let probe = staged_src.join("boxddd_abi_probe.c");
     let source = format!(
         "#define BOXDDD_EXPECT_DOUBLE {}\n\
          #define BOXDDD_EXPECT_VALIDATION {}\n\
@@ -433,7 +445,7 @@ fn build_box3d_from_source(config: &NativeConfig) {
 
     if let Some(wide8) = wide8_path {
         let mut avx2_build = cc::Build::new();
-        configure_common_cc(&mut avx2_build, config, &box3d_include, &box3d_src);
+        configure_common_cc(&mut avx2_build, config, &box3d_include, &staged_src);
         avx2_build.flag("/arch:AVX2");
         avx2_build.file(wide8);
         avx2_build.compile("box3d_wide8");
