@@ -1,6 +1,6 @@
 use crate::core::validation;
 use crate::error::Result;
-use crate::types::{MotionLocks, Pos, Quat, Vec3};
+use crate::types::{Pos, Quat, Vec3};
 use boxddd_sys::ffi;
 use std::ffi::CString;
 
@@ -62,8 +62,6 @@ pub struct BodyDef {
     pub sleep_threshold: f32,
     /// Optional UTF-8 debug name copied by Box3D during creation.
     pub name: Option<String>,
-    /// Per-axis linear and angular motion locks.
-    pub motion_locks: MotionLocks,
     /// Whether the body may sleep.
     pub enable_sleep: bool,
     /// Whether the body starts awake.
@@ -72,6 +70,8 @@ pub struct BodyDef {
     pub enabled: bool,
     /// Whether to use continuous collision handling for this body.
     pub bullet: bool,
+    pub fixed_rotation: bool,
+    pub safety_factor: f32,
     /// Whether rotational speed limits may be bypassed.
     pub allow_fast_rotation: bool,
     /// Whether Box3D may recycle contact storage for this body.
@@ -91,11 +91,12 @@ impl BodyDef {
             gravity_scale: 1.0,
             sleep_threshold: 0.05 * length_units,
             name: None,
-            motion_locks: MotionLocks::default(),
             enable_sleep: true,
             awake: true,
             enabled: true,
             bullet: false,
+            fixed_rotation: false,
+            safety_factor: 0.5,
             allow_fast_rotation: false,
             enable_contact_recycling: true,
         }
@@ -103,6 +104,14 @@ impl BodyDef {
 
     /// Checks that all vectors, rotations, and scalar tuning values are finite and valid.
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        if let Some(name) = self.name.as_deref() {
+            validation::c_string_value("body.name", name)?;
+        }
+        Ok(())
+    }
+    fn validate_fields(&self) -> Result<()> {
+        validation::nonnegative("body.safety_factor", self.safety_factor)?;
         validation::position("body.position", self.position)?;
         validation::quaternion("body.rotation", self.rotation)?;
         validation::vec3("body.linear_velocity", self.linear_velocity)?;
@@ -111,14 +120,11 @@ impl BodyDef {
         validation::nonnegative("body.angular_damping", self.angular_damping)?;
         validation::finite("body.gravity_scale", self.gravity_scale)?;
         validation::nonnegative("body.sleep_threshold", self.sleep_threshold)?;
-        if let Some(name) = self.name.as_deref() {
-            validation::c_string_value("body.name", name)?;
-        }
         Ok(())
     }
 
     pub(crate) fn prepare(&self) -> Result<PreparedBodyDef<'_>> {
-        self.validate()?;
+        self.validate_fields()?;
         let name = validation::optional_c_string("body.name", self.name.as_deref())?;
         Ok(PreparedBodyDef { def: self, name })
     }
@@ -150,10 +156,11 @@ impl PreparedBodyDef<'_> {
             .as_ref()
             .map_or(std::ptr::null(), |name| name.as_ptr());
         raw.userData = std::ptr::null_mut();
-        raw.motionLocks = self.def.motion_locks.into_raw();
         raw.enableSleep = self.def.enable_sleep;
         raw.isAwake = self.def.awake;
         raw.isEnabled = self.def.enabled;
+        raw.safetyFactor = self.def.safety_factor;
+        raw.fixedRotation = self.def.fixed_rotation;
         raw.isBullet = self.def.bullet;
         raw.allowFastRotation = self.def.allow_fast_rotation;
         raw.enableContactRecycling = self.def.enable_contact_recycling;
@@ -225,8 +232,13 @@ impl BodyDefBuilder {
         self
     }
 
-    /// Enables or disables continuous collision handling for fast-moving bodies.
+    /// Locks all rotation by zeroing inverse inertia.
     #[inline]
+    pub fn fixed_rotation(mut self, fixed: bool) -> Self {
+        self.def.fixed_rotation = fixed;
+        self
+    }
+    /// Enables continuous collision handling for fast-moving bodies.
     pub fn bullet(mut self, is_bullet: bool) -> Self {
         self.def.bullet = is_bullet;
         self
@@ -253,12 +265,6 @@ impl BodyDefBuilder {
     /// Sets the speed threshold below which the body may sleep.
     pub fn sleep_threshold(mut self, threshold: f32) -> Self {
         self.def.sleep_threshold = threshold;
-        self
-    }
-
-    /// Sets per-axis motion locks.
-    pub fn motion_locks(mut self, locks: MotionLocks) -> Self {
-        self.def.motion_locks = locks;
         self
     }
 
@@ -292,10 +298,9 @@ impl BodyDefBuilder {
         self
     }
 
-    /// Validates and finishes the body definition.
+    /// Returns a mutable body definition. Validation runs when it is used.
     #[inline]
-    pub fn build(self) -> Result<BodyDef> {
-        self.def.validate()?;
-        Ok(self.def)
+    pub fn build(self) -> BodyDef {
+        self.def
     }
 }

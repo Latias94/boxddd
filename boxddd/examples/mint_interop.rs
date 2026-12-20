@@ -9,7 +9,7 @@ fn main() -> boxddd::Result<()> {
         z: 0.0,
     };
     let mut world =
-        foundation.create_world(foundation.world_def_builder().gravity(gravity).build()?)?;
+        foundation.create_world(foundation.world_def_builder().gravity(gravity).build())?;
 
     let position = Point3 {
         x: 0.0,
@@ -21,15 +21,15 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position(position)
-            .build()?,
+            .build(),
     )?;
     world.create_sphere_shape(
         body,
-        &foundation.shape_def_builder().density(1.0).build()?,
+        &foundation.shape_def_builder().density(1.0).build(),
         &Sphere::new([0.0, 0.0, 0.0], 0.25),
     )?;
 
-    world.step(1.0 / 60.0, 4)?;
+    world.step(1.0 / 60.0, 4)?.into_result()?;
 
     let body_position: Point3<boxddd::types::PosScalar> = world.body_position(body)?.into();
     let rotation: Quaternion<f32> = world.body_rotation(body)?.into();

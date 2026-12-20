@@ -95,8 +95,8 @@ pub(crate) fn c_string_value(context: &'static str, value: &str) -> Result<()> {
 }
 
 pub(crate) fn c_string(context: &'static str, value: &str) -> Result<CString> {
-    c_string_value(context, value)?;
-    Ok(CString::new(value).expect("validated string contains an interior NUL"))
+    count_i32(context, value.len())?;
+    CString::new(value).map_err(|_| invalid(context, InvalidValueReason::InteriorNul))
 }
 
 pub(crate) fn optional_c_string(
@@ -108,4 +108,14 @@ pub(crate) fn optional_c_string(
 
 pub(crate) fn count_i32(context: &'static str, value: usize) -> Result<i32> {
     i32::try_from(value).map_err(|_| invalid(context, InvalidValueReason::OutOfRange))
+}
+
+pub(crate) fn unit_vector(context: &'static str, value: Vec3) -> Result<()> {
+    vec3(context, value)?;
+    if (value.x * value.x + value.y * value.y + value.z * value.z - 1.0).abs() < 10.0 * f32::EPSILON
+    {
+        Ok(())
+    } else {
+        Err(invalid(context, InvalidValueReason::Malformed))
+    }
 }

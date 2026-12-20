@@ -1,5 +1,4 @@
 use crate::core::callback_state;
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use crate::core::callback_state::LocalCallbackState;
 use crate::core::foundation::{Foundation, OrdinaryLease};
 use crate::core::validation;
@@ -9,7 +8,6 @@ use boxddd_sys::ffi;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::ffi::CString;
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -66,7 +64,7 @@ fn create_native_owner<T>(create: impl FnOnce() -> *mut T) -> Result<(NonNull<T>
 /// Height-field material marker that makes a cell behave as a hole.
 pub const HEIGHT_FIELD_HOLE: u8 = ffi::B3_HEIGHT_FIELD_HOLE as u8;
 /// Maximum number of material slots a compound mesh child can reference.
-pub const MAX_COMPOUND_MESH_MATERIALS: usize = ffi::B3_MAX_COMPOUND_MESH_MATERIALS as usize;
+pub const MAX_COMPOUND_MESH_MATERIALS: usize = u8::MAX as usize + 1;
 
 #[repr(C)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -212,9 +210,13 @@ impl ShapeDef {
 
     /// Validates numeric fields and nested material data.
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
         if let Some(name) = self.name.as_deref() {
             validation::c_string_value("shape.name", name)?;
         }
+        Ok(())
+    }
+    fn validate_fields(&self) -> Result<()> {
         validation::count_i32("shape.materials", self.materials.len())?;
         self.base_material.validate()?;
         for material in &self.materials {
@@ -228,7 +230,7 @@ impl ShapeDef {
         &self,
         material_usage: ShapeMaterialUsage,
     ) -> Result<PreparedShapeDef<'_>> {
-        self.validate()?;
+        self.validate_fields()?;
         let name = validation::optional_c_string("shape.name", self.name.as_deref())?;
         let materials = match material_usage {
             ShapeMaterialUsage::BaseOnly => Vec::new(),
@@ -510,10 +512,9 @@ impl ShapeDefBuilder {
     }
 
     #[inline]
-    /// Validates and finishes the shape definition.
-    pub fn build(self) -> Result<ShapeDef> {
-        self.def.validate()?;
-        Ok(self.def)
+    /// Returns a mutable shape definition. Validation runs when it is used.
+    pub fn build(self) -> ShapeDef {
+        self.def
     }
 }
 
@@ -787,7 +788,6 @@ fn raw_aabb_eq(a: &ffi::b3AABB, b: &ffi::b3AABB) -> bool {
     raw_vec3_eq(a.lowerBound, b.lowerBound) && raw_vec3_eq(a.upperBound, b.upperBound)
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 fn clamp_height_field_query_bounds(a: Aabb, b: ffi::b3AABB) -> Result<Option<Aabb>> {
     let b = Aabb::from_raw(b).validate()?;
     if a.upper_bound.x < b.lower_bound.x
@@ -1089,6 +1089,8 @@ pub struct MeshDataOptions {
     pub weld_tolerance: f32,
     /// Whether mesh cooking should merge nearby vertices.
     pub weld_vertices: bool,
+    /// Whether input triangles use clockwise winding.
+    pub clockwise_winding: bool,
     /// Whether the cooked mesh BVH should use median splitting.
     pub use_median_split: bool,
     /// Whether Box3D should identify internal and boundary edges.
@@ -1102,6 +1104,7 @@ impl MeshDataOptions {
         Self {
             weld_tolerance: 0.0,
             weld_vertices: false,
+            clockwise_winding: false,
             use_median_split: false,
             identify_edges: true,
         }
@@ -1111,6 +1114,12 @@ impl MeshDataOptions {
     /// Sets the vertex welding tolerance.
     pub const fn weld_tolerance(mut self, weld_tolerance: f32) -> Self {
         self.weld_tolerance = weld_tolerance;
+        self
+    }
+
+    /// Selects clockwise winding for input triangles.
+    pub const fn clockwise_winding(mut self, enabled: bool) -> Self {
+        self.clockwise_winding = enabled;
         self
     }
 
@@ -1178,6 +1187,12 @@ impl MeshDataBuilder {
     /// Sets the vertex welding tolerance.
     pub fn weld_tolerance(mut self, weld_tolerance: f32) -> Self {
         self.options.weld_tolerance = weld_tolerance;
+        self
+    }
+
+    /// Selects clockwise winding for input triangles.
+    pub fn clockwise_winding(mut self, enabled: bool) -> Self {
+        self.options.clockwise_winding = enabled;
         self
     }
 
@@ -1306,8 +1321,7 @@ impl MeshData {
             ));
         }
 
-        for triangle in indices.chunks_exact(3) {
-            let [a, b, c]: [i32; 3] = triangle.try_into().expect("chunk size is fixed");
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
             if a < 0
                 || b < 0
                 || c < 0
@@ -1338,6 +1352,8 @@ impl MeshData {
         let mut indices = indices.to_vec();
         let mut materials = material_indices.map(<[u8]>::to_vec);
         let def = ffi::b3MeshDef {
+            stride: 0,
+            clockWiseWinding: options.clockwise_winding,
             vertices: vertices.as_mut_ptr(),
             indices: indices.as_mut_ptr(),
             materialIndices: materials
@@ -1547,10 +1563,11 @@ impl MeshData {
         out: &mut Vec<MeshTriangleHit>,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        out.clear();
-        self.visit_triangles(bounds, scale, |hit| {
-            out.push(hit);
-            true
+        crate::core::ffi_vec::replace_by_appending(out, |out| {
+            self.visit_triangles(bounds, scale, |hit| {
+                out.push(hit);
+                true
+            })
         })
     }
 
@@ -1562,12 +1579,6 @@ impl MeshData {
         F: FnMut(MeshTriangleHit) -> bool,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (bounds, scale, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let bounds = bounds.validate()?;
             let scale = validate_mesh_scale(scale.into())?;
@@ -1840,8 +1851,9 @@ impl HeightField {
     /// Writes height-field triangles whose bounds overlap an AABB into `out`.
     pub fn query_triangles_into(&self, bounds: Aabb, out: &mut Vec<MeshTriangleHit>) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        out.clear();
-        self.visit_triangles(bounds, |hit| out.push(hit))
+        crate::core::ffi_vec::replace_by_appending(out, |out| {
+            self.visit_triangles(bounds, |hit| out.push(hit))
+        })
     }
 
     /// Visits height-field triangles whose bounds overlap an AABB.
@@ -1850,12 +1862,6 @@ impl HeightField {
         F: FnMut(MeshTriangleHit),
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (bounds, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let Some(bounds) = clamp_height_field_query_bounds(bounds.validate()?, unsafe {
                 self.inner().raw.as_ref().aabb
@@ -1916,13 +1922,11 @@ impl Drop for HeightField {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 struct MeshTriangleQueryContext<F> {
     visitor: F,
     state: LocalCallbackState,
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 unsafe extern "C" fn mesh_triangle_query_trampoline<F>(
     a: ffi::b3Vec3,
     b: ffi::b3Vec3,
@@ -1945,13 +1949,11 @@ where
     })
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 struct HeightFieldTriangleQueryContext<F> {
     visitor: F,
     state: LocalCallbackState,
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 unsafe extern "C" fn height_field_triangle_query_trampoline<F>(
     a: ffi::b3Vec3,
     b: ffi::b3Vec3,
@@ -1999,7 +2001,7 @@ impl<'a> ShapeHull<'a> {
 
     #[inline]
     /// Returns Box3D's stable hash for the hull data.
-    pub const fn hash(&self) -> u32 {
+    pub const fn hash(&self) -> u64 {
         self.raw.hash
     }
 
@@ -2086,7 +2088,7 @@ impl<'a> ShapeMesh<'a> {
 
     #[inline]
     /// Returns Box3D's stable hash for the mesh data.
-    pub const fn hash(&self) -> u32 {
+    pub const fn hash(&self) -> u64 {
         self.data.hash
     }
 
@@ -2157,7 +2159,7 @@ impl<'a> ShapeHeightField<'a> {
 
     #[inline]
     /// Returns Box3D's stable hash for the height-field data.
-    pub const fn hash(&self) -> u32 {
+    pub const fn hash(&self) -> u64 {
         self.raw.hash
     }
 
@@ -2200,7 +2202,7 @@ impl<'a> ShapeHeightField<'a> {
     #[inline]
     /// Returns whether cells use clockwise triangle winding.
     pub const fn clockwise(&self) -> bool {
-        self.raw.clockwise
+        self.raw.clockwise != 0
     }
 }
 
@@ -2230,32 +2232,33 @@ impl CompoundInner {
     }
 }
 
-#[derive(Debug)]
-/// Serialized bytes for a `Compound`.
-///
-/// The byte buffer is still owned by Box3D and can be converted back into an
-/// owned `Compound`.
-pub struct CompoundBytes {
-    inner: Option<CompoundBytesInner>,
-}
-
-#[derive(Debug)]
-struct CompoundBytesInner {
-    raw: NonNull<u8>,
-    byte_count: i32,
-    _foundation_lease: OrdinaryLease,
-    _not_send_sync: PhantomData<Rc<()>>,
-}
-
-impl CompoundBytesInner {
-    fn destroy(self) {
-        let owner = callback_state::RetainOnUnwind::new(self);
-        unsafe { ffi::b3DestroyCompound(owner.raw.as_ptr().cast()) };
-        owner.finish();
-    }
-}
-
 impl Compound {
+    /// Checks Box3D's compound version, size and tree bounds. This shallow
+    /// format check does not authorize dereferencing arbitrary child offsets.
+    pub fn validate_bytes(bytes: &[u8]) -> Result<bool> {
+        let _call = Foundation::enter_transient_call()?;
+        let len = validation::count_i32("compound.bytes", bytes.len())?;
+        // The native validator casts its input to a b3CompoundData pointer.
+        let mut aligned;
+        let ptr = if bytes.as_ptr().cast::<ffi::b3CompoundData>().is_aligned() {
+            bytes.as_ptr()
+        } else {
+            aligned = Vec::<std::mem::MaybeUninit<ffi::b3CompoundData>>::new();
+            aligned
+                .try_reserve_exact(bytes.len().div_ceil(size_of::<ffi::b3CompoundData>()))
+                .map_err(|_| Error::AllocationFailed)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    aligned.as_mut_ptr().cast(),
+                    bytes.len(),
+                )
+            };
+            aligned.as_ptr().cast()
+        };
+        Ok(!unsafe { ffi::b3ValidateCompound(ptr, len) }.is_null())
+    }
+
     #[inline]
     /// Starts a compound builder.
     pub fn builder<'a>() -> CompoundBuilder<'a> {
@@ -2425,10 +2428,11 @@ impl Compound {
         out: &mut Vec<CompoundQueryHit<'a>>,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        out.clear();
-        self.visit_query_aabb(aabb, |hit| {
-            out.push(hit);
-            true
+        crate::core::ffi_vec::replace_by_appending(out, |out| {
+            self.visit_query_aabb(aabb, |hit| {
+                out.push(hit);
+                true
+            })
         })
     }
 
@@ -2440,12 +2444,6 @@ impl Compound {
         F: FnMut(CompoundQueryHit<'a>) -> bool,
     {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (aabb, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let aabb = aabb.validate()?;
             let owner_call_frame = callback_state::OwnerCallFrame::enter();
@@ -2472,33 +2470,6 @@ impl Compound {
         }
     }
 
-    /// Converts this compound into Box3D-owned serialized bytes.
-    pub fn into_bytes(mut self) -> Result<CompoundBytes> {
-        callback_state::check_not_in_callback()?;
-        let byte_count = self.byte_count();
-        if byte_count < 0 {
-            return Err(Error::NativeFailure);
-        }
-        let raw = {
-            let _call = self.inner()._foundation_lease.enter_call()?;
-            unsafe { ffi::b3ConvertCompoundToBytes(self.inner().raw.as_ptr()) }
-        };
-        let raw = NonNull::new(raw).ok_or(Error::NativeFailure)?;
-        let CompoundInner {
-            raw: _transferred_raw,
-            _foundation_lease,
-            _not_send_sync,
-        } = self.take_inner();
-        Ok(CompoundBytes {
-            inner: Some(CompoundBytesInner {
-                raw,
-                byte_count,
-                _foundation_lease,
-                _not_send_sync,
-            }),
-        })
-    }
-
     #[inline]
     pub(crate) fn as_ptr(&self) -> *const ffi::b3CompoundData {
         self.inner().raw.as_ptr()
@@ -2519,80 +2490,12 @@ impl Compound {
             .as_ref()
             .expect("live compound always owns its complete inner")
     }
-
-    fn take_inner(&mut self) -> CompoundInner {
-        self.inner
-            .take()
-            .expect("live compound always owns its complete inner")
-    }
 }
 
 impl Drop for Compound {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
             cleanup_local_owner(inner, CompoundInner::destroy);
-        }
-    }
-}
-
-impl CompoundBytes {
-    #[inline]
-    /// Returns the number of serialized bytes.
-    pub const fn byte_count(&self) -> i32 {
-        match &self.inner {
-            Some(inner) => inner.byte_count,
-            None => panic!("live compound bytes always own their complete inner"),
-        }
-    }
-
-    #[inline]
-    /// Borrows the serialized byte buffer.
-    pub fn as_slice(&self) -> &[u8] {
-        let inner = self.inner();
-        unsafe { slice::from_raw_parts(inner.raw.as_ptr(), inner.byte_count as usize) }
-    }
-
-    /// Converts the serialized bytes back into an owned compound.
-    pub fn into_compound(mut self) -> Result<Compound> {
-        callback_state::check_not_in_callback()?;
-        let raw = {
-            let _call = self.inner()._foundation_lease.enter_call()?;
-            let inner = self.inner();
-            unsafe { ffi::b3ConvertBytesToCompound(inner.raw.as_ptr(), inner.byte_count) }
-        };
-        let raw = NonNull::new(raw).ok_or(Error::NativeFailure)?;
-        let CompoundBytesInner {
-            raw: _transferred_raw,
-            byte_count: _transferred_byte_count,
-            _foundation_lease,
-            _not_send_sync,
-        } = self.take_inner();
-        Ok(Compound {
-            inner: Some(CompoundInner {
-                raw,
-                _foundation_lease,
-                _not_send_sync,
-            }),
-        })
-    }
-
-    fn inner(&self) -> &CompoundBytesInner {
-        self.inner
-            .as_ref()
-            .expect("live compound bytes always own their complete inner")
-    }
-
-    fn take_inner(&mut self) -> CompoundBytesInner {
-        self.inner
-            .take()
-            .expect("live compound bytes always own their complete inner")
-    }
-}
-
-impl Drop for CompoundBytes {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            cleanup_local_owner(inner, CompoundBytesInner::destroy);
         }
     }
 }
@@ -2922,7 +2825,7 @@ impl CompoundCapsule {
     const fn from_raw(raw: ffi::b3CompoundCapsule) -> Self {
         Self {
             capsule: Capsule::from_raw(raw.capsule),
-            material_index: raw.materialIndex,
+            material_index: raw.materialIndex as i32,
         }
     }
 }
@@ -2944,7 +2847,7 @@ impl<'a> CompoundHull<'a> {
             .map(|hull| Self {
                 hull: ShapeHull::from_raw(hull),
                 transform: Transform::from_raw(raw.transform),
-                material_index: raw.materialIndex,
+                material_index: raw.materialIndex as i32,
             })
             .ok_or(Error::NativeFailure)
     }
@@ -2958,11 +2861,16 @@ pub struct CompoundMesh<'a> {
     /// Child transform in compound-local space.
     pub transform: Transform,
     /// Material indices used by the mesh child's material slots.
-    pub material_indices: [i32; MAX_COMPOUND_MESH_MATERIALS],
+    pub material_indices: &'a [u16],
 }
 
 impl<'a> CompoundMesh<'a> {
     fn from_raw(raw: ffi::b3CompoundMesh) -> Result<Self> {
+        if raw.materialIndices.is_null()
+            || !(1..=MAX_COMPOUND_MESH_MATERIALS as i32).contains(&raw.materialCount)
+        {
+            return Err(Error::NativeFailure);
+        }
         ShapeMesh::from_raw(ffi::b3Mesh {
             data: raw.meshData,
             scale: raw.scale,
@@ -2970,7 +2878,9 @@ impl<'a> CompoundMesh<'a> {
         .map(|mesh| Self {
             mesh,
             transform: Transform::from_raw(raw.transform),
-            material_indices: raw.materialIndices,
+            material_indices: unsafe {
+                slice::from_raw_parts(raw.materialIndices, raw.materialCount as usize)
+            },
         })
         .ok_or(Error::NativeFailure)
     }
@@ -2990,7 +2900,7 @@ impl CompoundSphere {
     const fn from_raw(raw: ffi::b3CompoundSphere) -> Self {
         Self {
             sphere: Sphere::from_raw(raw.sphere),
-            material_index: raw.materialIndex,
+            material_index: raw.materialIndex as i32,
         }
     }
 }
@@ -3006,11 +2916,16 @@ pub struct CompoundChild<'a> {
     /// Child transform in compound-local space.
     pub transform: Transform,
     /// Material indices used by the child.
-    pub material_indices: [i32; MAX_COMPOUND_MESH_MATERIALS],
+    pub material_indices: &'a [u16],
 }
 
 impl<'a> CompoundChild<'a> {
     fn from_raw(raw: ffi::b3ChildShape) -> Result<Self> {
+        if raw.materialIndices.is_null()
+            || !(1..=MAX_COMPOUND_MESH_MATERIALS as i32).contains(&raw.materialCount)
+        {
+            return Err(Error::NativeFailure);
+        }
         let shape = match ShapeType::from_raw(raw.type_) {
             Some(ShapeType::Capsule) => CompoundChildShape::Capsule(Capsule::from_raw(unsafe {
                 raw.__bindgen_anon_1.capsule
@@ -3034,7 +2949,9 @@ impl<'a> CompoundChild<'a> {
         Ok(Self {
             shape,
             transform: Transform::from_raw(raw.transform),
-            material_indices: raw.materialIndices,
+            material_indices: unsafe {
+                slice::from_raw_parts(raw.materialIndices, raw.materialCount as usize)
+            },
         })
     }
 
@@ -3047,7 +2964,7 @@ impl<'a> CompoundChild<'a> {
     #[inline]
     /// Returns the first material index for the child.
     pub const fn primary_material_index(&self) -> i32 {
-        self.material_indices[0]
+        self.material_indices[0] as i32
     }
 }
 
@@ -3063,14 +2980,12 @@ pub struct CompoundQueryHit<'a> {
     pub child: CompoundChild<'a>,
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 struct CompoundQueryContext<'a, F> {
     visitor: F,
     state: LocalCallbackState,
     _lifetime: PhantomData<&'a Compound>,
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 unsafe extern "C" fn compound_query_trampoline<'a, F>(
     compound: *const ffi::b3CompoundData,
     child_index: i32,

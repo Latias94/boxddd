@@ -51,6 +51,22 @@ where
     Ok(())
 }
 
+/// Stage after the old contents. No temporary vector or per-call allocation
+/// once the caller has capacity for both the old and the next result.
+pub(crate) fn replace_by_appending<T, R>(
+    out: &mut Vec<T>,
+    append: impl FnOnce(&mut Vec<T>) -> Result<R>,
+) -> Result<R> {
+    let old = out.len();
+    let result = append(out);
+    if result.is_ok() {
+        out.drain(..old);
+    } else {
+        out.truncate(old);
+    }
+    result
+}
+
 pub(crate) fn map_into_transactional<T, U, I>(
     out: &mut Vec<U>,
     input: I,
@@ -61,16 +77,14 @@ where
     I::IntoIter: ExactSizeIterator,
 {
     let input = input.into_iter();
-    let mut mapped = Vec::new();
-    mapped
-        .try_reserve(input.len())
-        .map_err(|_| Error::AllocationFailed)?;
-    for value in input {
-        mapped.push(map(value)?);
-    }
-    out.clear();
-    out.extend(mapped);
-    Ok(())
+    replace_by_appending(out, |out| {
+        out.try_reserve(input.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        for value in input {
+            out.push(map(value)?);
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn replace_from_scratch_transactional<T>(
@@ -100,20 +114,11 @@ pub(crate) unsafe fn fill_from_ffi<T>(
         return;
     }
     if out.capacity() < capacity {
-        out.reserve(capacity - out.capacity());
+        out.reserve(capacity);
     }
     let cap = i32::try_from(capacity).expect("ffi capacity exceeds i32::MAX");
     let wrote = fill(out.as_mut_ptr(), cap).max(0) as usize;
     unsafe { out.set_len(wrote.min(capacity)) };
-}
-
-pub(crate) unsafe fn read_from_ffi<T>(
-    capacity: usize,
-    fill: impl FnOnce(*mut T, i32) -> i32,
-) -> Vec<T> {
-    let mut out = Vec::new();
-    unsafe { fill_from_ffi(&mut out, capacity, fill) };
-    out
 }
 
 #[cfg(test)]

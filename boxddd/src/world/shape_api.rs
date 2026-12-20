@@ -3,16 +3,51 @@ use crate::error::InvalidValueReason;
 use crate::query::ShapeRayHit;
 
 impl World {
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_buoyancy(
+        &mut self,
+        shape_id: ShapeId,
+        water_normal: impl Into<Vec3>,
+        water_position: impl Into<Pos>,
+        density: f32,
+        water_velocity: impl Into<Vec3>,
+        linear_drag: f32,
+        angular_drag: f32,
+        wake: bool,
+    ) -> Result<()> {
+        let _call = self.enter_shape_call(shape_id)?;
+        let normal = water_normal.into();
+        validation::unit_vector("buoyancy.normal", normal)?;
+        let position = water_position.into().validate()?;
+        let velocity = water_velocity.into().validate()?;
+        validation::nonnegative("buoyancy.density", density)?;
+        validation::nonnegative("buoyancy.linear_drag", linear_drag)?;
+        validation::nonnegative("buoyancy.angular_drag", angular_drag)?;
+        unsafe {
+            ffi::b3Shape_ApplyBuoyancy(
+                shape_id.into_raw(),
+                normal.into_raw(),
+                position.into_raw(),
+                density,
+                velocity.into_raw(),
+                linear_drag,
+                angular_drag,
+                wake,
+            )
+        };
+        Ok(())
+    }
+
     /// Tries to destroy a shape attached to this world.
     pub fn destroy_shape(&mut self, shape_id: ShapeId, update_body_mass: bool) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3DestroyShape(shape_id.into_raw(), update_body_mass) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
-        let _backing = self.state_mut().ledger.retire_shape(shape_id);
+        let _backing = self.state_mut().storage.retire_shape(shape_id);
         drop(_call);
         Ok(())
     }
@@ -28,7 +63,7 @@ impl World {
     pub fn shape_body(&self, shape_id: ShapeId) -> Result<BodyId> {
         let _call = self.enter_shape_call(shape_id)?;
         let raw = unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) };
-        self.state().ledger.resolve_body(raw)
+        self.state().storage.resolve_body(raw)
     }
 
     /// Tries to return whether the shape is configured as a sensor.
@@ -195,7 +230,7 @@ impl World {
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
         let next_contact_epoch = invoke_contacts
-            .then(|| self.state().ledger.prepare_contact_turnover())
+            .then(|| self.state().storage.prepare_contact_turnover())
             .transpose()?;
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3Shape_SetFilter(shape_id.into_raw(), filter.into_raw(), invoke_contacts) };
@@ -321,15 +356,21 @@ impl World {
         let _call = self.enter_shape_call(shape_id)?;
         let capacity =
             unsafe { ffi::b3Shape_GetContactCapacity(shape_id.into_raw()) }.max(0) as usize;
-        let raw = unsafe {
-            ffi_vec::read_from_ffi(capacity, |ptr, cap| {
+        let mut raw = self
+            .state()
+            .query_scratch
+            .contacts
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
+        unsafe {
+            ffi_vec::fill_from_ffi(&mut raw, capacity, |ptr, cap| {
                 ffi::b3Shape_GetContactData(shape_id.into_raw(), ptr, cap)
             })
         };
-        ffi_vec::map_into_transactional(out, raw, |raw| {
-            let contact_id = self.state().ledger.resolve_contact(raw.contactId)?;
-            let shape_id_a = self.state().ledger.resolve_shape(raw.shapeIdA)?;
-            let shape_id_b = self.state().ledger.resolve_shape(raw.shapeIdB)?;
+        ffi_vec::map_into_transactional(out, raw.drain(..), |raw| {
+            let contact_id = self.state().storage.resolve_contact(raw.contactId)?;
+            let shape_id_a = self.state().storage.resolve_shape(raw.shapeIdA)?;
+            let shape_id_b = self.state().storage.resolve_shape(raw.shapeIdB)?;
             Ok(unsafe { ContactData::from_raw_parts(raw, contact_id, shape_id_a, shape_id_b) })
         })
     }
@@ -346,18 +387,20 @@ impl World {
         let _call = self.enter_shape_call(shape_id)?;
         let capacity =
             unsafe { ffi::b3Shape_GetSensorCapacity(shape_id.into_raw()) }.max(0) as usize;
-        let raw = unsafe {
-            ffi_vec::read_from_ffi(capacity, |ptr: *mut ffi::b3ShapeId, cap| {
+        let mut raw = self
+            .state()
+            .query_scratch
+            .shapes
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
+        unsafe {
+            ffi_vec::fill_from_ffi(&mut raw, capacity, |ptr: *mut ffi::b3ShapeId, cap| {
                 ffi::b3Shape_GetSensorData(shape_id.into_raw(), ptr, cap)
             })
         };
-        let resolved = raw
-            .into_iter()
-            .map(|raw_shape| self.state().ledger.resolve_shape(raw_shape))
-            .collect::<Result<Vec<_>>>()?;
-        out.clear();
-        out.extend(resolved);
-        Ok(())
+        ffi_vec::map_into_transactional(out, raw.drain(..), |raw_shape| {
+            self.state().storage.resolve_shape(raw_shape)
+        })
     }
 
     /// Tries to apply aerodynamic wind forces to a shape.
@@ -367,7 +410,6 @@ impl World {
         wind: impl Into<Vec3>,
         drag: f32,
         lift: f32,
-        max_speed: f32,
         wake: bool,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
@@ -375,18 +417,8 @@ impl World {
         validation::vec3("shape.wind", wind)?;
         validation::nonnegative("shape.wind_drag", drag)?;
         validation::nonnegative("shape.wind_lift", lift)?;
-        validation::positive("shape.wind_max_speed", max_speed)?;
         let _call = self.enter_shape_call(shape_id)?;
-        unsafe {
-            ffi::b3Shape_ApplyWind(
-                shape_id.into_raw(),
-                wind.into_raw(),
-                drag,
-                lift,
-                max_speed,
-                wake,
-            )
-        };
+        unsafe { ffi::b3Shape_ApplyWind(shape_id.into_raw(), wind.into_raw(), drag, lift, wake) };
         Ok(())
     }
 
@@ -451,8 +483,12 @@ impl World {
     pub fn shape_compound(&self, shape_id: ShapeId) -> Result<&Compound> {
         let _call = self.enter_shape_call(shape_id)?;
         ensure_shape_type(shape_id, ShapeType::Compound)?;
-        match self.state().ledger.shape_resource(shape_id) {
-            Some(ShapeResource::Compound { _data }) => Ok(_data),
+        match self.state().storage.shape_resource(shape_id) {
+            Some(ShapeResource::Compound { _data })
+                if _data.as_ptr() == unsafe { ffi::b3Shape_GetCompound(shape_id.into_raw()) } =>
+            {
+                Ok(_data)
+            }
             _ => Err(Error::NativeFailure),
         }
     }
@@ -461,13 +497,13 @@ impl World {
     pub fn set_shape_sphere(&mut self, shape_id: ShapeId, sphere: &Sphere) -> Result<()> {
         callback_state::check_not_in_callback()?;
         sphere.validate()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3Shape_SetSphere(shape_id.into_raw(), sphere.raw()) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
-        let _backing = self.state_mut().ledger.clear_shape_resource(shape_id);
+        let _backing = self.state_mut().storage.clear_shape_resource(shape_id);
         drop(_call);
         Ok(())
     }
@@ -476,13 +512,13 @@ impl World {
     pub fn set_shape_capsule(&mut self, shape_id: ShapeId, capsule: &Capsule) -> Result<()> {
         callback_state::check_not_in_callback()?;
         capsule.validate()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3Shape_SetCapsule(shape_id.into_raw(), capsule.raw()) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
-        let _backing = self.state_mut().ledger.clear_shape_resource(shape_id);
+        let _backing = self.state_mut().storage.clear_shape_resource(shape_id);
         drop(_call);
         Ok(())
     }
@@ -490,13 +526,13 @@ impl World {
     /// Tries to replace a shape's geometry with an owned hull.
     pub fn set_shape_hull(&mut self, shape_id: ShapeId, hull: &Hull) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
         unsafe { ffi::b3Shape_SetHull(shape_id.into_raw(), hull.as_ptr()) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
-        let _backing = self.state_mut().ledger.clear_shape_resource(shape_id);
+        let _backing = self.state_mut().storage.clear_shape_resource(shape_id);
         drop(_call);
         Ok(())
     }
@@ -511,7 +547,7 @@ impl World {
         callback_state::check_not_in_callback()?;
         let scale = validate_mesh_scale(scale.into())?;
         let mesh_ptr = mesh.as_ptr();
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_shape_call(shape_id)?;
         let body = unsafe { ffi::b3Shape_GetBody(shape_id.into_raw()) };
         match BodyType::from_raw(unsafe { ffi::b3Body_GetType(body) }) {
@@ -526,11 +562,11 @@ impl World {
         }
         unsafe { ffi::b3Shape_SetMesh(shape_id.into_raw(), mesh_ptr, scale.into_raw()) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
         let _backing = self
             .state_mut()
-            .ledger
+            .storage
             .replace_shape_resource(shape_id, ShapeResource::Mesh { _data: mesh });
         drop(_call);
         Ok(())

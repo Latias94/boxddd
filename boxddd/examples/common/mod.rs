@@ -31,7 +31,7 @@ pub struct DemoScene {
 
 impl DemoScene {
     pub fn step(&mut self, time_step: f32, sub_step_count: i32) -> boxddd::Result<()> {
-        self.world.step(time_step, sub_step_count)
+        self.world.step(time_step, sub_step_count)?.into_result()
     }
 
     #[allow(dead_code)]
@@ -56,7 +56,7 @@ pub fn falling_stack_scene() -> boxddd::Result<DemoScene> {
         foundation
             .world_def_builder()
             .gravity([0.0, -10.0, 0.0])
-            .build()?,
+            .build(),
     )?;
 
     let ground = world.create_body(
@@ -65,11 +65,11 @@ pub fn falling_stack_scene() -> boxddd::Result<DemoScene> {
             .body_type(BodyType::Static)
             .position([0.0, -0.25, 0.0])
             .name("ground")
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         ground,
-        &foundation.shape_def_builder().friction(0.8).build()?,
+        &foundation.shape_def_builder().friction(0.8).build(),
         &BoxHull::new(7.5, 0.25, 7.5)?,
     )?;
 
@@ -78,7 +78,7 @@ pub fn falling_stack_scene() -> boxddd::Result<DemoScene> {
         .density(1.0)
         .friction(0.55)
         .restitution(0.05)
-        .build()?;
+        .build();
     let mut tracked_bodies = Vec::new();
 
     for index in 0..5 {
@@ -89,7 +89,7 @@ pub fn falling_stack_scene() -> boxddd::Result<DemoScene> {
                 .body_type(BodyType::Dynamic)
                 .position([x, 2.0 + index as f32 * 0.85, 0.0])
                 .name(format!("box-{index}"))
-                .build()?,
+                .build(),
         )?;
         world.create_hull_shape(body, &shape_def, &BoxHull::cube(0.35)?)?;
         tracked_bodies.push(TrackedBody {
@@ -107,7 +107,7 @@ pub fn falling_stack_scene() -> boxddd::Result<DemoScene> {
                 .body_type(BodyType::Dynamic)
                 .position([-1.0 + index as f32, 5.2 + index as f32 * 0.45, 0.6])
                 .name(format!("sphere-{index}"))
-                .build()?,
+                .build(),
         )?;
         world.create_sphere_shape(body, &shape_def, &Sphere::new(Vec3::ZERO, 0.32))?;
         tracked_bodies.push(TrackedBody {

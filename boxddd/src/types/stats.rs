@@ -73,8 +73,8 @@ pub struct Profile {
     pub integrate_positions: f32,
     /// Impulse relaxation time.
     pub relax_impulses: f32,
-    /// Restitution application time.
-    pub apply_restitution: f32,
+    /// Restitution solve time.
+    pub restitution: f32,
     /// Impulse storage time.
     pub store_impulses: f32,
     /// Island splitting time.
@@ -114,7 +114,7 @@ impl Profile {
             solve_impulses: raw.solveImpulses,
             integrate_positions: raw.integratePositions,
             relax_impulses: raw.relaxImpulses,
-            apply_restitution: raw.applyRestitution,
+            restitution: raw.restitution,
             store_impulses: raw.storeImpulses,
             split_islands: raw.splitIslands,
             transforms: raw.transforms,
@@ -156,7 +156,7 @@ pub struct Counters {
     /// Number of separating-axis cache hits.
     pub sat_cache_hit_count: i32,
     /// Native byte count reported by Box3D.
-    pub byte_count: i32,
+    pub byte_count: i64,
     /// Number of native tasks scheduled by the last step.
     pub task_count: i32,
     /// Solver graph color distribution.

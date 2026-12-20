@@ -1,8 +1,8 @@
 //! Explicit process-lifetime initialization for Box3D.
 //!
 //! Call [`Foundation::initialize`] before the first safe operation that can enter Box3D. The
-//! normalized configuration is written to the native process globals exactly once and remains
-//! fixed until process exit. Repeating initialization with the same normalized bits is
+//! validated configuration is written to the native process globals exactly once and remains
+//! fixed until process exit. Repeating initialization with the same length scale is
 //! idempotent; a different configuration is rejected without changing native state.
 //!
 //! A `&'static Foundation` is a configuration handle, not an activity lease. Native owners and
@@ -15,76 +15,21 @@ use crate::shapes::{ShapeDef, ShapeDefBuilder};
 use crate::world::{World, WorldDef, WorldDefBuilder};
 use boxddd_sys::ffi;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-
-/// Process-wide Box3D stall-reporting policy.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StallThreshold {
-    /// Disable stall reporting by using Box3D's maximum finite threshold.
-    Disabled,
-    /// Report native operations that exceed this positive number of seconds.
-    Seconds(f32),
-}
-
-impl StallThreshold {
-    fn normalized(self) -> Result<Self> {
-        match self {
-            Self::Disabled => Ok(Self::Disabled),
-            Self::Seconds(seconds) => {
-                validation::positive("foundation.stall_threshold", seconds)?;
-                if seconds.to_bits() == f32::MAX.to_bits() {
-                    Ok(Self::Disabled)
-                } else {
-                    Ok(Self::Seconds(seconds))
-                }
-            }
-        }
-    }
-
-    fn native_value(self) -> f32 {
-        match self {
-            Self::Disabled => f32::MAX,
-            Self::Seconds(seconds) => seconds,
-        }
-    }
-}
 
 /// Immutable process-wide Box3D settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoundationConfig {
     /// Number of application length units represented by one meter.
     pub length_units_per_meter: f32,
-    /// Native operation stall-reporting policy.
-    pub stall_threshold: StallThreshold,
 }
 
 impl Default for FoundationConfig {
     fn default() -> Self {
         Self {
             length_units_per_meter: 1.0,
-            stall_threshold: StallThreshold::Disabled,
         }
-    }
-}
-
-impl FoundationConfig {
-    fn normalized(self) -> Result<Self> {
-        validate_length_units(
-            "foundation.length_units_per_meter",
-            self.length_units_per_meter,
-        )?;
-        let stall_threshold = self.stall_threshold.normalized()?;
-        Ok(Self {
-            length_units_per_meter: self.length_units_per_meter,
-            stall_threshold,
-        })
-    }
-
-    fn has_same_bits(self, other: Self) -> bool {
-        self.length_units_per_meter.to_bits() == other.length_units_per_meter.to_bits()
-            && self.stall_threshold.native_value().to_bits()
-                == other.stall_threshold.native_value().to_bits()
     }
 }
 
@@ -218,7 +163,7 @@ impl ActivityState {
 /// Frozen process-wide Box3D configuration and activity coordinator.
 pub struct Foundation {
     config: FoundationConfig,
-    activity: ActivityState,
+    activity: &'static ActivityState,
 }
 
 impl fmt::Debug for Foundation {
@@ -227,7 +172,7 @@ impl fmt::Debug for Foundation {
             .debug_struct("Foundation")
             .field("config", &self.config)
             .field("activity", &self.activity())
-            .field("poisoned", &FOUNDATION_POISONED.load(Ordering::Acquire))
+            .field("poisoned", &ACTIVITY.is_poisoned())
             .finish()
     }
 }
@@ -237,23 +182,26 @@ impl Foundation {
     ///
     /// This must be the first safe operation that can enter Box3D. Initialization validates the
     /// complete configuration before writing native state, then reads the native values back
-    /// before publishing the Foundation. The same normalized bit pattern may be initialized
-    /// repeatedly and returns the existing process handle. A different pattern returns
+    /// before publishing the Foundation. The same length scale may be initialized
+    /// repeatedly and returns the existing process handle. A different scale returns
     /// [`Error::FoundationConflict`]. Any failure after the first native write permanently returns
     /// [`Error::FoundationPoisoned`] from later safe admission because the native state can no
     /// longer be proven clean.
     pub fn initialize(config: FoundationConfig) -> Result<&'static Self> {
         callback_state::check_not_in_callback()?;
-        let config = config.normalized()?;
+        validate_length_units(
+            "foundation.length_units_per_meter",
+            config.length_units_per_meter,
+        )?;
         let _init_guard = FOUNDATION_INIT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if FOUNDATION_POISONED.load(Ordering::Acquire) {
+        if ACTIVITY.is_poisoned() {
             return Err(Error::FoundationPoisoned);
         }
         if let Some(foundation) = FOUNDATION.get() {
-            return if foundation.config.has_same_bits(config) {
+            return if foundation.config == config {
                 Ok(foundation)
             } else {
                 Err(Error::FoundationConflict)
@@ -263,9 +211,8 @@ impl Foundation {
         let mut write_guard = InitializationWriteGuard::new();
         unsafe { ffi::b3SetLengthUnitsPerMeter(config.length_units_per_meter) };
         write_guard.native_write_started = true;
+        #[cfg(test)]
         inject_initialization_fault("after_length_setter");
-        unsafe { ffi::b3SetStallThreshold(config.stall_threshold.native_value()) };
-        inject_initialization_fault("after_stall_setter");
 
         // Windows and Apple lazily initialize Box3D's timer conversion factor in a writable
         // native global. Prime it while initialization is serialized so later Worlds may step
@@ -273,28 +220,27 @@ impl Foundation {
         let timer_start = unsafe { ffi::b3GetTicks() };
         let _elapsed = unsafe { ffi::b3GetMilliseconds(timer_start) };
 
+        #[cfg(test)]
         inject_initialization_fault("before_readback");
         let observed_length = unsafe { ffi::b3GetLengthUnitsPerMeter() };
-        let observed_stall = unsafe { ffi::b3GetStallThreshold() };
         #[cfg(test)]
-        let observed_stall = if std::env::var_os(FOUNDATION_FAULT_ENV).as_deref()
+        let observed_length = if std::env::var_os(FOUNDATION_FAULT_ENV).as_deref()
             == Some(std::ffi::OsStr::new("readback_mismatch"))
         {
-            0.5 * config.stall_threshold.native_value()
+            0.5 * config.length_units_per_meter
         } else {
-            observed_stall
+            observed_length
         };
+        #[cfg(test)]
         inject_initialization_fault("after_readback");
-        if observed_length.to_bits() != config.length_units_per_meter.to_bits()
-            || observed_stall.to_bits() != config.stall_threshold.native_value().to_bits()
-        {
+        if observed_length.to_bits() != config.length_units_per_meter.to_bits() {
             return Err(Error::FoundationPoisoned);
         }
 
         FOUNDATION
             .set(Self {
                 config,
-                activity: ActivityState::new(),
+                activity: &ACTIVITY,
             })
             .map_err(|_| Error::FoundationPoisoned)?;
         write_guard.committed = true;
@@ -303,7 +249,7 @@ impl Foundation {
             .expect("Foundation was published while holding the initialization lock"))
     }
 
-    /// Initializes the process-lifetime Foundation with one unit per meter and no stall reports.
+    /// Initializes the process-lifetime Foundation with one unit per meter.
     ///
     /// Like [`Foundation::initialize`], this is explicit first-use initialization rather than a
     /// lazy default. It conflicts if the process was already initialized with different settings.
@@ -313,14 +259,14 @@ impl Foundation {
 
     /// Returns the explicitly initialized process Foundation without initializing it.
     pub fn get() -> Result<&'static Self> {
-        if FOUNDATION_POISONED.load(Ordering::Acquire) {
+        if ACTIVITY.is_poisoned() {
             Err(Error::FoundationPoisoned)
         } else {
             FOUNDATION.get().ok_or(Error::FoundationUninitialized)
         }
     }
 
-    /// Returns the immutable normalized process configuration.
+    /// Returns the immutable process configuration.
     pub const fn config(&self) -> FoundationConfig {
         self.config
     }
@@ -397,7 +343,7 @@ impl Foundation {
     }
 
     pub(crate) fn ensure_healthy(&self) -> Result<()> {
-        if self.activity.is_poisoned() || FOUNDATION_POISONED.load(Ordering::Acquire) {
+        if self.activity.is_poisoned() {
             Err(Error::FoundationPoisoned)
         } else {
             Ok(())
@@ -406,7 +352,6 @@ impl Foundation {
 
     pub(crate) fn poison(&self) {
         self.activity.poison();
-        FOUNDATION_POISONED.store(true, Ordering::Release);
     }
 }
 
@@ -427,7 +372,7 @@ impl InitializationWriteGuard {
 impl Drop for InitializationWriteGuard {
     fn drop(&mut self) {
         if self.native_write_started && !self.committed {
-            FOUNDATION_POISONED.store(true, Ordering::Release);
+            ACTIVITY.poison();
         }
     }
 }
@@ -500,7 +445,7 @@ impl Drop for ReplayLease {
 
 static FOUNDATION: OnceLock<Foundation> = OnceLock::new();
 static FOUNDATION_INIT_LOCK: Mutex<()> = Mutex::new(());
-static FOUNDATION_POISONED: AtomicBool = AtomicBool::new(false);
+static ACTIVITY: ActivityState = ActivityState::new();
 const MAX_WORLD_SLOTS: usize = ffi::B3_MAX_WORLDS as usize;
 
 struct WorldSlotRegistry {
@@ -622,11 +567,10 @@ pub(crate) fn world_slot_mutation_lock() -> WorldSlotMutationGuard {
 #[cfg(test)]
 const FOUNDATION_FAULT_ENV: &str = "BOXDDD_FOUNDATION_INTERNAL_FAULT";
 
-#[inline]
-fn inject_initialization_fault(_stage: &'static str) {
-    #[cfg(test)]
-    if std::env::var_os(FOUNDATION_FAULT_ENV).as_deref() == Some(std::ffi::OsStr::new(_stage)) {
-        panic!("injected Foundation initialization fault at {_stage}");
+#[cfg(test)]
+fn inject_initialization_fault(stage: &'static str) {
+    if std::env::var_os(FOUNDATION_FAULT_ENV).as_deref() == Some(std::ffi::OsStr::new(stage)) {
+        panic!("injected Foundation initialization fault at {stage}");
     }
 }
 
@@ -642,7 +586,6 @@ mod tests {
             let result = std::panic::catch_unwind(|| {
                 Foundation::initialize(FoundationConfig {
                     length_units_per_meter: 2.0,
-                    stall_threshold: StallThreshold::Seconds(0.25),
                 })
             });
             if stage == "readback_mismatch" {
@@ -660,7 +603,6 @@ mod tests {
 
         for stage in [
             "after_length_setter",
-            "after_stall_setter",
             "before_readback",
             "after_readback",
             "readback_mismatch",
@@ -752,7 +694,7 @@ mod tests {
 
         let foundation: &'static Foundation = Box::leak(Box::new(Foundation {
             config: FoundationConfig::default(),
-            activity: ActivityState::new(),
+            activity: Box::leak(Box::new(ActivityState::new())),
         }));
         foundation
             .activity

@@ -87,7 +87,7 @@ impl<T: TokenKind> TokenAllocator<T> {
         // Token allocation establishes uniqueness only; owner state is synchronized separately.
         let previous = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1).filter(|next| *next <= self.limit)
             })
             .map_err(|_| Error::ProvenanceExhausted)?;

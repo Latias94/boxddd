@@ -8,9 +8,14 @@ fn main() -> Result<()> {
     let foundation = Foundation::initialize_default().context("failed to initialize Box3D")?;
     let mut scene = common::falling_stack_scene().context("failed to create the demo scene")?;
 
-    match foundation.shape_def_builder().density(f32::NAN).build() {
+    match foundation
+        .shape_def_builder()
+        .density(f32::NAN)
+        .build()
+        .validate()
+    {
         Err(Error::InvalidValue { .. }) => {
-            println!("invalid shape definition was rejected during build");
+            println!("invalid shape definition was rejected during validation");
         }
         Err(error) => return Err(error).context("unexpected builder error"),
         Ok(_) => anyhow::bail!("invalid shape definition unexpectedly built"),

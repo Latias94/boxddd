@@ -4,13 +4,11 @@ use super::{
     DynamicTreeRayCastHit, ProxyEntry,
 };
 use crate::collision::{BoxCastInput, RayCastInput};
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use crate::core::validation;
 use crate::core::{
     callback_state::{self, LocalCallbackState},
     provenance::OwnerToken,
 };
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use crate::error::InvalidValueReason;
 use crate::error::{Error, Result};
 use crate::query::TreeStats;
@@ -26,7 +24,7 @@ impl DynamicTree {
         Ok(out)
     }
 
-    /// Writes all AABB query hits into `out`, clearing it first.
+    /// Replaces `out` on success, preserving its previous contents on failure.
     pub fn query_into(
         &self,
         aabb: Aabb,
@@ -35,10 +33,11 @@ impl DynamicTree {
     ) -> Result<TreeStats> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        out.clear();
-        self.visit_query(aabb, filter, |hit| {
-            out.push(hit);
-            true
+        crate::core::ffi_vec::replace_by_appending(out, |out| {
+            self.visit_query(aabb, filter, |hit| {
+                out.push(hit);
+                true
+            })
         })
     }
 
@@ -59,12 +58,6 @@ impl DynamicTree {
     {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (aabb, filter, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let aabb = aabb.validate()?;
             let owner_call_frame = callback_state::OwnerCallFrame::enter();
@@ -115,12 +108,6 @@ impl DynamicTree {
     {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (point, filter, min_distance_squared, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let point = point.into();
             validation::vec3("dynamic_tree.query_closest.point", point)?;
@@ -182,12 +169,6 @@ impl DynamicTree {
     {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (input, filter, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let input = input.validate()?;
             let raw_input = input.raw();
@@ -247,12 +228,6 @@ impl DynamicTree {
     {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        {
-            let _ = (input, filter, visitor);
-            Err(Error::UnsupportedOnWasm)
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
         {
             let raw_input = input.validate()?.raw();
             let owner_call_frame = callback_state::OwnerCallFrame::enter();

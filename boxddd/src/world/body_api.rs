@@ -6,7 +6,74 @@ use crate::query::{BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter};
 const INITIAL_BODY_MOVER_PLANE_CAPACITY: usize = 4;
 const MAX_BODY_MOVER_PLANE_CAPACITY: usize = 64;
 
+/// First impact between a moving capsule and a swept body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyToiHit {
+    pub point: Pos,
+    pub normal: Vec3,
+    pub fraction: f32,
+    pub shape_id: ShapeId,
+}
 impl World {
+    pub fn set_body_safety_factor(&mut self, body_id: BodyId, factor: f32) -> Result<()> {
+        let _call = self.enter_body_call(body_id)?;
+        validation::nonnegative("body.safety_factor", factor)?;
+        unsafe { ffi::b3Body_SetSafetyFactor(body_id.into_raw(), factor) };
+        Ok(())
+    }
+    pub fn body_safety_factor(&self, body_id: BodyId) -> Result<f32> {
+        let _call = self.enter_body_call(body_id)?;
+        Ok(unsafe { ffi::b3Body_GetSafetyFactor(body_id.into_raw()) })
+    }
+
+    pub fn body_is_fixed_rotation(&self, body_id: BodyId) -> Result<bool> {
+        let _call = self.enter_body_call(body_id)?;
+        Ok(unsafe { ffi::b3Body_IsFixedRotation(body_id.into_raw()) })
+    }
+    pub fn set_body_fixed_rotation(&mut self, body_id: BodyId, fixed: bool) -> Result<()> {
+        let _call = self.enter_body_call(body_id)?;
+        unsafe { ffi::b3Body_SetFixedRotation(body_id.into_raw(), fixed) };
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn body_time_of_impact_mover(
+        &self,
+        body_id: BodyId,
+        origin: impl Into<Pos>,
+        mover: &Capsule,
+        translation: impl Into<Vec3>,
+        filter: QueryFilter,
+        start: WorldTransform,
+        end: WorldTransform,
+    ) -> Result<Option<BodyToiHit>> {
+        let _call = self.enter_body_call(body_id)?;
+        let origin = origin.into().validate()?;
+        let translation = translation.into().validate()?;
+        mover.validate()?;
+        validate_world_transform(start)?;
+        validate_world_transform(end)?;
+        let hit = unsafe {
+            ffi::b3Body_TimeOfImpactMover(
+                body_id.into_raw(),
+                origin.into_raw(),
+                mover.raw(),
+                translation.into_raw(),
+                filter.raw(),
+                start.into_raw(),
+                end.into_raw(),
+            )
+        };
+        if hit.shapeId.index1 == 0 {
+            return Ok(None);
+        }
+        Ok(Some(BodyToiHit {
+            point: Pos::from_raw(hit.point),
+            normal: Vec3::from_raw(hit.normal),
+            fraction: hit.fraction,
+            shape_id: self.state().storage.resolve_shape(hit.shapeId)?,
+        }))
+    }
+
     /// Tries to return the body origin in world coordinates.
     #[inline]
     pub fn body_position(&self, body_id: BodyId) -> Result<Pos> {
@@ -37,17 +104,17 @@ impl World {
     /// Tries to destroy a body and its attached shapes.
     pub fn destroy_body(&mut self, body_id: BodyId) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
-        let cascade = self.state().ledger.prepare_body_cascade(body_id)?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
+        let cascade = self.state().storage.prepare_body_cascade(body_id)?;
         {
             let _call = self.enter_body_call(body_id)?;
             unsafe { ffi::b3DestroyBody(body_id.into_raw()) };
             self.state_mut()
-                .ledger
+                .storage
                 .finish_contact_turnover(next_contact_epoch);
         }
         self.state_mut()
-            .ledger
+            .storage
             .finish_body_cascade(body_id, cascade);
         Ok(())
     }
@@ -62,8 +129,8 @@ impl World {
     /// Tries to set the body type.
     pub fn set_body_type(&mut self, body_id: BodyId, body_type: BodyType) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
-        let shape_ids = self.state().ledger.body_shapes(body_id)?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
+        let shape_ids = self.state().storage.body_shapes(body_id)?;
         let _call = self.enter_body_call(body_id)?;
         if body_type != BodyType::Static {
             for shape_id in shape_ids {
@@ -81,7 +148,7 @@ impl World {
         }
         unsafe { ffi::b3Body_SetType(body_id.into_raw(), body_type.into_raw()) };
         self.state_mut()
-            .ledger
+            .storage
             .finish_contact_turnover(next_contact_epoch);
         drop(_call);
         Ok(())
@@ -550,27 +617,12 @@ impl World {
     /// Tries to disable the body in the simulation.
     pub fn disable_body(&mut self, body_id: BodyId) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let _call = self.enter_body_call(body_id)?;
         unsafe { ffi::b3Body_Disable(body_id.into_raw()) };
         self.finish_contact_turnover(next_contact_epoch);
         drop(_call);
         Ok(())
-    }
-
-    /// Tries to set body translation and rotation locks.
-    pub fn set_body_motion_locks(&mut self, body_id: BodyId, locks: MotionLocks) -> Result<()> {
-        let _call = self.enter_body_call(body_id)?;
-        unsafe { ffi::b3Body_SetMotionLocks(body_id.into_raw(), locks.into_raw()) };
-        Ok(())
-    }
-
-    /// Tries to return body translation and rotation locks.
-    pub fn body_motion_locks(&self, body_id: BodyId) -> Result<MotionLocks> {
-        let _call = self.enter_body_call(body_id)?;
-        Ok(MotionLocks::from_raw(unsafe {
-            ffi::b3Body_GetMotionLocks(body_id.into_raw())
-        }))
     }
 
     /// Tries to set whether the body uses bullet-style continuous collision.
@@ -684,7 +736,7 @@ impl World {
             )
         };
         if raw.hit {
-            let shape_id = self.state().ledger.resolve_shape(raw.shapeId)?;
+            let shape_id = self.state().storage.resolve_shape(raw.shapeId)?;
             Ok(BodyCastHit::from_raw(raw, shape_id))
         } else {
             Ok(None)
@@ -731,7 +783,7 @@ impl World {
             )
         };
         if raw.hit {
-            let shape_id = self.state().ledger.resolve_shape(raw.shapeId)?;
+            let shape_id = self.state().storage.resolve_shape(raw.shapeId)?;
             Ok(BodyCastHit::from_raw(raw, shape_id))
         } else {
             Ok(None)
@@ -825,8 +877,15 @@ impl World {
 
         let _call = self.enter_body_call(body_id)?;
         let mut capacity = INITIAL_BODY_MOVER_PLANE_CAPACITY;
+        let mut raw_planes = self
+            .state()
+            .query_scratch
+            .planes
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
         loop {
-            let mut raw_planes = Vec::<ffi::b3BodyPlaneResult>::with_capacity(capacity);
+            raw_planes.clear();
+            raw_planes.reserve(capacity);
             let raw_count = unsafe {
                 ffi::b3Body_CollideMover(
                     body_id.into_raw(),
@@ -842,18 +901,12 @@ impl World {
             unsafe { raw_planes.set_len(filled) };
 
             if raw_count < capacity as i32 || capacity == MAX_BODY_MOVER_PLANE_CAPACITY {
-                let planes = raw_planes
-                    .into_iter()
-                    .map(|raw| {
-                        self.state()
-                            .ledger
-                            .resolve_shape(raw.shapeId)
-                            .map(|shape_id| MoverPlane::from_raw(shape_id, raw.result))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                out.clear();
-                out.extend(planes);
-                return Ok(());
+                return ffi_vec::map_into_transactional(out, raw_planes.drain(..), |raw| {
+                    self.state()
+                        .storage
+                        .resolve_shape(raw.shapeId)
+                        .map(|shape_id| MoverPlane::from_raw(shape_id, raw.result))
+                });
             }
 
             capacity = (capacity * 2).min(MAX_BODY_MOVER_PLANE_CAPACITY);
@@ -871,18 +924,20 @@ impl World {
     pub fn body_shapes_into(&self, body_id: BodyId, out: &mut Vec<ShapeId>) -> Result<()> {
         let _call = self.enter_body_call(body_id)?;
         let capacity = unsafe { ffi::b3Body_GetShapeCount(body_id.into_raw()) }.max(0) as usize;
-        let raw = unsafe {
-            ffi_vec::read_from_ffi(capacity, |ptr: *mut ffi::b3ShapeId, cap| {
+        let mut raw = self
+            .state()
+            .query_scratch
+            .shapes
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
+        unsafe {
+            ffi_vec::fill_from_ffi(&mut raw, capacity, |ptr: *mut ffi::b3ShapeId, cap| {
                 ffi::b3Body_GetShapes(body_id.into_raw(), ptr.cast(), cap)
             })
         };
-        let resolved = raw
-            .into_iter()
-            .map(|raw| self.state().ledger.resolve_shape(raw))
-            .collect::<Result<Vec<_>>>()?;
-        out.clear();
-        out.extend(resolved);
-        Ok(())
+        ffi_vec::map_into_transactional(out, raw.drain(..), |raw| {
+            self.state().storage.resolve_shape(raw)
+        })
     }
 
     /// Tries to collect joint ids attached to the body.
@@ -896,18 +951,20 @@ impl World {
     pub fn body_joints_into(&self, body_id: BodyId, out: &mut Vec<JointId>) -> Result<()> {
         let _call = self.enter_body_call(body_id)?;
         let capacity = unsafe { ffi::b3Body_GetJointCount(body_id.into_raw()) }.max(0) as usize;
-        let raw = unsafe {
-            ffi_vec::read_from_ffi(capacity, |ptr: *mut ffi::b3JointId, cap| {
+        let mut raw = self
+            .state()
+            .query_scratch
+            .joints
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
+        unsafe {
+            ffi_vec::fill_from_ffi(&mut raw, capacity, |ptr: *mut ffi::b3JointId, cap| {
                 ffi::b3Body_GetJoints(body_id.into_raw(), ptr.cast(), cap)
             })
         };
-        let resolved = raw
-            .into_iter()
-            .map(|raw| self.state().ledger.resolve_joint(raw))
-            .collect::<Result<Vec<_>>>()?;
-        out.clear();
-        out.extend(resolved);
-        Ok(())
+        ffi_vec::map_into_transactional(out, raw.drain(..), |raw| {
+            self.state().storage.resolve_joint(raw)
+        })
     }
 
     /// Tries to collect current contact data for the body.
@@ -922,15 +979,21 @@ impl World {
         let _call = self.enter_body_call(body_id)?;
         let capacity =
             unsafe { ffi::b3Body_GetContactCapacity(body_id.into_raw()) }.max(0) as usize;
-        let raw = unsafe {
-            crate::core::ffi_vec::read_from_ffi(capacity, |ptr, cap| {
+        let mut raw = self
+            .state()
+            .query_scratch
+            .contacts
+            .try_borrow_mut()
+            .map_err(|_| Error::NativeFailure)?;
+        unsafe {
+            ffi_vec::fill_from_ffi(&mut raw, capacity, |ptr, cap| {
                 ffi::b3Body_GetContactData(body_id.into_raw(), ptr, cap)
             })
         };
-        ffi_vec::map_into_transactional(out, raw, |raw| {
-            let contact_id = self.state().ledger.resolve_contact(raw.contactId)?;
-            let shape_id_a = self.state().ledger.resolve_shape(raw.shapeIdA)?;
-            let shape_id_b = self.state().ledger.resolve_shape(raw.shapeIdB)?;
+        ffi_vec::map_into_transactional(out, raw.drain(..), |raw| {
+            let contact_id = self.state().storage.resolve_contact(raw.contactId)?;
+            let shape_id_a = self.state().storage.resolve_shape(raw.shapeIdA)?;
+            let shape_id_b = self.state().storage.resolve_shape(raw.shapeIdB)?;
             Ok(unsafe { ContactData::from_raw_parts(raw, contact_id, shape_id_a, shape_id_b) })
         })
     }

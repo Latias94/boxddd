@@ -23,7 +23,7 @@ impl BodyMove<'_> {
     pub fn body_id(&self) -> Result<BodyId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_body(self.raw.bodyId)
     }
 
@@ -101,7 +101,7 @@ impl SensorBeginTouch<'_> {
     pub fn sensor_shape(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.sensorShapeId)
     }
 
@@ -109,7 +109,7 @@ impl SensorBeginTouch<'_> {
     pub fn visitor_shape(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.visitorShapeId)
     }
 }
@@ -131,7 +131,7 @@ impl SensorEndTouch<'_> {
     pub fn sensor_shape(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.sensorShapeId)
     }
 
@@ -139,7 +139,7 @@ impl SensorEndTouch<'_> {
     pub fn visitor_shape(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.visitorShapeId)
     }
 }
@@ -246,7 +246,7 @@ impl ContactBeginTouch<'_> {
     pub fn shape_a(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdA)
     }
 
@@ -254,7 +254,7 @@ impl ContactBeginTouch<'_> {
     pub fn shape_b(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdB)
     }
 
@@ -265,7 +265,7 @@ impl ContactBeginTouch<'_> {
     pub fn contact_id(&self) -> Result<ContactId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_contact(self.raw.contactId)
     }
 }
@@ -289,7 +289,7 @@ impl ContactEndTouch<'_> {
     pub fn shape_a(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdA)
     }
 
@@ -300,7 +300,7 @@ impl ContactEndTouch<'_> {
     pub fn shape_b(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdB)
     }
 
@@ -311,7 +311,7 @@ impl ContactEndTouch<'_> {
     pub fn contact_id(&self) -> Result<ContactId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_contact_end(self.raw.contactId)
     }
 }
@@ -332,7 +332,7 @@ impl ContactHit<'_> {
     pub fn shape_a(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdA)
     }
 
@@ -340,7 +340,7 @@ impl ContactHit<'_> {
     pub fn shape_b(&self) -> Result<ShapeId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_shape(self.raw.shapeIdB)
     }
 
@@ -348,7 +348,7 @@ impl ContactHit<'_> {
     pub fn contact_id(&self) -> Result<ContactId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_contact(self.raw.contactId)
     }
 
@@ -362,9 +362,23 @@ impl ContactHit<'_> {
         Vec3::from_raw(self.raw.normal)
     }
 
-    /// Returns the relative approach speed at impact.
-    ///
-    /// Box3D reports this as a positive speed, typically in meters per second.
+    /// Linear velocity of body A's center of mass at the start of the step.
+    pub fn linear_velocity_a(&self) -> Vec3 {
+        Vec3::from_raw(self.raw.linearVelocityA)
+    }
+    /// Linear velocity of body B's center of mass at the start of the step.
+    pub fn linear_velocity_b(&self) -> Vec3 {
+        Vec3::from_raw(self.raw.linearVelocityB)
+    }
+    /// Angular velocity of body A at the start of the step.
+    pub fn angular_velocity_a(&self) -> Vec3 {
+        Vec3::from_raw(self.raw.angularVelocityA)
+    }
+    /// Angular velocity of body B at the start of the step.
+    pub fn angular_velocity_b(&self) -> Vec3 {
+        Vec3::from_raw(self.raw.angularVelocityB)
+    }
+    /// Positive relative approach speed at impact.
     pub fn approach_speed(&self) -> f32 {
         self.raw.approachSpeed
     }
@@ -487,7 +501,15 @@ pub struct ContactHitEvent {
     pub point: Pos,
     /// Hit normal.
     pub normal: Vec3,
-    /// Relative approach speed at impact.
+    /// Linear velocity of body A's center of mass at the start of the step.
+    pub linear_velocity_a: Vec3,
+    /// Linear velocity of body B's center of mass at the start of the step.
+    pub linear_velocity_b: Vec3,
+    /// Angular velocity of body A at the start of the step.
+    pub angular_velocity_a: Vec3,
+    /// Angular velocity of body B at the start of the step.
+    pub angular_velocity_b: Vec3,
+    /// Positive relative approach speed at impact.
     pub approach_speed: f32,
     /// User material identifier for shape A.
     pub user_material_id_a: u64,
@@ -535,7 +557,7 @@ impl JointEventView<'_> {
     pub fn joint_id(&self) -> Result<JointId> {
         self.world
             .state()
-            .ledger
+            .storage
             .resolve_observed_joint(self.raw.jointId)
     }
 
@@ -632,7 +654,7 @@ fn joint_event_slice<'a>(raw: ffi::b3JointEvents) -> &'a [ffi::b3JointEvent] {
 impl World {
     fn body_event_snapshot(&self, event: &ffi::b3BodyMoveEvent) -> Result<BodyMoveEvent> {
         Ok(BodyMoveEvent {
-            body_id: self.state().ledger.resolve_observed_body(event.bodyId)?,
+            body_id: self.state().storage.resolve_observed_body(event.bodyId)?,
             transform: WorldTransform::from_raw(event.transform),
             fell_asleep: event.fellAsleep,
             raw_user_data: event.userData,
@@ -657,11 +679,11 @@ impl World {
             Ok(SensorBeginTouchEvent {
                 sensor_shape: self
                     .state()
-                    .ledger
+                    .storage
                     .resolve_observed_shape(event.sensorShapeId)?,
                 visitor_shape: self
                     .state()
-                    .ledger
+                    .storage
                     .resolve_observed_shape(event.visitorShapeId)?,
             })
         })?;
@@ -669,11 +691,11 @@ impl World {
             Ok(SensorEndTouchEvent {
                 sensor_shape: self
                     .state()
-                    .ledger
+                    .storage
                     .resolve_observed_shape(event.sensorShapeId)?,
                 visitor_shape: self
                     .state()
-                    .ledger
+                    .storage
                     .resolve_observed_shape(event.visitorShapeId)?,
             })
         })
@@ -688,25 +710,47 @@ impl World {
     ) -> Result<()> {
         crate::core::ffi_vec::map_into_scratch(&mut out.begin, begin, |event| {
             Ok(ContactBeginTouchEvent {
-                shape_a: self.state().ledger.resolve_observed_shape(event.shapeIdA)?,
-                shape_b: self.state().ledger.resolve_observed_shape(event.shapeIdB)?,
-                contact_id: self.state().ledger.resolve_contact(event.contactId)?,
+                shape_a: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdA)?,
+                shape_b: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdB)?,
+                contact_id: self.state().storage.resolve_contact(event.contactId)?,
             })
         })?;
         crate::core::ffi_vec::map_into_scratch(&mut out.end, end, |event| {
             Ok(ContactEndTouchEvent {
-                shape_a: self.state().ledger.resolve_observed_shape(event.shapeIdA)?,
-                shape_b: self.state().ledger.resolve_observed_shape(event.shapeIdB)?,
-                contact_id: self.state().ledger.resolve_contact_end(event.contactId)?,
+                shape_a: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdA)?,
+                shape_b: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdB)?,
+                contact_id: self.state().storage.resolve_contact_end(event.contactId)?,
             })
         })?;
         crate::core::ffi_vec::map_into_scratch(&mut out.hit, hit, |event| {
             Ok(ContactHitEvent {
-                shape_a: self.state().ledger.resolve_observed_shape(event.shapeIdA)?,
-                shape_b: self.state().ledger.resolve_observed_shape(event.shapeIdB)?,
-                contact_id: self.state().ledger.resolve_contact(event.contactId)?,
+                shape_a: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdA)?,
+                shape_b: self
+                    .state()
+                    .storage
+                    .resolve_observed_shape(event.shapeIdB)?,
+                contact_id: self.state().storage.resolve_contact(event.contactId)?,
                 point: Pos::from_raw(event.point),
                 normal: Vec3::from_raw(event.normal),
+                linear_velocity_a: Vec3::from_raw(event.linearVelocityA),
+                linear_velocity_b: Vec3::from_raw(event.linearVelocityB),
+                angular_velocity_a: Vec3::from_raw(event.angularVelocityA),
+                angular_velocity_b: Vec3::from_raw(event.angularVelocityB),
                 approach_speed: event.approachSpeed,
                 user_material_id_a: event.userMaterialIdA,
                 user_material_id_b: event.userMaterialIdB,
@@ -726,20 +770,20 @@ impl World {
 
     fn joint_event_snapshot(&self, event: &ffi::b3JointEvent) -> Result<JointEvent> {
         Ok(JointEvent {
-            joint_id: self.state().ledger.resolve_observed_joint(event.jointId)?,
+            joint_id: self.state().storage.resolve_observed_joint(event.jointId)?,
             raw_user_data: event.userData,
         })
     }
 
     pub(crate) fn finish_step_provenance(&mut self, next_epoch: ContactEpoch) {
-        self.state_mut().ledger.finish_step(next_epoch);
+        self.state_mut().storage.finish_step(next_epoch);
     }
 
     pub(crate) fn finish_contact_turnover(
         &mut self,
         next_epoch: crate::core::provenance::ContactEpoch,
     ) {
-        self.state_mut().ledger.finish_contact_turnover(next_epoch);
+        self.state_mut().storage.finish_contact_turnover(next_epoch);
     }
 
     /// Returns owned body movement events from the latest completed world step.
@@ -920,12 +964,12 @@ impl World {
     /// Returns an error when `contact_id` is stale or belongs to a different world.
     pub fn contact_data(&self, contact_id: ContactId) -> Result<ContactData> {
         callback_state::check_not_in_callback()?;
-        let raw_contact = self.state().ledger.authorize_contact(contact_id)?;
+        let raw_contact = self.state().storage.authorize_contact(contact_id)?;
         let _call = self.enter_world_call()?;
         crate::core::debug_checks::check_contact_valid_raw(raw_contact)?;
         let raw = unsafe { ffi::b3Contact_GetData(contact_id.into_raw()) };
-        let shape_id_a = self.state().ledger.resolve_shape(raw.shapeIdA)?;
-        let shape_id_b = self.state().ledger.resolve_shape(raw.shapeIdB)?;
+        let shape_id_a = self.state().storage.resolve_shape(raw.shapeIdA)?;
+        let shape_id_b = self.state().storage.resolve_shape(raw.shapeIdB)?;
         Ok(unsafe { ContactData::from_raw_parts(raw, contact_id, shape_id_a, shape_id_b) })
     }
 

@@ -1,21 +1,20 @@
 use super::*;
-use crate::core::foundation::{
-    BoundWorldSlotClaim, WorldSlotClaim, WorldSlotClassification, WorldSlotMutationGuard,
-};
+use crate::core::foundation::{WorldSlotClassification, WorldSlotMutationGuard};
 use crate::core::provenance::allocate_owner_token;
-use crate::core::wasm;
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 use crate::debug_draw::{create_debug_shape, destroy_debug_shape};
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-use crate::debug_draw::{
-    register_provider_debug_registry, take_provider_debug_error, unregister_provider_debug_registry,
-};
+use creation_transaction::{CreationGuard, CreationPhase};
 
+struct PreparedWorldDef(ffi::b3WorldDef);
 impl WorldDef {
-    fn create_native(&self, owner: &WorldOwner) -> ffi::b3WorldId {
+    fn prepare(&self) -> Result<PreparedWorldDef> {
+        self.validate()?;
+        self.validate_platform()?;
         let mut raw = unsafe { ffi::b3DefaultWorldDef() };
         raw.gravity = self.gravity.into_raw();
         raw.restitutionThreshold = self.restitution_threshold;
+        raw.restitutionIterations = self.restitution_iterations;
+        raw.enableRestitutionPropagation = self.enable_restitution_propagation;
+        raw.isotropicInertiaTolerance = self.isotropic_inertia_tolerance;
         raw.hitEventThreshold = self.hit_event_threshold;
         raw.contactHertz = self.contact_hertz;
         raw.contactDampingRatio = self.contact_damping_ratio;
@@ -31,47 +30,30 @@ impl WorldDef {
         raw.finishTask = None;
         raw.userTaskContext = std::ptr::null_mut();
         raw.userData = std::ptr::null_mut();
-        raw.createDebugShape = None;
-        raw.destroyDebugShape = None;
-        raw.userDebugShapeContext = std::ptr::null_mut();
-        if let Some(task_context) = owner.state._task_context.as_deref() {
-            task_system::install_callbacks(&mut raw, task_context);
-        }
-        if !wasm::is_provider_mode() {
-            #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
-            {
-                raw.createDebugShape = Some(create_debug_shape);
-                raw.destroyDebugShape = Some(destroy_debug_shape);
-                raw.userDebugShapeContext = (&*owner.state.debug_shapes)
-                    as *const DebugShapeRegistry
-                    as *mut std::ffi::c_void;
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        if owner.state.provider_debug_shapes_token != 0 {
-            unsafe {
-                ffi::boxddd_provider_debug_install_world_def(
-                    &mut raw,
-                    owner.state.provider_debug_shapes_token,
-                )
-            };
-        }
+        Ok(PreparedWorldDef(raw))
+    }
+}
+impl PreparedWorldDef {
+    fn create_native(self, owner: &WorldOwner) -> ffi::b3WorldId {
+        let mut raw = self.0;
+        raw.createDebugShape = Some(create_debug_shape);
+        raw.destroyDebugShape = Some(destroy_debug_shape);
+        raw.userDebugShapeContext =
+            (&*owner.state.debug_shapes) as *const DebugShapeRegistry as *mut std::ffi::c_void;
         unsafe { create_world_raw(&raw) }
     }
 }
 
-struct WorldBootstrapGuard<'a> {
+struct WorldBootstrap<'a> {
     owner: Option<Box<WorldOwner>>,
     foundation: &'static Foundation,
     slots: &'a mut WorldSlotMutationGuard,
     baseline_count: i32,
     callbacks_installed: bool,
-    armed: bool,
-    publishing: bool,
     slot_published: bool,
 }
 
-impl<'a> WorldBootstrapGuard<'a> {
+impl<'a> WorldBootstrap<'a> {
     fn new(
         owner: Box<WorldOwner>,
         foundation: &'static Foundation,
@@ -84,8 +66,6 @@ impl<'a> WorldBootstrapGuard<'a> {
             slots,
             baseline_count,
             callbacks_installed: false,
-            armed: true,
-            publishing: false,
             slot_published: false,
         }
     }
@@ -110,71 +90,9 @@ impl<'a> WorldBootstrapGuard<'a> {
     }
 }
 
-struct ClaimedWorldBootstrap<'a> {
-    guard: WorldBootstrapGuard<'a>,
-    claim: WorldSlotClaim,
-}
-
-impl<'a> ClaimedWorldBootstrap<'a> {
-    fn new(
-        owner: Box<WorldOwner>,
-        foundation: &'static Foundation,
-        slots: &'a mut WorldSlotMutationGuard,
-        claim: WorldSlotClaim,
-        baseline_count: i32,
-    ) -> Self {
-        Self {
-            guard: WorldBootstrapGuard::new(owner, foundation, slots, baseline_count),
-            claim,
-        }
-    }
-
-    fn bind(self) -> Result<BoundWorldBootstrap<'a>> {
-        let guard = self.guard;
-        let raw = guard.raw();
-        let claim = guard
-            .slots
-            .bind(self.claim, raw)
-            .ok_or(Error::NativeFailure)?;
-        Ok(BoundWorldBootstrap { guard, claim })
-    }
-}
-
-struct BoundWorldBootstrap<'a> {
-    guard: WorldBootstrapGuard<'a>,
-    claim: BoundWorldSlotClaim,
-}
-
-impl BoundWorldBootstrap<'_> {
-    fn install_callbacks(&mut self) {
-        self.guard.install_callbacks();
-    }
-
-    fn verify_postflight(&self) -> Result<()> {
-        self.guard.verify_postflight()
-    }
-
-    fn commit(mut self) -> Result<World> {
-        self.guard.publishing = true;
-        self.guard.slots.publish(self.claim);
-        self.guard.slot_published = true;
-        creation_transaction::inject_creation_failure(
-            creation_transaction::CreationStage::BeforeCommitDisarm,
-        )?;
-        self.guard.armed = false;
-        self.guard.publishing = false;
-        Ok(World {
-            owner: self.guard.owner.take(),
-        })
-    }
-}
-
-impl Drop for WorldBootstrapGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.publishing && !self.slot_published {
+impl WorldBootstrap<'_> {
+    fn rollback(&mut self, phase: CreationPhase) {
+        if phase == CreationPhase::Publishing && !self.slot_published {
             self.foundation.poison();
         }
         let Some(mut owner) = self.owner.take() else {
@@ -195,8 +113,9 @@ impl Drop for WorldBootstrapGuard<'_> {
         let slot_restored = !self.slot_published || self.slots.retire(raw);
         let compensated = !unsafe { ffi::b3World_IsValid(raw) }
             && unsafe { ffi::b3GetWorldCount() } == self.baseline_count
-            && slot_restored
-            && !creation_transaction::force_compensation_mismatch();
+            && slot_restored;
+        #[cfg(test)]
+        let compensated = compensated && !creation_transaction::force_compensation_mismatch();
         if !compensated {
             self.foundation.poison();
             std::mem::forget(owner);
@@ -209,29 +128,18 @@ impl Drop for WorldBootstrapGuard<'_> {
 impl World {
     pub(crate) fn create(foundation: &'static Foundation, def: WorldDef) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        def.validate()?;
-        def.validate_platform()?;
         let foundation_lease = foundation.acquire_ordinary()?;
+        let def = def.prepare()?;
         let owner_token = allocate_owner_token()?;
 
-        let ledger = WorldLedger::new(owner_token);
-        let callback_index = ledger.callback_index();
+        let storage = WorldStorage::new(owner_token);
+        let callback_index = storage.callback_index();
         let callbacks = WorldCallbacks::new(callback_index.clone());
         let debug_shapes = Box::new(DebugShapeRegistry::new(
             callback_index,
             callbacks.invocation_slot(),
         ));
-        let task_system = def.task_system.clone();
-        let task_context = task_system.as_ref().map(|task_system| {
-            task_system::InstalledTaskContext::new(task_system, callbacks.invocation_slot())
-        });
         let mut slot_guard = crate::core::foundation::world_slot_mutation_lock();
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        let provider_debug_shapes_token = if wasm::is_provider_mode() {
-            register_provider_debug_registry(&debug_shapes).ok_or(Error::ProviderCallbackFailed)?
-        } else {
-            0
-        };
 
         let mut owner = Box::new(WorldOwner {
             raw: ffi::b3WorldId {
@@ -239,17 +147,16 @@ impl World {
                 generation: 0,
             },
             state: WorldState {
+                query_scratch: QueryScratch::default(),
+                draw_scratch: Vec::new(),
                 phase: WorldPhase::Live,
                 poisoned: Cell::new(false),
-                ledger,
+                storage,
                 backing_quarantine: Vec::new(),
                 callbacks,
                 event_scratch: EventScratch::default(),
-                _task_context: task_context,
                 active_recording: None,
                 debug_shapes,
-                #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-                provider_debug_shapes_token,
             },
             _foundation_lease: foundation_lease,
             _not_send_sync: PhantomData,
@@ -301,36 +208,40 @@ impl World {
             return Err(Error::FoundationPoisoned);
         }
 
-        let bootstrap =
-            ClaimedWorldBootstrap::new(owner, foundation, &mut slot_guard, claim, baseline_count);
+        let mut bootstrap = CreationGuard::new(
+            WorldBootstrap::new(owner, foundation, &mut slot_guard, baseline_count),
+            WorldBootstrap::rollback,
+        );
+        #[cfg(test)]
         creation_transaction::inject_creation_failure(
             creation_transaction::CreationStage::AfterClaim,
         )?;
-        let mut bootstrap = bootstrap.bind()?;
+        let bound = bootstrap
+            .value
+            .slots
+            .bind(claim, raw)
+            .ok_or(Error::NativeFailure)?;
+        #[cfg(test)]
         creation_transaction::inject_creation_failure(
             creation_transaction::CreationStage::AfterBind,
         )?;
-        bootstrap.verify_postflight()?;
-        bootstrap.install_callbacks();
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-        if let Some(error) = take_provider_debug_error(
-            bootstrap
-                .guard
-                .owner
-                .as_ref()
-                .expect("bootstrap owner is present")
-                .state
-                .provider_debug_shapes_token,
-        ) {
-            return Err(error);
-        }
+        bootstrap.value.verify_postflight()?;
+        bootstrap.value.install_callbacks();
+        #[cfg(test)]
         creation_transaction::inject_creation_failure(
             creation_transaction::CreationStage::AfterPostflight,
         )?;
+        #[cfg(test)]
         creation_transaction::inject_creation_failure(
             creation_transaction::CreationStage::BeforePublish,
         )?;
-        bootstrap.commit()
+        bootstrap.commit(|state| {
+            state.slots.publish(bound);
+            state.slot_published = true;
+        })?;
+        Ok(World {
+            owner: bootstrap.value.owner.take(),
+        })
     }
 }
 
@@ -366,14 +277,8 @@ impl Drop for World {
 
 fn cleanup_unpublished_world(owner: &mut WorldOwner) {
     owner.state.debug_shapes.clear_all();
-    owner.state.ledger.finish_drop();
+    owner.state.storage.finish_drop();
     owner.state.backing_quarantine.clear();
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    if owner.state.provider_debug_shapes_token != 0 {
-        let _ = take_provider_debug_error(owner.state.provider_debug_shapes_token);
-        unregister_provider_debug_registry(owner.state.provider_debug_shapes_token);
-        owner.state.provider_debug_shapes_token = 0;
-    }
     owner.state.phase = WorldPhase::Destroyed;
 }
 
@@ -389,10 +294,6 @@ fn shutdown_world(owner: Box<WorldOwner>) {
     }
     owner.state.phase = WorldPhase::Dropping;
     let debug_failure_generation = owner.state.debug_shapes.failure_generation();
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    if owner.state.provider_debug_shapes_token != 0 {
-        let _ = take_provider_debug_error(owner.state.provider_debug_shapes_token);
-    }
     let (retired_callbacks, destroyed) = {
         let mut slot_guard = crate::core::foundation::world_slot_mutation_lock();
         if !slot_guard.contains(raw) {
@@ -425,20 +326,10 @@ fn shutdown_world(owner: Box<WorldOwner>) {
         return;
     }
     owner.state.debug_shapes.clear_all();
-    owner.state.ledger.finish_drop();
+    owner.state.storage.finish_drop();
     owner.state.backing_quarantine.clear();
     let mut cleanup_failed =
         owner.state.debug_shapes.failure_generation() != debug_failure_generation;
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    {
-        cleanup_failed |=
-            take_provider_debug_error(owner.state.provider_debug_shapes_token).is_some();
-    }
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    if owner.state.provider_debug_shapes_token != 0 {
-        unregister_provider_debug_registry(owner.state.provider_debug_shapes_token);
-        owner.state.provider_debug_shapes_token = 0;
-    }
     owner.state.phase = WorldPhase::Destroyed;
     cleanup_failed |= retired_callbacks
         .expect("valid World destruction retired callbacks")
@@ -454,8 +345,6 @@ fn shutdown_world(owner: Box<WorldOwner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    use crate::debug_draw::provider_debug_registry_count;
     use crate::world::creation_transaction::{
         CreationStage, force_creation_failure, force_next_compensation_mismatch,
     };
@@ -470,7 +359,8 @@ mod tests {
 
     #[test]
     fn native_world_creation_is_a_complete_operation() {
-        let _: fn(&WorldDef, &WorldOwner) -> ffi::b3WorldId = WorldDef::create_native;
+        let _: fn(PreparedWorldDef, &WorldOwner) -> ffi::b3WorldId =
+            PreparedWorldDef::create_native;
     }
 
     #[test]
@@ -495,8 +385,6 @@ mod tests {
             let foundation = foundation();
             let baseline = unsafe { ffi::b3GetWorldCount() };
             let activity_baseline = foundation.activity();
-            #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-            let provider_registry_baseline = provider_debug_registry_count();
             force_creation_failure(stage);
             assert_eq!(
                 foundation.create_world(foundation.world_def()).unwrap_err(),
@@ -504,15 +392,11 @@ mod tests {
             );
             assert_eq!(unsafe { ffi::b3GetWorldCount() }, baseline);
             assert_eq!(foundation.activity(), activity_baseline);
-            #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-            assert_eq!(provider_debug_registry_count(), provider_registry_baseline);
             let world = foundation.create_world(foundation.world_def()).unwrap();
             assert_eq!(unsafe { ffi::b3GetWorldCount() }, baseline + 1);
             drop(world);
             assert_eq!(unsafe { ffi::b3GetWorldCount() }, baseline);
             assert_eq!(foundation.activity(), activity_baseline);
-            #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-            assert_eq!(provider_debug_registry_count(), provider_registry_baseline);
         }
     }
 

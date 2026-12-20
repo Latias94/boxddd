@@ -27,6 +27,10 @@ pub struct ManifoldPoint {
     pub feature_id: u32,
     /// Triangle index for mesh or height-field contacts, or Box3D's sentinel value.
     pub triangle_index: i32,
+    /// Feature on the contact triangle.
+    pub triangle_feature: u8,
+    /// Native mesh contact flags.
+    pub mesh_flags: u8,
     /// Whether this contact point persisted from the previous step.
     pub persisted: bool,
 }
@@ -45,6 +49,8 @@ impl ManifoldPoint {
             normal_velocity: raw.normalVelocity,
             feature_id: raw.featureId,
             triangle_index: raw.triangleIndex,
+            triangle_feature: raw.triangleFeature,
+            mesh_flags: raw.meshFlags,
             persisted: raw.persisted,
         }
     }

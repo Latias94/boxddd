@@ -8,6 +8,7 @@ fn aabb(lower: impl Into<Vec3>, upper: impl Into<Vec3>) -> Aabb {
 }
 
 fn main() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
     let mut tree = DynamicTree::new()?;
 
     let crate_proxy = tree.create_proxy_with_category_bits(

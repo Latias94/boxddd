@@ -1,6 +1,7 @@
 use boxddd::prelude::*;
 
 fn main() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
     let box_hull = BoxHull::cube(0.5)?;
     let left_material = SurfaceMaterial {
         user_material_id: 10,
@@ -49,13 +50,6 @@ fn main() -> boxddd::Result<()> {
     })?;
     println!("first visitor hit: {first_hit:?}");
 
-    let bytes = compound.into_bytes()?;
-    println!("compound byte owner holds {} byte(s)", bytes.byte_count());
-    let restored = bytes.into_compound()?;
-    println!(
-        "restored compound has {} child shape(s)",
-        restored.child_count()
-    );
-
+    println!("native compound size: {} bytes", compound.byte_count());
     Ok(())
 }

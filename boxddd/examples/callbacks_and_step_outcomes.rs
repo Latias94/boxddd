@@ -18,14 +18,14 @@ fn main() -> boxddd::Result<()> {
         foundation
             .world_def_builder()
             .gravity(Vec3::new(0.0, -10.0, 0.0))
-            .build()?,
+            .build(),
     )?;
 
     let ground = world.create_body(
         foundation
             .body_def_builder()
             .position([0.0, -0.5, 0.0])
-            .build()?,
+            .build(),
     )?;
     let ground_shape = world.create_hull_shape(
         ground,
@@ -34,7 +34,7 @@ fn main() -> boxddd::Result<()> {
             .friction(0.4)
             .user_material_id(11)
             .enable_custom_filtering(true)
-            .build()?,
+            .build(),
         &BoxHull::new(8.0, 0.5, 8.0)?,
     )?;
 
@@ -43,7 +43,7 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 2.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     let ball_shape = world.create_sphere_shape(
         ball,
@@ -55,7 +55,7 @@ fn main() -> boxddd::Result<()> {
             .user_material_id(7)
             .enable_custom_filtering(true)
             .enable_pre_solve_events(true)
-            .build()?,
+            .build(),
         &Sphere::new(Vec3::ZERO, 0.5),
     )?;
 
@@ -133,7 +133,7 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 2.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_sphere_shape(
         probe,
@@ -141,13 +141,13 @@ fn main() -> boxddd::Result<()> {
             .shape_def_builder()
             .density(1.0)
             .enable_custom_filtering(true)
-            .build()?,
+            .build(),
         &Sphere::new(Vec3::ZERO, 0.5),
     )?;
 
     let mut contained_failure = None;
     for _ in 0..90 {
-        let outcome = world.step_outcome(1.0 / 60.0, 4)?;
+        let outcome = world.step(1.0 / 60.0, 4)?;
         if outcome.post_step_error().is_some() {
             contained_failure = Some(outcome);
             break;
@@ -171,12 +171,12 @@ fn main() -> boxddd::Result<()> {
     );
 
     world.clear_custom_filter()?;
-    let recovered = world.step_outcome(1.0 / 60.0, 4)?;
+    let recovered = world.step(1.0 / 60.0, 4)?;
     assert_eq!(recovered.post_step_error(), None);
     recovered.into_result()?;
     println!("callback cleared; the next native step completed without a post-step error");
 
-    match world.step_outcome(-1.0, 4) {
+    match world.step(-1.0, 4) {
         Err(error @ Error::InvalidValue { .. }) => {
             println!("step rejected before native advancement: {error}");
         }
@@ -190,7 +190,7 @@ fn main() -> boxddd::Result<()> {
 fn advance_and_project(world: &mut World) -> boxddd::Result<()> {
     // The outer Result covers admission before Box3D advances. StepOutcome
     // retains callback or task failures found after the irreversible native step.
-    let outcome = world.step_outcome(1.0 / 60.0, 4)?;
+    let outcome = world.step(1.0 / 60.0, 4)?;
     if let Some(error) = outcome.post_step_error() {
         eprintln!("native simulation advanced before reporting: {error}");
     }

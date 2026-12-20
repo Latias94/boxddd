@@ -45,7 +45,7 @@ fn main() -> boxddd::Result<()> {
         foundation
             .body_def_builder()
             .position([0.0, 0.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         wall,
@@ -61,16 +61,16 @@ fn main() -> boxddd::Result<()> {
             .linear_velocity([60.0, 0.0, 0.0])
             .gravity_scale(0.0)
             .bullet(true)
-            .build()?,
+            .build(),
     )?;
     world.create_sphere_shape(
         bullet,
-        &foundation.shape_def_builder().density(1.0).build()?,
+        &foundation.shape_def_builder().density(1.0).build(),
         &Sphere::new(Vec3::ZERO, 0.15),
     )?;
 
     for _ in 0..10 {
-        world.step(1.0 / 120.0, 4)?;
+        world.step(1.0 / 120.0, 4)?.into_result()?;
     }
 
     println!(

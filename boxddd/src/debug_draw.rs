@@ -1,39 +1,17 @@
-#![cfg_attr(all(target_arch = "wasm32", boxddd_wasm_provider), allow(dead_code))]
-
 use crate::core::foundation::ReplayLease;
 use crate::core::{callback_state, validation};
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-use crate::error::Error;
 use crate::error::Result;
 use crate::shapes::ShapeType;
 use crate::types::{Aabb, Plane, Pos, ShapeId, Transform, Vec3, WorldTransform};
 use crate::world::World;
-use crate::world::ledger::CallbackProvenanceIndex;
+use crate::world::storage::CallbackProvenanceIndex;
 use boxddd_sys::ffi;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::mem;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
-
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-mod provider;
-
-#[cfg(all(test, target_arch = "wasm32", boxddd_wasm_provider))]
-pub(crate) use provider::provider_debug_registry_count;
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-pub(crate) use provider::{
-    ProviderDebugFrameGuard, register_provider_debug_registry, take_provider_debug_error,
-    unregister_provider_debug_registry,
-};
-#[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-pub use provider::{
-    boxddd_debug_draw_bounds, boxddd_debug_draw_box, boxddd_debug_draw_capsule,
-    boxddd_debug_draw_point, boxddd_debug_draw_segment, boxddd_debug_draw_shape,
-    boxddd_debug_draw_sphere, boxddd_debug_draw_string, boxddd_debug_draw_transform,
-    boxddd_debug_report_error, boxddd_debug_shape_create, boxddd_debug_shape_destroy,
-};
+use std::sync::Arc;
 
 /// Packed Box3D debug color.
 ///
@@ -137,7 +115,7 @@ pub struct DebugShapeAsset {
     /// Box3D shape kind.
     pub shape_type: ShapeType,
     /// Owned renderer-agnostic geometry snapshot.
-    pub geometry: DebugShapeGeometry,
+    pub geometry: Arc<DebugGeometry>,
 }
 
 /// Lifecycle event for persistent debug shape assets.
@@ -203,9 +181,9 @@ pub struct DebugCompoundChild {
     /// Transform from compound-local space to child-local space.
     pub transform: Transform,
     /// Material indices reported by Box3D for this child.
-    pub material_indices: [i32; ffi::B3_MAX_COMPOUND_MESH_MATERIALS as usize],
+    pub material_indices: Vec<u16>,
     /// Owned child geometry.
-    pub geometry: DebugShapeGeometry,
+    pub geometry: DebugGeometry,
 }
 
 /// Renderer-agnostic owned geometry for persistent debug shapes.
@@ -368,6 +346,8 @@ pub enum DebugDrawCommand {
 /// the renderer cache when that world is dropped or replaced even if no later frame is collected.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugDrawFrame {
+    /// Last asset revision included in this frame.
+    pub revision: u64,
     /// Persistent shape lifecycle events emitted since the previous drain.
     pub events: Vec<DebugShapeEvent>,
     /// Immediate draw commands for the current frame.
@@ -379,6 +359,7 @@ pub struct DebugDrawFrame {
 impl DebugDrawFrame {
     /// Clears all events, commands, and diagnostics while preserving capacity.
     pub fn clear(&mut self) {
+        self.revision = 0;
         self.events.clear();
         self.commands.clear();
         self.diagnostics.clear();
@@ -394,11 +375,10 @@ impl DebugDrawFrame {
 /// frame inside the sink when needed.
 ///
 /// Sink methods run in Box3D callback context, so safe API reentry returns
-/// [`Error::InCallback`]. On unwind-capable targets, the first sink panic is
+/// [`crate::Error::InCallback`]. On unwind-capable targets, the first sink panic is
 /// contained, later sink calls are suppressed, and [`World::debug_draw`]
-/// returns [`Error::CallbackPanicked`]. `panic=abort` targets cannot contain a
-/// panic. Custom Rust sinks are unavailable in provider-mode WASM; use frame
-/// collection there.
+/// returns [`crate::Error::CallbackPanicked`]. `panic=abort` targets cannot contain a
+/// panic.
 pub trait DebugDraw {
     /// Draws a persistent shape outline.
     fn draw_shape(
@@ -498,7 +478,7 @@ impl Default for DebugDrawOptions {
 }
 
 pub(crate) struct DebugShapeRegistry {
-    inner: RefCell<DebugShapeStore>,
+    inner: RefCell<DebugAssetStore>,
     provenance: CallbackProvenanceIndex,
     failures: callback_state::CallbackInvocationSlot,
     poisoned: Cell<bool>,
@@ -507,11 +487,17 @@ pub(crate) struct DebugShapeRegistry {
     panic_next_native_callback: Cell<bool>,
 }
 
+/// Shared geometry for renderers. Cloning an asset only increments a reference count.
+pub type DebugGeometry = DebugShapeGeometry;
+
+/// Persistent debug assets owned by one world. Cursors are local to this store.
 #[derive(Default)]
-struct DebugShapeStore {
+pub struct DebugAssetStore {
+    revision: u64,
+    frame_cursor: u64,
     slots: Vec<DebugShapeSlot>,
     free: Vec<usize>,
-    events: Vec<DebugShapeEvent>,
+    history: std::collections::VecDeque<DebugShapeEvent>,
     diagnostics: Vec<DebugDrawDiagnostic>,
     cleared: bool,
 }
@@ -528,7 +514,7 @@ impl fmt::Debug for DebugShapeRegistry {
         f.debug_struct("DebugShapeRegistry")
             .field("slots", &inner.slots.len())
             .field("free", &inner.free.len())
-            .field("pending_events", &inner.events.len())
+            .field("pending_events", &inner.history.len())
             .field("pending_diagnostics", &inner.diagnostics.len())
             .finish()
     }
@@ -545,7 +531,7 @@ impl DebugShapeRegistry {
         failures: callback_state::CallbackInvocationSlot,
     ) -> Self {
         Self {
-            inner: RefCell::new(DebugShapeStore::default()),
+            inner: RefCell::new(DebugAssetStore::default()),
             provenance,
             failures,
             poisoned: Cell::new(false),
@@ -556,14 +542,14 @@ impl DebugShapeRegistry {
     }
 
     fn invoke_native_callback<R: Copy>(&self, fallback: R, callback: impl FnOnce() -> R) -> R {
-        match catch_unwind(AssertUnwindSafe(|| {
+        match callback_state::contain_panic(|| {
             let _guard = callback_state::CallbackGuard::enter();
             #[cfg(test)]
             if self.panic_next_native_callback.replace(false) {
                 panic!("injected debug-shape callback panic");
             }
             callback()
-        })) {
+        }) {
             Ok(value) => value,
             Err(_) => {
                 self.record_callback_failure(callback_state::CallbackFailure::Panicked);
@@ -610,10 +596,10 @@ impl DebugShapeRegistry {
             handle,
             shape_id: snapshot.shape_id,
             shape_type: snapshot.shape_type,
-            geometry: snapshot.geometry,
+            geometry: Arc::new(snapshot.geometry),
         };
         store.slots[handle.index as usize].asset = Some(asset.clone());
-        store.events.push(DebugShapeEvent::Created(asset));
+        store.record(DebugShapeEvent::Created(asset));
         Some(handle)
     }
 
@@ -638,18 +624,10 @@ impl DebugShapeRegistry {
 
     pub(crate) fn drain_into(&self, frame: &mut DebugDrawFrame) {
         let mut store = self.inner.borrow_mut();
-        frame.events.append(&mut store.events);
+        frame.revision = store.revision;
+        store.append_changes(store.frame_cursor, &mut frame.events);
+        store.frame_cursor = store.revision;
         frame.diagnostics.append(&mut store.diagnostics);
-    }
-
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    fn push_diagnostic(&self, message: impl Into<String>) {
-        self.inner
-            .borrow_mut()
-            .diagnostics
-            .push(DebugDrawDiagnostic {
-                message: message.into(),
-            });
     }
 
     pub(crate) fn clear_all(&self) {
@@ -662,14 +640,64 @@ impl DebugShapeRegistry {
         let slot_len = store.slots.len();
         store.free.clear();
         store.free.extend(0..slot_len);
-        store.events.clear();
+        store.history.clear();
         store.diagnostics.clear();
-        store.events.push(DebugShapeEvent::ClearAll);
+        store.record(DebugShapeEvent::ClearAll);
         store.cleared = true;
     }
 }
 
-impl DebugShapeStore {
+impl DebugAssetStore {
+    /// Cursor to retain after applying a snapshot or changes from this store.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// All live assets, including those created before the last draw.
+    pub fn snapshot(&self) -> Vec<DebugShapeAsset> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.asset.clone())
+            .collect()
+    }
+    /// Ordered changes after `revision`. Expired or future cursors receive a
+    /// `ClearAll` followed by a complete snapshot, so recovery is lossless.
+    pub fn changes_since(&self, revision: u64) -> Vec<DebugShapeEvent> {
+        let mut events = Vec::new();
+        self.append_changes(revision, &mut events);
+        events
+    }
+    fn append_changes(&self, revision: u64, out: &mut Vec<DebugShapeEvent>) {
+        if let Some(count) = self
+            .revision
+            .checked_sub(revision)
+            .filter(|&count| count <= self.history.len() as u64)
+        {
+            out.extend(
+                self.history
+                    .range(self.history.len() - count as usize..)
+                    .cloned(),
+            );
+        } else {
+            out.push(DebugShapeEvent::ClearAll);
+            out.extend(
+                self.slots
+                    .iter()
+                    .filter_map(|slot| slot.asset.clone())
+                    .map(DebugShapeEvent::Created),
+            );
+        }
+    }
+    fn record(&mut self, event: DebugShapeEvent) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("debug revision exhausted");
+        if self.history.len() == 1024 {
+            self.history.pop_front();
+        }
+        self.history.push_back(event);
+    }
+
     fn alloc_handle(&mut self) -> DebugShapeHandle {
         self.cleared = false;
         if let Some(index) = self.free.pop() {
@@ -710,7 +738,7 @@ impl DebugShapeStore {
 
         slot.asset = None;
         slot.generation = next_generation(slot.generation);
-        self.events.push(DebugShapeEvent::Destroyed { handle });
+        self.record(DebugShapeEvent::Destroyed { handle });
         self.free.push(handle.index as usize);
         true
     }
@@ -722,7 +750,6 @@ const fn next_generation(current: u32) -> u32 {
     if next == 0 { 1 } else { next }
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 pub(crate) unsafe extern "C" fn create_debug_shape(
     debug_shape: *const ffi::b3DebugShape,
     user_context: *mut c_void,
@@ -740,7 +767,6 @@ pub(crate) unsafe extern "C" fn create_debug_shape(
     })
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 pub(crate) unsafe extern "C" fn destroy_debug_shape(
     user_shape: *mut c_void,
     user_context: *mut c_void,
@@ -755,10 +781,10 @@ pub(crate) unsafe extern "C" fn destroy_debug_shape(
             registry.destroy_native_resource(resource);
         });
     } else {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = callback_state::contain_panic(|| {
             let _guard = callback_state::CallbackGuard::enter();
             drop(unsafe { Box::from_raw(user_shape as *mut DebugShapeResource) });
-        }));
+        });
     }
 }
 
@@ -1037,12 +1063,12 @@ unsafe fn snapshot_height_field(
             let index12 = index11 + 1;
             let index21 = ((row + 1) * height_field.columnCount + column) as u32;
             let index22 = index21 + 1;
-            let first = if height_field.clockwise {
+            let first = if height_field.clockwise != 0 {
                 [index11, index12, index21]
             } else {
                 [index11, index21, index12]
             };
-            let second = if height_field.clockwise {
+            let second = if height_field.clockwise != 0 {
                 [index22, index21, index12]
             } else {
                 [index22, index12, index21]
@@ -1085,9 +1111,17 @@ unsafe fn snapshot_compound_ptr(
     let mut children = Vec::with_capacity(total as usize);
     for index in 0..total {
         let child = unsafe { ffi::b3GetCompoundChild(compound, index) };
+        if child.materialIndices.is_null()
+            || !(1..=crate::MAX_COMPOUND_MESH_MATERIALS as i32).contains(&child.materialCount)
+        {
+            return Err("invalid compound material table");
+        }
         children.push(DebugCompoundChild {
             transform: Transform::from_raw(child.transform),
-            material_indices: child.materialIndices,
+            material_indices: unsafe {
+                slice::from_raw_parts(child.materialIndices, child.materialCount as usize)
+            }
+            .to_vec(),
             geometry: unsafe { snapshot_child_shape(child)? },
         });
     }
@@ -1178,6 +1212,13 @@ pub(crate) struct CollectDebugDraw<'a> {
 impl<'a> CollectDebugDraw<'a> {
     pub(crate) fn new(commands: &'a mut Vec<DebugDrawCommand>) -> Self {
         Self { commands, len: 0 }
+    }
+
+    pub(crate) fn appending(commands: &'a mut Vec<DebugDrawCommand>) -> Self {
+        Self {
+            len: commands.len(),
+            commands,
+        }
     }
 
     pub(crate) fn finish(self) {
@@ -1435,15 +1476,7 @@ pub(crate) fn with_debug_draw(
     invoke: impl FnOnce(&mut ffi::b3DebugDraw) -> Result<()>,
 ) -> Result<()> {
     callback_state::check_not_in_callback()?;
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    {
-        let _ = (drawer, options, invoke);
-        Err(Error::UnsupportedOnWasm)
-    }
-    #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
-    {
-        with_debug_draw_context(drawer, options, invoke)
-    }
+    with_debug_draw_context(drawer, options, invoke)
 }
 
 pub(crate) fn with_replay_debug_draw(
@@ -1453,19 +1486,12 @@ pub(crate) fn with_replay_debug_draw(
     invoke: impl FnOnce(&mut ffi::b3DebugDraw) -> Result<()>,
 ) -> Result<()> {
     callback_state::check_not_in_callback()?;
-    #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
-    {
-        let _ = (drawer, options, lease, invoke);
-        Err(Error::UnsupportedOnWasm)
-    }
-    #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
     {
         let _call = lease.enter_call()?;
         with_debug_draw_context(drawer, options, invoke)
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 fn with_debug_draw_context(
     drawer: &mut dyn DebugDraw,
     options: DebugDrawOptions,
@@ -1506,6 +1532,38 @@ fn validate_options(options: DebugDrawOptions) -> Result<()> {
 }
 
 impl World {
+    /// Borrows the per-world asset store after drawing. Each renderer can track
+    /// its own cursor independently from the frame events.
+    ///
+    /// ```
+    /// # use boxddd::{DebugShapeEvent, Foundation};
+    /// # let f = Foundation::initialize_default()?;
+    /// # let mut world = f.create_world(f.world_def())?;
+    /// # let mut cache = std::collections::HashMap::new();
+    /// # let mut revision = 0;
+    /// let frame = world.debug_draw_frame(Default::default())?;
+    /// let assets = world.debug_assets();
+    /// if cache.is_empty() {
+    ///     for asset in assets.snapshot() {
+    ///         cache.insert(asset.handle, asset.geometry);
+    ///     }
+    /// } else {
+    ///     for change in assets.changes_since(revision) {
+    ///         match change {
+    ///             DebugShapeEvent::Created(asset) => { cache.insert(asset.handle, asset.geometry); }
+    ///             DebugShapeEvent::Destroyed { handle } => { cache.remove(&handle); }
+    ///             DebugShapeEvent::ClearAll => cache.clear(),
+    ///         }
+    ///     }
+    /// }
+    /// revision = assets.revision();
+    /// assert_eq!(revision, frame.revision);
+    /// # Ok::<(), boxddd::Error>(())
+    /// ```
+    pub fn debug_assets(&self) -> std::cell::Ref<'_, DebugAssetStore> {
+        self.state().debug_shapes.inner.borrow()
+    }
+
     /// Collects a lifecycle-aware, owned debug draw frame.
     ///
     /// Pending persistent-shape events are drained into the frame. Apply them in order before the
@@ -1513,8 +1571,7 @@ impl World {
     /// world coordinates, while geometry in [`DebugShapeAsset`] remains local to the shape. Box3D
     /// traversal order is not part of this API's contract.
     ///
-    /// Provider-mode WASM supports this method through the debug-draw frame bridge. The returned
-    /// frame contains no native borrows and may be retained independently of the world, although
+    /// The frame contains no native borrows and may be retained independently of the world, although
     /// its source [`ShapeId`] values can later become stale. [`DebugShapeHandle`] values remain
     /// scoped to that world's lifetime and must not key a cache shared with another world.
     pub fn debug_draw_frame(&mut self, options: DebugDrawOptions) -> Result<DebugDrawFrame> {
@@ -1525,56 +1582,33 @@ impl World {
 
     /// Collects a lifecycle-aware debug draw frame into `out`.
     ///
-    /// `out` is cleared first while retaining its allocations. This call consumes pending
-    /// persistent-shape lifecycle events, so callers maintaining a renderer cache must process the
-    /// returned `events` before `commands` rather than discarding the frame. On error, `out` may
-    /// contain partial commands, events, or diagnostics collected before the failure.
-    ///
-    /// This is the reusable-buffer form of [`Self::debug_draw_frame`] and has the same coordinate,
-    /// ownership, traversal, and provider semantics.
+    /// Only a successful draw advances the frame cursor. A failed draw
+    /// leaves the previous frame and all pending changes available for retry.
     pub fn debug_draw_frame_into(
         &mut self,
         out: &mut DebugDrawFrame,
         options: DebugDrawOptions,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        #[cfg(all(target_arch = "wasm32", boxddd_wasm_provider))]
+
         {
-            out.clear();
-            validate_options(options)?;
-
-            let token = self.state().provider_debug_shapes_token;
-            if token == 0 {
-                return Err(Error::UnsupportedOnWasm);
-            }
-
-            let owner_call_frame = callback_state::OwnerCallFrame::enter();
-            let frame_guard = ProviderDebugFrameGuard::new(token, &mut out.commands);
-            let result = {
-                let _call = self.enter_world_call()?;
-                let mut draw = unsafe { ffi::b3DefaultDebugDraw() };
-                unsafe { ffi::boxddd_provider_debug_init_draw(&mut draw, token) };
-                apply_options(&mut draw, options, token as usize as *mut c_void);
-                unsafe { ffi::b3World_Draw(self.raw(), &mut draw, options.mask_bits) };
-                Ok(())
-            };
-            drop(frame_guard);
-
-            let result = result.and_then(|()| match take_provider_debug_error(token) {
-                Some(error) => Err(error),
-                None => Ok(()),
-            });
-            self.state().debug_shapes.drain_into(out);
-            drop(owner_call_frame);
-            result
-        }
-        #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
-        {
-            out.clear();
-            let mut collector = CollectDebugDraw::new(&mut out.commands);
+            // Release the state borrow across the native call.
+            let mut commands = std::mem::take(&mut self.state_mut().draw_scratch);
+            let mut collector = CollectDebugDraw::new(&mut commands);
             let result = self.debug_draw(&mut collector, options);
             collector.finish();
-            self.state().debug_shapes.drain_into(out);
+            if result.is_ok() {
+                if out.commands.capacity() > commands.capacity() {
+                    out.commands.clear();
+                    out.commands.append(&mut commands);
+                } else {
+                    std::mem::swap(&mut out.commands, &mut commands);
+                }
+                out.events.clear();
+                out.diagnostics.clear();
+                self.state().debug_shapes.drain_into(out);
+            }
+            self.state_mut().draw_scratch = commands;
             result
         }
     }
@@ -1583,13 +1617,11 @@ impl World {
     ///
     /// The sink is borrowed only for this call and receives callbacks in Box3D's unspecified world
     /// traversal order. Positions and transforms are in world coordinates. Safe API calls made
-    /// reentrantly by the sink return [`Error::InCallback`]. On unwind-capable targets, the first
+    /// reentrantly by the sink return [`crate::Error::InCallback`]. On unwind-capable targets, the first
     /// sink panic is contained, later callbacks are suppressed, and this method returns
-    /// [`Error::CallbackPanicked`]; `panic=abort` targets cannot contain it.
+    /// [`crate::Error::CallbackPanicked`]; `panic=abort` targets cannot contain it.
     ///
     /// This low-level path does not expose owned persistent-shape lifecycle assets. Prefer
-    /// [`Self::debug_draw_frame`] for renderer integration. Provider-mode WASM cannot invoke a
-    /// Rust-owned custom sink and returns [`Error::UnsupportedOnWasm`] before traversal.
     pub fn debug_draw(
         &mut self,
         drawer: &mut impl DebugDraw,
@@ -1603,7 +1635,7 @@ impl World {
     }
 }
 
-#[cfg(all(test, not(all(target_arch = "wasm32", boxddd_wasm_provider))))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Error, Foundation, Sphere};
