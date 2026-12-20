@@ -285,7 +285,7 @@ pub(crate) enum CallbackFailure {
 }
 
 impl CallbackFailure {
-    fn into_error(self) -> Error {
+    pub(crate) fn into_error(self) -> Error {
         match self {
             Self::Panicked => Error::CallbackPanicked,
             Self::InvalidHandle | Self::InvalidNativeInput => Error::NativeFailure,

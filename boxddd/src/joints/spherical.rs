@@ -25,10 +25,10 @@ impl World {
         })
     }
 
-    /// Tries to set the cone limit angle, in radians, on a spherical joint.
+    /// Sets the spherical cone limit in radians within `[0, pi / 2]`.
     pub fn set_spherical_joint_cone_limit(&mut self, joint_id: JointId, angle: f32) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::nonnegative("spherical_joint.cone_angle", angle)?;
+        validate_spherical_cone_angle(angle)?;
         family_method!(self, joint_id, JointType::Spherical, {
             unsafe { ffi::b3SphericalJoint_SetConeLimit(joint_id.into_raw(), angle) };
         })

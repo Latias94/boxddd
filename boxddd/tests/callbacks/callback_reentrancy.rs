@@ -32,12 +32,25 @@ fn wait_with_watchdog(mut child: Child, case: &str) {
 }
 
 fn run_case(case: &str) {
+    run_child(
+        "callback_reentrancy::callback_reentrancy_subprocess_case",
+        case,
+    );
+}
+
+// Tests that inspect process-wide native counts or acquire exclusive replay
+// must also be isolated under the parallel libtest harness.
+pub(super) fn run_isolated(test: &str, check: impl FnOnce() -> boxddd::Result<()>) {
+    if std::env::var(CASE_ENV).as_deref() == Ok(test) {
+        check().unwrap();
+    } else {
+        run_child(test, test);
+    }
+}
+
+fn run_child(test: &str, case: &str) {
     let child = Command::new(std::env::current_exe().expect("current test executable"))
-        .args([
-            "--exact",
-            "callback_reentrancy::callback_reentrancy_subprocess_case",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(CASE_ENV, case)
         .spawn()
         .expect("callback subprocess should start");

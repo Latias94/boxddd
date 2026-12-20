@@ -6,8 +6,9 @@ impl World {
     ///
     /// This runs collision detection, integration, and constraint solving. The
     /// `time_step` should normally be fixed, and `sub_step_count` controls solver
-    /// accuracy. An outer error means Box3D did not step. After advancement,
-    /// inspect the outcome or use `world.step(dt, 4)?.into_result()?` to
+    /// accuracy and must be in `1..=1024`. An outer error means Box3D did not
+    /// step. After advancement, inspect the outcome or use
+    /// `world.step(dt, 4)?.into_result()?` to
     /// propagate failures reported by callbacks.
     #[inline]
     pub fn step(&mut self, time_step: f32, sub_step_count: i32) -> Result<StepOutcome> {
@@ -23,7 +24,9 @@ impl World {
     ) -> Result<StepOutcome> {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("world.step.time_step", time_step)?;
-        if sub_step_count < 0 {
+        // Leave headroom for multiple solver stages per sub-step in Box3D's
+        // 16-bit synchronization indices.
+        if !(1..=1024).contains(&sub_step_count) {
             return Err(validation::invalid(
                 "world.step.sub_step_count",
                 InvalidValueReason::OutOfRange,
@@ -38,7 +41,14 @@ impl World {
                 .state()
                 .callbacks
                 .install_invocation(invocation.clone())?;
+            let recording = self.state().active_recording.as_deref();
+            if let Some(recording) = recording {
+                recording.begin_step();
+            }
             drive(self.raw(), &invocation);
+            if let Some(recording) = recording {
+                recording.end_step();
+            }
 
             // Native advancement is irreversible. Commit provenance before
             // projecting any callback or task failure to the caller.

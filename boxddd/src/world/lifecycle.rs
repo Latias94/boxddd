@@ -136,6 +136,7 @@ impl World {
         let callback_index = storage.callback_index();
         let callbacks = WorldCallbacks::new(callback_index.clone());
         let debug_shapes = Box::new(DebugShapeRegistry::new(
+            owner_token.get(),
             callback_index,
             callbacks.invocation_slot(),
         ));
@@ -307,7 +308,7 @@ fn shutdown_world(owner: Box<WorldOwner>) {
             drop(owner_call_frame);
             return;
         }
-        crate::recording::stop_recording_owner(raw, &mut owner.state);
+        crate::recording::stop_recording_owner(&mut owner.state);
         if unsafe { ffi::b3World_IsValid(raw) } {
             let retired_callbacks = owner.state.callbacks.clear_raw_callbacks(raw);
             unsafe { ffi::b3DestroyWorld(raw) };

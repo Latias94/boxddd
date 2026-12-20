@@ -6,7 +6,6 @@ pub use replay::{
 };
 
 use crate::core::foundation::Foundation;
-use crate::core::provenance::{ResourceToken, allocate_resource_token};
 use crate::core::{callback_state, validation};
 use crate::error::{Error, InvalidValueReason, Result};
 use crate::world::World;
@@ -28,98 +27,54 @@ pub struct Recording {
 #[derive(Debug)]
 struct RecordingOwner {
     raw: NonNull<ffi::b3Recording>,
-    activity: Rc<RecordingActivity>,
+    activity: Option<Rc<RecordingActivity>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-enum RecordingAttachment {
-    #[default]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingState {
+    Attached,
+    Stepping,
     Detached,
-    Attached {
-        world: ffi::b3WorldId,
-        token: ResourceToken,
-    },
-    StopPending {
-        world: ffi::b3WorldId,
-        token: ResourceToken,
-    },
 }
 
-#[derive(Debug, Default)]
+/// One identity per attachment. A delayed stop can never affect a later
+/// recording, even if the world or recording buffer is reused.
+#[derive(Debug)]
 pub(crate) struct RecordingActivity {
-    attachment: Cell<RecordingAttachment>,
+    world: ffi::b3WorldId,
+    state: Cell<RecordingState>,
 }
 
 impl RecordingActivity {
-    fn attach(&self, world: ffi::b3WorldId) -> Result<()> {
-        if !matches!(self.attachment.get(), RecordingAttachment::Detached) {
-            return Err(Error::RecordingInUse);
-        }
-        self.attachment.set(RecordingAttachment::Attached {
-            world,
-            token: allocate_resource_token()?,
-        });
-        Ok(())
-    }
-
-    fn detach(&self, world: ffi::b3WorldId) -> bool {
-        match self.attachment.get() {
-            RecordingAttachment::Attached {
-                world: active_world,
-                ..
-            }
-            | RecordingAttachment::StopPending {
-                world: active_world,
-                ..
-            } if same_world(active_world, world) => {
-                self.attachment.set(RecordingAttachment::Detached);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn request_stop(&self, world: ffi::b3WorldId) -> Option<ResourceToken> {
-        let RecordingAttachment::Attached {
-            world: active_world,
-            token,
-        } = self.attachment.get()
-        else {
-            return None;
-        };
-        if !same_world(active_world, world) {
-            return None;
-        }
-        self.attachment
-            .set(RecordingAttachment::StopPending { world, token });
-        Some(token)
-    }
-
-    fn complete_stop(&self, world: ffi::b3WorldId, token: ResourceToken) -> bool {
-        match self.attachment.get() {
-            RecordingAttachment::StopPending {
-                world: active_world,
-                token: active_token,
-            } if same_world(active_world, world) && active_token == token => {
-                self.attachment.set(RecordingAttachment::Detached);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn take(&self) -> Option<ffi::b3WorldId> {
-        let world = match self.attachment.get() {
-            RecordingAttachment::Detached => None,
-            RecordingAttachment::Attached { world, .. }
-            | RecordingAttachment::StopPending { world, .. } => Some(world),
-        };
-        self.attachment.set(RecordingAttachment::Detached);
-        world
-    }
-
     fn is_active(&self) -> bool {
-        !matches!(self.attachment.get(), RecordingAttachment::Detached)
+        self.state.get() != RecordingState::Detached
+    }
+
+    pub(crate) fn begin_step(&self) {
+        if self.is_active() {
+            self.state.set(RecordingState::Stepping);
+        }
+    }
+
+    pub(crate) fn end_step(&self) {
+        if self.state.get() == RecordingState::Stepping {
+            self.state.set(RecordingState::Attached);
+        }
+    }
+
+    fn stop(&self) -> bool {
+        match self.state.get() {
+            RecordingState::Detached => return true,
+            // StopRecording silently refuses a locked world. Never release
+            // its buffer until the native step has returned.
+            RecordingState::Stepping => return false,
+            RecordingState::Attached => {}
+        }
+        if unsafe { ffi::b3World_IsValid(self.world) } {
+            unsafe { ffi::b3World_StopRecording(self.world) };
+        }
+        self.state.set(RecordingState::Detached);
+        true
     }
 }
 
@@ -138,7 +93,7 @@ impl Recording {
         Ok(Self {
             owner: Some(RecordingOwner {
                 raw: NonNull::new(raw).ok_or(Error::NativeFailure)?,
-                activity: Rc::new(RecordingActivity::default()),
+                activity: None,
             }),
         })
     }
@@ -152,7 +107,7 @@ impl Recording {
         Ok(Self {
             owner: Some(RecordingOwner {
                 raw: NonNull::new(raw).ok_or(Error::RecordingIoFailed)?,
-                activity: Rc::new(RecordingActivity::default()),
+                activity: None,
             }),
         })
     }
@@ -215,7 +170,12 @@ impl Recording {
     }
 
     fn check_inactive(&self) -> Result<()> {
-        if self.activity().is_active() {
+        if self
+            .owner()
+            .activity
+            .as_deref()
+            .is_some_and(RecordingActivity::is_active)
+        {
             Err(Error::RecordingInUse)
         } else {
             Ok(())
@@ -231,10 +191,6 @@ impl Recording {
     fn raw_ptr(&self) -> *mut ffi::b3Recording {
         self.owner().raw.as_ptr()
     }
-
-    fn activity(&self) -> &Rc<RecordingActivity> {
-        &self.owner().activity
-    }
 }
 
 impl Drop for Recording {
@@ -242,8 +198,12 @@ impl Drop for Recording {
         let Some(owner) = self.owner.take() else {
             return;
         };
+        let stepping = owner
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.state.get() == RecordingState::Stepping);
         let cleanup = move || destroy_recording(owner);
-        if callback_state::in_callback() {
+        if callback_state::in_callback() || stepping {
             callback_state::defer_local_cleanup_or_retain(cleanup);
         } else {
             cleanup();
@@ -253,10 +213,12 @@ impl Drop for Recording {
 
 fn destroy_recording(owner: RecordingOwner) {
     let owner = callback_state::RetainOnUnwind::new(owner);
-    if let Some(world) = owner.activity.take()
-        && unsafe { ffi::b3World_IsValid(world) }
+    if owner
+        .activity
+        .as_ref()
+        .is_some_and(|activity| !activity.stop())
     {
-        unsafe { ffi::b3World_StopRecording(world) };
+        return; // Retain the owner if native detachment could not complete.
     }
     unsafe { ffi::b3DestroyRecording(owner.raw.as_ptr()) };
     owner.finish();
@@ -281,29 +243,47 @@ fn destroy_recording(owner: RecordingOwner) {
 pub struct RecordingSession<'a> {
     world: &'a mut World,
     _recording: &'a mut Recording,
+    activity: Rc<RecordingActivity>,
 }
 
 impl RecordingSession<'_> {
-    /// Returns the world whose operations are being recorded.
+    /// Returns the borrowed world. Replacing it does not transfer recording
+    /// to the replacement. The session always stops the original attachment.
     pub fn world(&mut self) -> &mut World {
         self.world
     }
 
     /// Stops recording and finalizes the recording stream.
     pub fn finish(self) -> Result<()> {
-        let _call = self.world.enter_world_call()?;
-        self.world.stop_recording();
-        Ok(())
+        callback_state::check_not_in_callback()?;
+        // Check owner health only when the borrow still points at our attachment.
+        if self
+            .world
+            .state()
+            .active_recording
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, &self.activity))
+        {
+            self.world.check_world_valid()?;
+        }
+        if self.activity.stop() {
+            Ok(())
+        } else {
+            Err(Error::RecordingInUse)
+        }
     }
 }
 
 impl Drop for RecordingSession<'_> {
     fn drop(&mut self) {
         if callback_state::in_callback() {
-            self.world.defer_stop_recording();
+            let activity = Rc::clone(&self.activity);
+            callback_state::defer_local_cleanup_or_retain(move || {
+                activity.stop();
+            });
         } else {
             let _call = callback_state::OwnerCallFrame::enter();
-            self.world.stop_recording();
+            self.activity.stop();
         }
     }
 }
@@ -324,48 +304,26 @@ impl World {
         {
             return Err(Error::RecordingInUse);
         }
-        self.state_mut().active_recording = None;
-        recording.activity().attach(raw)?;
-        self.state_mut().active_recording = Some(Rc::clone(recording.activity()));
+        recording.check_inactive()?;
+        let activity = Rc::new(RecordingActivity {
+            world: raw,
+            state: Cell::new(RecordingState::Attached),
+        });
+        recording.owner.as_mut().expect("live recording").activity = Some(Rc::clone(&activity));
+        self.state_mut().active_recording = Some(Rc::clone(&activity));
         unsafe { ffi::b3World_StartRecording(raw, recording.raw_ptr()) };
         Ok(RecordingSession {
             world: self,
             _recording: recording,
+            activity,
         })
     }
-
-    fn stop_recording(&mut self) {
-        let world = self.raw();
-        stop_recording_owner(world, self.state_mut());
-    }
-
-    fn defer_stop_recording(&mut self) {
-        let Some(activity) = self.state().active_recording.as_ref().map(Rc::clone) else {
-            return;
-        };
-        let world = self.raw();
-        let Some(token) = activity.request_stop(world) else {
-            return;
-        };
-        callback_state::defer_local_cleanup_or_retain(move || {
-            if activity.complete_stop(world, token) && unsafe { ffi::b3World_IsValid(world) } {
-                unsafe { ffi::b3World_StopRecording(world) };
-            }
-        });
-    }
 }
 
-pub(crate) fn stop_recording_owner(world: ffi::b3WorldId, state: &mut crate::world::WorldState) {
-    let Some(activity) = state.active_recording.take() else {
-        return;
-    };
-    if activity.detach(world) && unsafe { ffi::b3World_IsValid(world) } {
-        unsafe { ffi::b3World_StopRecording(world) };
+pub(crate) fn stop_recording_owner(state: &mut crate::world::WorldState) {
+    if let Some(activity) = state.active_recording.take() {
+        activity.stop();
     }
-}
-
-fn same_world(a: ffi::b3WorldId, b: ffi::b3WorldId) -> bool {
-    a.index1 == b.index1 && a.generation == b.generation
 }
 
 fn path_to_cstring(path: impl AsRef<Path>) -> Result<CString> {

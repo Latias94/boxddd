@@ -462,3 +462,50 @@ fn expired_asset_cursor_resets_and_rebuilds_the_entire_cache() -> boxddd::Result
     assert_eq!(store.changes_since(store.revision() - 1).len(), 1);
     Ok(())
 }
+
+#[test]
+fn replacement_world_has_distinct_store_even_when_handles_and_revisions_match() -> boxddd::Result<()>
+{
+    let mut world = debug_world();
+    let mut frame = world.debug_draw_frame(Default::default())?;
+    let snapshot = world.debug_assets().snapshot();
+    assert_ne!(frame.store_id, 0);
+    assert_eq!(snapshot.store_id, frame.store_id);
+    assert_eq!(snapshot.revision, frame.revision);
+    assert_eq!(world.debug_assets().store_id(), snapshot.store_id);
+    world.debug_draw_frame_into(&mut frame, Default::default())?;
+    assert_eq!(frame.store_id, snapshot.store_id);
+    drop(world);
+
+    let mut replacement = debug_world();
+    replacement.debug_draw_frame_into(&mut frame, Default::default())?;
+    let current = replacement.debug_assets().snapshot();
+    assert_eq!(current[0].handle, snapshot[0].handle);
+    assert_eq!(current.revision, snapshot.revision);
+    assert_ne!(current.store_id, snapshot.store_id);
+    assert_eq!(frame.store_id, current.store_id);
+    assert_eq!(frame.store_id, replacement.debug_assets().store_id());
+    frame.clear();
+    assert_eq!(frame.store_id, 0);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::forget_non_drop)] // A forgotten view must not hold a dynamic borrow.
+fn forgotten_debug_asset_view_allows_drawing_and_world_teardown() {
+    super::callback_reentrancy::run_isolated(
+        "debug_draw::forgotten_debug_asset_view_allows_drawing_and_world_teardown",
+        || {
+            let f = foundation();
+            let before = f.activity();
+            let mut world = debug_world();
+            std::mem::forget(world.debug_assets());
+            world.debug_draw_frame(Default::default())?;
+            std::mem::forget(world.debug_assets());
+            drop(world);
+            assert_eq!(f.activity(), before);
+            assert!(boxddd::Foundation::get().is_ok());
+            Ok(())
+        },
+    );
+}

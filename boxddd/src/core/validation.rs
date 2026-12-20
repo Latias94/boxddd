@@ -119,3 +119,47 @@ pub(crate) fn unit_vector(context: &'static str, value: Vec3) -> Result<()> {
         Err(invalid(context, InvalidValueReason::Malformed))
     }
 }
+
+/// Mirrors b3DynamicTree_Create, including its minimum capacity and signed
+/// node count. Each native array must fit in a single addressable allocation.
+pub(crate) fn tree_capacity(context: &'static str, capacity: i32) -> Result<()> {
+    check_tree_allocations(context, capacity, isize::MAX as usize)
+}
+
+fn check_tree_allocations(context: &'static str, capacity: i32, max_bytes: usize) -> Result<()> {
+    use boxddd_sys::ffi;
+    let overflow = || invalid(context, InvalidValueReason::OutOfRange);
+    if capacity < 0 {
+        return Err(overflow());
+    }
+    let proxies = capacity.max(16);
+    let nodes = proxies.checked_mul(2).ok_or_else(overflow)? as usize;
+    for (count, stride) in [
+        (nodes, size_of::<ffi::b3TreeNode>()),
+        (nodes, size_of::<i32>()),
+        (proxies as usize, size_of::<ffi::b3TreeProxy>()),
+    ] {
+        count
+            .checked_mul(stride)
+            .filter(|&bytes| bytes <= max_bytes)
+            .ok_or_else(overflow)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_capacity_obeys_32_bit_allocation_limits_on_any_host() {
+        let limit = i32::MAX as usize;
+        assert_eq!(check_tree_allocations("tree", (1 << 25) - 1, limit), Ok(()));
+        for capacity in [1 << 25, 1 << 26, 1 << 30] {
+            assert_eq!(
+                check_tree_allocations("tree", capacity, limit),
+                Err(invalid("tree", InvalidValueReason::OutOfRange))
+            );
+        }
+    }
+}

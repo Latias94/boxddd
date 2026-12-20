@@ -100,15 +100,15 @@ impl WorldDef {
                 crate::error::InvalidValueReason::OutOfRange,
             ));
         }
+        validation::tree_capacity(
+            "world.capacity.static_shape_count",
+            self.capacity.static_shape_count,
+        )?;
+        validation::tree_capacity(
+            "world.capacity.dynamic_shape_count",
+            self.capacity.dynamic_shape_count,
+        )?;
         for (context, value) in [
-            (
-                "world.capacity.static_shape_count",
-                self.capacity.static_shape_count,
-            ),
-            (
-                "world.capacity.dynamic_shape_count",
-                self.capacity.dynamic_shape_count,
-            ),
             (
                 "world.capacity.static_body_count",
                 self.capacity.static_body_count,

@@ -469,3 +469,63 @@ fn replay_exposes_recorded_queries_and_draws_them() {
 }
 
 mod determinism;
+
+#[test]
+fn dispatch_defers_forgotten_recording_destruction_until_step_end() -> boxddd::Result<()> {
+    let _guard = replay_test_lock();
+    let f = foundation();
+    for panic_after_drop in [false, true] {
+        let mut world = f.create_world(f.world_def())?;
+        let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+        world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 0.5))?;
+        let mut recording = Recording::new()?;
+        std::mem::forget(world.record(&mut recording)?);
+        let mut recording = Some(recording);
+        let mut reentry = None;
+        let outcome = world.step_with_tasks(1.0 / 60.0, 4, |_| {
+            drop(recording.take());
+            reentry = Recording::new().err();
+            if panic_after_drop {
+                panic!("dispatch failed after drop");
+            }
+        })?;
+        assert!(recording.is_none());
+        assert_eq!(reentry, Some(Error::InCallback));
+        assert_eq!(
+            outcome.post_step_error(),
+            panic_after_drop.then_some(&Error::CallbackPanicked)
+        );
+        let mut replacement = Recording::new()?;
+        let mut session = world.record(&mut replacement)?;
+        session.world().step(1.0 / 60.0, 4)?.into_result()?;
+        session.finish()?;
+        assert!(!replacement.is_empty()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn swapped_session_stops_only_the_original_attachment() -> boxddd::Result<()> {
+    let _guard = replay_test_lock();
+    let f = foundation();
+    for finish in [false, true] {
+        let mut world = f.create_world(f.world_def())?;
+        let mut other = f.create_world(f.world_def())?;
+        let mut first = Recording::new()?;
+        let mut second = Recording::new()?;
+        std::mem::forget(other.record(&mut second)?);
+        let mut session = world.record(&mut first)?;
+        let mut original = std::mem::replace(session.world(), other);
+        if finish {
+            session.finish()?;
+        } else {
+            drop(session);
+        }
+        assert!(!first.is_empty()?);
+        assert_eq!(second.len(), Err(Error::RecordingInUse));
+        original.record(&mut first)?.finish()?;
+        drop(second);
+        world.record(&mut first)?.finish()?;
+    }
+    Ok(())
+}

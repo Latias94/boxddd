@@ -230,18 +230,9 @@ impl DynamicTree {
     /// Creates an empty dynamic tree with an initial proxy capacity hint.
     pub fn with_capacity(proxy_capacity: usize) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        if proxy_capacity > i32::MAX as usize / 2 {
-            return Err(validation::invalid(
-                "dynamic_tree.proxy_capacity",
-                InvalidValueReason::OutOfRange,
-            ));
-        }
-        let proxy_capacity = i32::try_from(proxy_capacity).map_err(|_| {
-            validation::invalid(
-                "dynamic_tree.proxy_capacity",
-                InvalidValueReason::OutOfRange,
-            )
-        })?;
+        const CONTEXT: &str = "dynamic_tree.proxy_capacity";
+        let proxy_capacity = validation::count_i32(CONTEXT, proxy_capacity)?;
+        validation::tree_capacity(CONTEXT, proxy_capacity)?;
         let foundation_lease = Foundation::get()?.acquire_ordinary()?;
         let owner = allocate_owner_token()?;
         let raw = unsafe { ffi::b3DynamicTree_Create(proxy_capacity) };
@@ -274,7 +265,7 @@ impl DynamicTree {
     ) -> Result<DynamicTreeProxyId> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         self.inner_mut()
             .proxies
             .try_reserve(1)
@@ -386,7 +377,7 @@ impl DynamicTree {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let proxy_index = self.proxy_index(proxy_id)?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
         unsafe { ffi::b3DynamicTree_MoveProxy(&mut inner.raw, proxy_index, aabb.into_raw()) };
@@ -406,7 +397,7 @@ impl DynamicTree {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let proxy_index = self.proxy_index(proxy_id)?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         let current = self
             .inner()
             .proxies
@@ -729,14 +720,50 @@ mod tests {
     }
 
     #[test]
+    fn proxy_mutations_reject_huge_spans_on_each_axis() -> Result<()> {
+        Foundation::initialize_default()?;
+        let mut tree = DynamicTree::new()?;
+        let original = aabb(0.0, 1.0);
+        let id = tree.create_proxy(original, 0)?;
+        let limit = if cfg!(feature = "double-precision") {
+            1.0e9
+        } else {
+            100_000.0
+        };
+        for upper in [[limit, 1.0, 1.0], [1.0, limit, 1.0], [1.0, 1.0, limit]] {
+            let huge = Aabb {
+                upper_bound: upper.into(),
+                ..original
+            };
+            assert!(matches!(
+                tree.create_proxy(huge, 1),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tree.move_proxy(id, huge),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tree.enlarge_proxy(id, huge),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert_eq!(tree.proxy(id)?.aabb, original);
+            assert_eq!(tree.proxy_count()?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn excessive_capacity_is_a_caller_input_error() {
-        assert!(matches!(
-            DynamicTree::with_capacity(usize::MAX),
-            Err(Error::InvalidValue {
-                context: "dynamic_tree.proxy_capacity",
-                reason: InvalidValueReason::OutOfRange,
-            })
-        ));
+        for capacity in [1 << 30, usize::MAX] {
+            assert!(matches!(
+                DynamicTree::with_capacity(capacity),
+                Err(Error::InvalidValue {
+                    context: "dynamic_tree.proxy_capacity",
+                    reason: InvalidValueReason::OutOfRange,
+                })
+            ));
+        }
     }
 
     #[test]

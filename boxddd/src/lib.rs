@@ -116,9 +116,10 @@ pub use collision::{
 pub use core::foundation::{Foundation, FoundationActivity, FoundationConfig};
 
 pub use debug_draw::{
-    DebugAssetStore, DebugCompoundChild, DebugDraw, DebugDrawCommand, DebugDrawDiagnostic,
-    DebugDrawFrame, DebugDrawOptions, DebugGeometry, DebugHullFace, DebugMesh, DebugMeshTriangle,
-    DebugShapeAsset, DebugShapeEvent, DebugShapeGeometry, DebugShapeHandle, HexColor,
+    DebugAssetSnapshot, DebugAssetStore, DebugCompoundChild, DebugDraw, DebugDrawCommand,
+    DebugDrawDiagnostic, DebugDrawFrame, DebugDrawOptions, DebugGeometry, DebugHullFace, DebugMesh,
+    DebugMeshTriangle, DebugShapeAsset, DebugShapeEvent, DebugShapeGeometry, DebugShapeHandle,
+    HexColor,
 };
 pub use dynamic_tree::{
     DynamicTree, DynamicTreeBoxCastHit, DynamicTreeCastControl, DynamicTreeClosestHit,

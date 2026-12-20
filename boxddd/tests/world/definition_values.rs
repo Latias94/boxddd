@@ -538,3 +538,78 @@ fn every_joint_definition_rejects_invalid_numeric_values() {
         InvalidValueReason::OutOfRange,
     );
 }
+
+#[test]
+fn world_rejects_overflowing_tree_node_counts() {
+    let mut def = foundation().world_def();
+    def.capacity.static_shape_count = 1 << 30;
+    assert_invalid(
+        def.validate(),
+        "world.capacity.static_shape_count",
+        InvalidValueReason::OutOfRange,
+    );
+    def.capacity.static_shape_count = 0;
+    def.capacity.dynamic_shape_count = 1 << 30;
+    assert_invalid(
+        def.validate(),
+        "world.capacity.dynamic_shape_count",
+        InvalidValueReason::OutOfRange,
+    );
+}
+
+#[test]
+fn runtime_joint_angles_share_definition_bounds_and_preserve_state() -> boxddd::Result<()> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (mut world, a, b) = body_pair();
+    let revolute = world.create_joint(RevoluteJointDef::new(a, b))?;
+    let spherical = world.create_joint(SphericalJointDef::new(a, b))?;
+    for view in [false, true] {
+        for angle in [-PI, PI] {
+            if view {
+                world
+                    .joint_mut(revolute)?
+                    .set_revolute_target_angle(angle)?;
+            } else {
+                world.set_revolute_joint_target_angle(revolute, angle)?;
+            }
+            assert_eq!(world.revolute_joint_target_angle(revolute)?, angle);
+            for bad in [-PI - 0.01, PI + 0.01] {
+                let result = if view {
+                    world.joint_mut(revolute)?.set_revolute_target_angle(bad)
+                } else {
+                    world.set_revolute_joint_target_angle(revolute, bad)
+                };
+                assert_invalid(
+                    result,
+                    "revolute_joint.target_angle",
+                    InvalidValueReason::OutOfRange,
+                );
+                assert_eq!(world.joint(revolute)?.revolute_target_angle()?, angle);
+            }
+        }
+        for angle in [0.0, FRAC_PI_2] {
+            if view {
+                world
+                    .joint_mut(spherical)?
+                    .set_spherical_cone_limit(angle)?;
+            } else {
+                world.set_spherical_joint_cone_limit(spherical, angle)?;
+            }
+            assert_eq!(world.spherical_joint_cone_limit(spherical)?, angle);
+            for bad in [-0.01, FRAC_PI_2 + 0.01] {
+                let result = if view {
+                    world.joint_mut(spherical)?.set_spherical_cone_limit(bad)
+                } else {
+                    world.set_spherical_joint_cone_limit(spherical, bad)
+                };
+                assert_invalid(
+                    result,
+                    "spherical_joint.cone_angle",
+                    InvalidValueReason::OutOfRange,
+                );
+                assert_eq!(world.joint(spherical)?.spherical_cone_limit()?, angle);
+            }
+        }
+    }
+    Ok(())
+}

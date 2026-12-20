@@ -201,6 +201,20 @@ macro_rules! impl_joint_common_api {
     };
 }
 
+pub(super) fn validate_revolute_target_angle(angle: f32) -> Result<()> {
+    use std::f32::consts::PI;
+    bounded("revolute_joint.target_angle", angle, -PI, PI)
+}
+
+pub(super) fn validate_spherical_cone_angle(angle: f32) -> Result<()> {
+    bounded(
+        "spherical_joint.cone_angle",
+        angle,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    )
+}
+
 fn bounded(context: &'static str, value: f32, lower: f32, upper: f32) -> Result<()> {
     validation::finite(context, value)?;
     if (lower..=upper).contains(&value) {
@@ -696,12 +710,7 @@ impl RevoluteJointDef {
     pub(super) fn validate(&self) -> Result<()> {
         const LIMIT: f32 = 0.99 * std::f32::consts::PI;
         self.common.validate()?;
-        bounded(
-            "revolute_joint.target_angle",
-            self.target_angle,
-            -std::f32::consts::PI,
-            std::f32::consts::PI,
-        )?;
+        validate_revolute_target_angle(self.target_angle)?;
         validation::nonnegative("revolute_joint.hertz", self.hertz)?;
         validation::nonnegative("revolute_joint.damping_ratio", self.damping_ratio)?;
         validation::ordered(
@@ -829,12 +838,7 @@ impl SphericalJointDef {
         validation::nonnegative("spherical_joint.hertz", self.hertz)?;
         validation::nonnegative("spherical_joint.damping_ratio", self.damping_ratio)?;
         validation::quaternion("spherical_joint.target_rotation", self.target_rotation)?;
-        bounded(
-            "spherical_joint.cone_angle",
-            self.cone_angle,
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        )?;
+        validate_spherical_cone_angle(self.cone_angle)?;
         validation::ordered(
             "spherical_joint.twist_range",
             self.lower_twist_angle,

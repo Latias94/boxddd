@@ -346,6 +346,8 @@ pub enum DebugDrawCommand {
 /// the renderer cache when that world is dropped or replaced even if no later frame is collected.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DebugDrawFrame {
+    /// Identity of the source store. Reset cached handles when this changes.
+    pub store_id: u64,
     /// Last asset revision included in this frame.
     pub revision: u64,
     /// Persistent shape lifecycle events emitted since the previous drain.
@@ -359,6 +361,7 @@ pub struct DebugDrawFrame {
 impl DebugDrawFrame {
     /// Clears all events, commands, and diagnostics while preserving capacity.
     pub fn clear(&mut self) {
+        self.store_id = 0;
         self.revision = 0;
         self.events.clear();
         self.commands.clear();
@@ -478,10 +481,11 @@ impl Default for DebugDrawOptions {
 }
 
 pub(crate) struct DebugShapeRegistry {
-    inner: RefCell<DebugAssetStore>,
+    store_id: u64,
+    inner: RefCell<DebugAssetData>,
     provenance: CallbackProvenanceIndex,
     failures: callback_state::CallbackInvocationSlot,
-    poisoned: Cell<bool>,
+    first_failure: Cell<Option<callback_state::CallbackFailure>>,
     failure_generation: Cell<u64>,
     #[cfg(test)]
     panic_next_native_callback: Cell<bool>,
@@ -490,9 +494,48 @@ pub(crate) struct DebugShapeRegistry {
 /// Shared geometry for renderers. Cloning an asset only increments a reference count.
 pub type DebugGeometry = DebugShapeGeometry;
 
-/// Persistent debug assets owned by one world. Cursors are local to this store.
+/// Read-only view of one world's persistent assets. Each operation borrows
+/// the registry only for the duration of that operation.
+pub struct DebugAssetStore<'a> {
+    registry: &'a DebugShapeRegistry,
+}
+
+/// Live assets and their source cursor at the time of collection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugAssetSnapshot {
+    /// Identity of the world-local store that owns these handles.
+    pub store_id: u64,
+    /// Revision at which the snapshot was taken.
+    pub revision: u64,
+    /// All assets live at that revision.
+    pub assets: Vec<DebugShapeAsset>,
+}
+
+impl std::ops::Deref for DebugAssetSnapshot {
+    type Target = Vec<DebugShapeAsset>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.assets
+    }
+}
+
+impl std::ops::DerefMut for DebugAssetSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.assets
+    }
+}
+
+impl IntoIterator for DebugAssetSnapshot {
+    type Item = DebugShapeAsset;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.assets.into_iter()
+    }
+}
+
 #[derive(Default)]
-pub struct DebugAssetStore {
+struct DebugAssetData {
     revision: u64,
     frame_cursor: u64,
     slots: Vec<DebugShapeSlot>,
@@ -527,14 +570,16 @@ struct DebugShapeResource {
 
 impl DebugShapeRegistry {
     pub(crate) fn new(
+        store_id: u64,
         provenance: CallbackProvenanceIndex,
         failures: callback_state::CallbackInvocationSlot,
     ) -> Self {
         Self {
-            inner: RefCell::new(DebugAssetStore::default()),
+            store_id,
+            inner: RefCell::new(DebugAssetData::default()),
             provenance,
             failures,
-            poisoned: Cell::new(false),
+            first_failure: Cell::new(None),
             failure_generation: Cell::new(0),
             #[cfg(test)]
             panic_next_native_callback: Cell::new(false),
@@ -559,14 +604,16 @@ impl DebugShapeRegistry {
     }
 
     fn record_callback_failure(&self, failure: callback_state::CallbackFailure) {
-        self.poisoned.set(true);
+        if self.first_failure.get().is_none() {
+            self.first_failure.set(Some(failure));
+        }
         self.failure_generation
             .set(self.failure_generation.get().saturating_add(1));
         self.failures.record(failure);
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
-        self.poisoned.get()
+        self.first_failure.get().is_some()
     }
 
     pub(crate) fn failure_generation(&self) -> u64 {
@@ -624,14 +671,15 @@ impl DebugShapeRegistry {
 
     pub(crate) fn drain_into(&self, frame: &mut DebugDrawFrame) {
         let mut store = self.inner.borrow_mut();
+        frame.store_id = self.store_id;
         frame.revision = store.revision;
         store.append_changes(store.frame_cursor, &mut frame.events);
         store.frame_cursor = store.revision;
         frame.diagnostics.append(&mut store.diagnostics);
     }
 
-    pub(crate) fn clear_all(&self) {
-        let mut store = self.inner.borrow_mut();
+    pub(crate) fn clear_all(&mut self) {
+        let store = self.inner.get_mut();
         for slot in &mut store.slots {
             if slot.asset.take().is_some() {
                 slot.generation = next_generation(slot.generation);
@@ -647,25 +695,45 @@ impl DebugShapeRegistry {
     }
 }
 
-impl DebugAssetStore {
+impl DebugAssetStore<'_> {
+    /// Stable process-local identity. Discard the previous cursor and handles
+    /// if a frame or snapshot comes from a different store.
+    pub fn store_id(&self) -> u64 {
+        self.registry.store_id
+    }
+
     /// Cursor to retain after applying a snapshot or changes from this store.
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.registry.inner.borrow().revision
     }
+
     /// All live assets, including those created before the last draw.
-    pub fn snapshot(&self) -> Vec<DebugShapeAsset> {
-        self.slots
-            .iter()
-            .filter_map(|slot| slot.asset.clone())
-            .collect()
+    pub fn snapshot(&self) -> DebugAssetSnapshot {
+        let store = self.registry.inner.borrow();
+        DebugAssetSnapshot {
+            store_id: self.store_id(),
+            revision: store.revision,
+            assets: store
+                .slots
+                .iter()
+                .filter_map(|slot| slot.asset.clone())
+                .collect(),
+        }
     }
+
     /// Ordered changes after `revision`. Expired or future cursors receive a
     /// `ClearAll` followed by a complete snapshot, so recovery is lossless.
     pub fn changes_since(&self, revision: u64) -> Vec<DebugShapeEvent> {
         let mut events = Vec::new();
-        self.append_changes(revision, &mut events);
+        self.registry
+            .inner
+            .borrow()
+            .append_changes(revision, &mut events);
         events
     }
+}
+
+impl DebugAssetData {
     fn append_changes(&self, revision: u64, out: &mut Vec<DebugShapeEvent>) {
         if let Some(count) = self
             .revision
@@ -1541,9 +1609,12 @@ impl World {
     /// # let mut world = f.create_world(f.world_def())?;
     /// # let mut cache = std::collections::HashMap::new();
     /// # let mut revision = 0;
+    /// # let mut store_id = 0;
     /// let frame = world.debug_draw_frame(Default::default())?;
     /// let assets = world.debug_assets();
-    /// if cache.is_empty() {
+    /// if assets.store_id() != store_id {
+    ///     cache.clear();
+    ///     store_id = assets.store_id();
     ///     for asset in assets.snapshot() {
     ///         cache.insert(asset.handle, asset.geometry);
     ///     }
@@ -1557,11 +1628,13 @@ impl World {
     ///     }
     /// }
     /// revision = assets.revision();
-    /// assert_eq!(revision, frame.revision);
+    /// assert_eq!((store_id, revision), (frame.store_id, frame.revision));
     /// # Ok::<(), boxddd::Error>(())
     /// ```
-    pub fn debug_assets(&self) -> std::cell::Ref<'_, DebugAssetStore> {
-        self.state().debug_shapes.inner.borrow()
+    pub fn debug_assets(&self) -> DebugAssetStore<'_> {
+        DebugAssetStore {
+            registry: &self.state().debug_shapes,
+        }
     }
 
     /// Collects a lifecycle-aware, owned debug draw frame.
@@ -1621,7 +1694,7 @@ impl World {
     /// sink panic is contained, later callbacks are suppressed, and this method returns
     /// [`crate::Error::CallbackPanicked`]; `panic=abort` targets cannot contain it.
     ///
-    /// This low-level path does not expose owned persistent-shape lifecycle assets. Prefer
+    /// Use [`World::debug_draw_frame`] for owned persistent-shape lifecycle assets.
     pub fn debug_draw(
         &mut self,
         drawer: &mut impl DebugDraw,
@@ -1630,6 +1703,11 @@ impl World {
         let _call = self.enter_world_call()?;
         with_debug_draw(drawer, options, |draw| {
             unsafe { ffi::b3World_Draw(self.raw(), draw, options.mask_bits) };
+            // The registry has its own native callbacks, separate from the sink.
+            // Surface their first failure before committing commands or events.
+            if let Some(failure) = self.state().debug_shapes.first_failure.get() {
+                return Err(failure.into_error());
+            }
             Ok(())
         })
     }
@@ -1641,6 +1719,23 @@ mod tests {
     use crate::{Error, Foundation, Sphere};
 
     #[test]
+    fn low_level_draw_reports_internal_shape_callback_failure() -> Result<()> {
+        struct Sink;
+        impl DebugDraw for Sink {}
+
+        let f = Foundation::initialize_default()?;
+        let mut world = f.create_world(f.world_def())?;
+        let body = world.create_body(f.body_def())?;
+        world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 0.5))?;
+        world.state().debug_shapes.panic_next_native_callback();
+        assert_eq!(
+            world.debug_draw(&mut Sink, Default::default()),
+            Err(Error::CallbackPanicked)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn internal_debug_shape_panic_is_contained_and_poisons_the_world() {
         let foundation = Foundation::initialize_default().unwrap();
         let mut world = foundation.create_world(foundation.world_def()).unwrap();
@@ -1649,8 +1744,28 @@ mod tests {
             .create_sphere_shape(body, &foundation.shape_def(), &Sphere::new(Vec3::ZERO, 0.5))
             .unwrap();
 
+        let mut frame = world.debug_draw_frame(Default::default()).unwrap();
+        let previous = frame.clone();
+        let shape = world.debug_assets().snapshot()[0].shape_id;
+        world.destroy_shape(shape, true).unwrap();
+        world
+            .create_sphere_shape(
+                body,
+                &foundation.shape_def(),
+                &Sphere::new(Vec3::ZERO, 0.75),
+            )
+            .unwrap();
+        assert!(world.debug_assets().revision() > previous.revision);
         world.state().debug_shapes.panic_next_native_callback();
-        assert!(world.debug_draw_frame(DebugDrawOptions::default()).is_ok());
+        assert_eq!(
+            world.debug_draw_frame_into(&mut frame, Default::default()),
+            Err(Error::CallbackPanicked)
+        );
+        assert_eq!(frame, previous);
+        assert_eq!(
+            world.state().debug_shapes.inner.borrow().frame_cursor,
+            previous.revision
+        );
         assert_eq!(world.gravity().unwrap_err(), Error::OwnerPoisoned);
     }
 }

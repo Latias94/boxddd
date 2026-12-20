@@ -792,6 +792,20 @@ impl Aabb {
         Ok(self)
     }
 
+    pub(crate) fn validate_proxy(self) -> Result<Self> {
+        self.validate()?;
+        let limit = aabb_huge_limit()?;
+        let lo = self.lower_bound;
+        let hi = self.upper_bound;
+        if hi.x - lo.x >= limit || hi.y - lo.y >= limit || hi.z - lo.z >= limit {
+            return Err(validation::invalid(
+                "dynamic_tree.aabb.span",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+        Ok(self)
+    }
+
     /// Returns whether this AABB is valid and finite-bounded.
     #[inline]
     pub fn is_bounded(self) -> Result<bool> {

@@ -59,14 +59,14 @@ impl World {
         })
     }
 
-    /// Tries to set the target angle, in radians, on a revolute joint.
+    /// Sets the revolute target angle in radians within `[-pi, pi]`.
     pub fn set_revolute_joint_target_angle(
         &mut self,
         joint_id: JointId,
         target: f32,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        validation::finite("revolute_joint.target_angle", target)?;
+        validate_revolute_target_angle(target)?;
         family_method!(self, joint_id, JointType::Revolute, {
             unsafe { ffi::b3RevoluteJoint_SetTargetAngle(joint_id.into_raw(), target) };
         })

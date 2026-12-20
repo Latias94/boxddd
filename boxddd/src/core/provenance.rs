@@ -11,7 +11,6 @@ trait TokenKind: Copy {
 pub(crate) struct OwnerToken(NonZeroU64);
 
 impl OwnerToken {
-    #[cfg(test)]
     pub(crate) const fn get(self) -> u64 {
         self.0.get()
     }

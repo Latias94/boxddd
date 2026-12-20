@@ -48,6 +48,9 @@ impl Task<'_> {
     }
     /// Runs the task once on the calling thread.
     pub fn run(self) {
+        // Worker callbacks may drop thread-local owners. Inline tasks merge
+        // their cleanup into the outer step frame instead.
+        let _frame = callback_state::OwnerCallFrame::enter();
         // SAFETY: the world remains locked and its step context lives through dispatch.
         unsafe { (self.raw.fcn.expect("Box3D returned an empty task"))(self.raw.context) };
         *self.done = true;
@@ -89,6 +92,8 @@ impl World {
     /// Drives Box3D's pull model. Complete each batch inside the closure. Unrun
     /// tasks are completed inline, even after a scheduler panic. In that case
     /// the step finishes serially and the outcome reports `CallbackPanicked`.
+    /// Dispatch runs in callback scope. The same `1..=1024` sub-step limit
+    /// applies as for [`World::step`].
     ///
     /// ```
     /// # let f = boxddd::Foundation::initialize_default()?;
@@ -108,7 +113,7 @@ impl World {
     ) -> Result<StepOutcome> {
         self.drive_step(time_step, sub_step_count, |world, invocation| {
             let mut batch = unsafe { ffi::b3World_BeginStep(world, time_step, sub_step_count) };
-            let mut fallback = false;
+            let mut dispatch_panicked = false;
             while batch.count > 0 {
                 // SAFETY: the native step context owns these arrays until ContinueStep.
                 let tasks =
@@ -122,8 +127,9 @@ impl World {
                 // mem::forget(task) cannot strand a locked world.
                 let mut completed = [false; ffi::B3_MAX_WORKERS as usize + 2];
                 let done = &mut completed[..tasks.len()];
-                if !fallback
+                if !dispatch_panicked
                     && callback_state::contain_panic(|| {
+                        let _guard = callback_state::CallbackGuard::enter();
                         dispatch(TaskBatch {
                             tasks: tasks.iter(),
                             done: done.iter_mut(),
@@ -132,8 +138,7 @@ impl World {
                     })
                     .is_err()
                 {
-                    fallback = true;
-                    invocation.record(callback_state::CallbackFailure::Panicked);
+                    dispatch_panicked = true;
                 }
                 for (&raw, done) in tasks.iter().zip(done) {
                     if !*done {
@@ -141,6 +146,11 @@ impl World {
                     }
                 }
                 batch = unsafe { ffi::b3World_ContinueStep(world) };
+            }
+            // A failed invocation suppresses physics callbacks. Keep them live
+            // throughout serial fallback, including the final ContinueStep.
+            if dispatch_panicked {
+                invocation.record(callback_state::CallbackFailure::Panicked);
             }
         })
     }
