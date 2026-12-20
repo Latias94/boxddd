@@ -114,3 +114,42 @@ fn height_field_queries_use_local_coordinates_and_quantized_triangles() -> boxdd
     }
     Ok(())
 }
+
+#[test]
+fn height_field_bounds_enclose_samples_after_rounding() -> boxddd::Result<()> {
+    use boxddd::{Quat, compute_height_field_aabb};
+    Foundation::initialize_default()?;
+    let heights = [-0.001, -0.001, -0.001, 65_536.];
+    let field = HeightField::from_samples(2, 2, heights, [1.; 3], None, false)?;
+    let local = compute_height_field_aabb(&field, Transform::IDENTITY)?;
+    assert_eq!(local.lower_bound.y, heights[0]);
+    assert!(local.upper_bound.y >= heights[3]);
+
+    // A half turn around Z gives an independent, exact reference in f64.
+    let xf = Transform::new(Vec3::new(0.1, 0.1, 0.1), Quat::new(Vec3::Z, 0.));
+    let bounds = compute_height_field_aabb(&field, xf)?;
+    let (lo, hi) = (bounds.lower_bound, bounds.upper_bound);
+    for (i, height) in heights.into_iter().enumerate() {
+        let x = f64::from(xf.p.x) - (i % 2) as f64;
+        let y = f64::from(xf.p.y) - f64::from(height);
+        let z = f64::from(xf.p.z) + (i / 2) as f64;
+        assert!(f64::from(lo.x) <= x && x <= f64::from(hi.x));
+        assert!(f64::from(lo.y) <= y && y <= f64::from(hi.y));
+        assert!(f64::from(lo.z) <= z && z <= f64::from(hi.z));
+    }
+    Ok(())
+}
+
+#[test]
+fn transformed_compound_rejects_nonfinite_bounds() -> boxddd::Result<()> {
+    use boxddd::{Error, Quat, compute_compound_aabb};
+    Foundation::initialize_default()?;
+    let compound =
+        Compound::single_sphere(Sphere::new(Vec3::ZERO, 1e38), SurfaceMaterial::default())?;
+    let xf = Transform::new(Vec3::new(f32::MAX, 0., 0.), Quat::IDENTITY);
+    assert!(matches!(
+        compute_compound_aabb(&compound, xf),
+        Err(Error::InvalidValue { .. })
+    ));
+    Ok(())
+}

@@ -741,3 +741,80 @@ fn borrowed_height_field_includes_internal_grid_touches() -> boxddd::Result<()> 
         world.shape_height_field(shape)?.query_triangles(bounds)
     })
 }
+
+#[test]
+fn extended_body_point_casts_preserve_hit_fractions_and_misses() -> boxddd::Result<()> {
+    use boxddd::{
+        Compound, HeightField, Pos, Quat, QueryFilter, ShapeCastInput, ShapeProxy, Transform, Vec3,
+        WorldTransform,
+    };
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let mesh = MeshData::grid_mesh(2, 2, 1., 1, false)?;
+    let compound = Compound::builder()
+        .with_mesh(
+            &mesh,
+            Transform::IDENTITY,
+            [1.; 3],
+            [SurfaceMaterial::default()],
+        )?
+        .build()?;
+    let field = HeightField::from_samples(2, 2, [0.; 4], [1.; 3], None, false)?;
+    let field_body = world.create_body(f.body_def())?;
+    let mesh_body = world.create_body(f.body_def())?;
+    let compound_body = world.create_body(f.body_def())?;
+    let def = f.shape_def();
+    for (body, shape) in [
+        (
+            field_body,
+            world.create_height_field_shape(field_body, &def, field)?,
+        ),
+        (
+            mesh_body,
+            world.create_mesh_shape(mesh_body, &def, mesh, [1.; 3])?,
+        ),
+        (
+            compound_body,
+            world.create_compound_shape(compound_body, &def, compound)?,
+        ),
+    ] {
+        let filter = QueryFilter::default();
+        let cast = |y, radius| {
+            let proxy = ShapeProxy::new([Vec3::new(0.25, y, 0.25)], radius)?;
+            ShapeCastInput::with_options(proxy, [0., -0.75, 0.], 2., false)
+        };
+        let hit = world
+            .body_cast_shape(body, Pos::ZERO, cast(1., 0.)?, filter)?
+            .unwrap();
+        assert_eq!(hit.shape_id, shape);
+        assert!((hit.fraction - 4. / 3.).abs() < 1e-5, "{hit:?}");
+        assert!(hit.point.y.abs() < 1e-5, "{hit:?}");
+        assert!(
+            world
+                .body_cast_shape(body, Pos::ZERO, cast(2., 0.)?, filter)?
+                .is_none()
+        );
+
+        // The one-unit start offset is smaller than a world-space ULP here.
+        let far = Pos::new(0., 1e20, 0.);
+        let xf = WorldTransform::new(far, Quat::IDENTITY);
+        let moved = world
+            .body_cast_shape_with_transform(body, far, cast(1., 0.)?, filter, xf)?
+            .unwrap();
+        assert_eq!(moved.fraction, hit.fraction);
+        assert_eq!(moved.point.y, far.y);
+
+        // A finite radius takes the native shape-cast path, including its contact tolerance.
+        let sphere = cast(1., 0.1)?;
+        let unit = ShapeCastInput::new(sphere.proxy.clone(), [0., -1.5, 0.])?;
+        let extended = world
+            .body_cast_shape(body, Pos::ZERO, sphere, filter)?
+            .unwrap();
+        let reference = world
+            .body_cast_shape(body, Pos::ZERO, unit, filter)?
+            .unwrap();
+        assert_eq!(extended.fraction, 2. * reference.fraction);
+        assert_eq!(extended.point, reference.point);
+    }
+    Ok(())
+}

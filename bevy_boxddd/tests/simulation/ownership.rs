@@ -288,44 +288,52 @@ fn failed_child_body_never_attaches_its_collider_to_the_parent() {
     assert!(app.world().get::<BoxdddShape>(child).is_none());
 }
 
-#[test]
-fn failed_shape_removal_retries_once_per_tick_until_mass_recovers() {
+fn sibling_spheres() -> (App, boxddd::ShapeId, Entity, boxddd::ShapeId) {
     let mut app = physics_app(Default::default());
     let body = app.world_mut().spawn(RigidBody::Dynamic).id();
-    let [remaining, removed] = std::array::from_fn(|_| {
+    let [sibling, shape] = std::array::from_fn(|_| {
         app.world_mut()
             .spawn((ChildOf(body), Collider::sphere(1.0)))
             .id()
     });
     run_fixed_frames(&mut app, 2);
-    let remaining_id = app.world().get::<BoxdddShape>(remaining).unwrap().id();
-    let removed_id = app.world().get::<BoxdddShape>(removed).unwrap().id();
-    let set_density = |app: &mut App, density| {
-        app.world_mut()
-            .non_send_mut::<BoxdddPhysicsContext>()
-            .world_mut()
-            .unwrap()
-            .set_shape_density(remaining_id, density, false)
-            .unwrap();
-    };
-    set_density(&mut app, f32::MAX);
+    let sibling_id = app.world().get::<BoxdddShape>(sibling).unwrap().id();
+    let shape_id = app.world().get::<BoxdddShape>(shape).unwrap().id();
+    (app, sibling_id, shape, shape_id)
+}
+
+fn set_density(app: &mut App, shape: boxddd::ShapeId, density: f32) {
+    app.world_mut()
+        .non_send_mut::<BoxdddPhysicsContext>()
+        .world_mut()
+        .unwrap()
+        .set_shape_density(shape, density, false)
+        .unwrap();
+}
+
+fn drain_destroy_shape_errors(app: &mut App, entity: Entity) -> usize {
+    app.world_mut()
+        .resource_mut::<Messages<BoxdddErrorMessage>>()
+        .drain()
+        .filter(|message| {
+            message.operation == BoxdddOperation::DestroyShape && message.entity == Some(entity)
+        })
+        .count()
+}
+
+#[test]
+fn failed_shape_removal_retries_once_per_tick_until_mass_recovers() {
+    let (mut app, remaining_id, removed, removed_id) = sibling_spheres();
+    set_density(&mut app, remaining_id, f32::MAX);
     app.world_mut().entity_mut(removed).remove::<Collider>();
     for tick in 1..=5 {
         app.update();
         assert_eq!(physics_world(&app).contains_shape(removed_id), Ok(true));
-        let failures = app
-            .world_mut()
-            .resource_mut::<Messages<BoxdddErrorMessage>>()
-            .drain()
-            .filter(|message| {
-                message.operation == BoxdddOperation::DestroyShape
-                    && message.entity == Some(removed)
-            })
-            .count();
+        let failures = drain_destroy_shape_errors(&mut app, removed);
         assert_eq!(failures, 1, "unexpected removal attempts on tick {tick}");
     }
 
-    set_density(&mut app, 1.0);
+    set_density(&mut app, remaining_id, 1.0);
     for _ in 0..3 {
         app.update();
         assert_eq!(physics_world(&app).contains_shape(removed_id), Ok(false));
@@ -337,6 +345,123 @@ fn failed_shape_removal_retries_once_per_tick_until_mass_recovers() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn reverting_collider_cancels_failed_rebuild_before_mass_recovers() {
+    let (mut app, sibling_id, shape, original) = sibling_spheres();
+    set_density(&mut app, sibling_id, f32::MAX);
+    app.world_mut()
+        .entity_mut(shape)
+        .insert(Collider::sphere(2.0));
+    app.update();
+    assert_eq!(drain_destroy_shape_errors(&mut app, shape), 1);
+    assert_eq!(physics_world(&app).contains_shape(original), Ok(true));
+
+    app.world_mut()
+        .entity_mut(shape)
+        .insert(Collider::sphere(1.0));
+    for _ in 0..2 {
+        app.update();
+        assert_eq!(drain_destroy_shape_errors(&mut app, shape), 0);
+    }
+    set_density(&mut app, sibling_id, 1.0);
+    app.update();
+    assert_eq!(
+        app.world().get::<BoxdddShape>(shape).unwrap().id(),
+        original
+    );
+    assert_eq!(physics_world(&app).contains_shape(original), Ok(true));
+}
+
+#[test]
+fn removing_body_transform_preserves_its_shape_and_custom_mass() {
+    let mut app = physics_app(Default::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(1.0, 2.0, 3.0),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let body = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    let original = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    let mut custom_mass = physics_world(&app).body_mass_data(body).unwrap();
+    custom_mass.mass = 42.0;
+    app.world_mut()
+        .non_send_mut::<BoxdddPhysicsContext>()
+        .world_mut()
+        .unwrap()
+        .set_body_mass_data(body, custom_mass)
+        .unwrap();
+
+    app.world_mut().entity_mut(entity).remove::<Transform>();
+    run_fixed_frames(&mut app, 2);
+    assert_eq!(
+        app.world().get::<BoxdddShape>(entity).unwrap().id(),
+        original
+    );
+    assert_eq!(physics_world(&app).body_mass(body), Ok(custom_mass.mass));
+}
+
+#[test]
+fn removing_child_transform_rebuilds_sphere_at_body_origin() {
+    let mut app = physics_app(Default::default());
+    let body = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(body),
+            Collider::sphere(0.5),
+            Transform::from_xyz(1.0, 2.0, 3.0),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let original = app.world().get::<BoxdddShape>(child).unwrap().id();
+    assert_eq!(
+        physics_world(&app).shape_sphere(original),
+        Ok(boxddd::Sphere::new(boxddd::Vec3::new(1.0, 2.0, 3.0), 0.5))
+    );
+
+    app.world_mut().entity_mut(child).remove::<Transform>();
+    run_fixed_frames(&mut app, 2);
+    let rebuilt = app.world().get::<BoxdddShape>(child).unwrap().id();
+    assert_ne!(rebuilt, original);
+    assert_eq!(physics_world(&app).contains_shape(original), Ok(false));
+    assert_eq!(
+        physics_world(&app).shape_sphere(rebuilt),
+        Ok(boxddd::Sphere::new(boxddd::Vec3::ZERO, 0.5))
+    );
+}
+
+#[test]
+fn collider_removal_overrides_a_no_op_material_removal() {
+    let (mut app, body, shape, joint) = scene();
+    let original = handles(&app, body, shape, joint);
+    app.world_mut()
+        .entity_mut(shape)
+        .insert(PhysicsMaterial::default());
+    app.update();
+    app.world_mut()
+        .entity_mut(shape)
+        .remove::<PhysicsMaterial>();
+    app.update();
+    assert_eq!(handles(&app, body, shape, joint), original);
+
+    app.world_mut()
+        .entity_mut(shape)
+        .insert(PhysicsMaterial::default())
+        .remove::<PhysicsMaterial>()
+        .remove::<Collider>()
+        .insert(Collider::sphere(0.5));
+    app.update();
+    assert_ne!(handles(&app, body, shape, joint).1, original.1);
+    assert_eq!(
+        physics_world(&app).contains_shape(original.1.id()),
+        Ok(false)
+    );
 }
 
 #[test]

@@ -22,11 +22,13 @@ use std::slice;
 /// Maximum number of material slots a compound mesh child can reference.
 pub const MAX_COMPOUND_MESH_MATERIALS: usize = u8::MAX as usize + 1;
 
-fn validate_child_aabb(context: &'static str, aabb: ffi::b3AABB) -> Result<()> {
-    let bounds = Aabb::from_raw(aabb);
+fn validate_child_aabb(context: &'static str, bounds: Aabb) -> Result<()> {
     if !bounds.is_valid() {
         return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
     }
+    // b3AABB_Center and b3AABB_Extents halve the sum and difference only
+    // after computing them in f32.
+    validation::vec3(context, bounds.lower_bound.plus(bounds.upper_bound))?;
     validation::vec3(context, bounds.upper_bound.minus(bounds.lower_bound))
 }
 
@@ -335,6 +337,7 @@ pub struct CompoundBuilder<'a> {
     meshes: Vec<ffi::b3CompoundMeshDef>,
     mesh_materials: Vec<Box<[ffi::b3SurfaceMaterial]>>,
     spheres: Vec<ffi::b3CompoundSphereDef>,
+    bounds: Option<Aabb>,
     error: Option<Error>,
     _lifetime: PhantomData<&'a ()>,
 }
@@ -349,6 +352,7 @@ impl<'a> CompoundBuilder<'a> {
             meshes: Vec::new(),
             mesh_materials: Vec::new(),
             spheres: Vec::new(),
+            bounds: None,
             error: None,
             _lifetime: PhantomData,
         }
@@ -374,7 +378,7 @@ impl<'a> CompoundBuilder<'a> {
         material.validate()?;
         self.validate_additional_child()?;
         let _call = Foundation::enter_transient_call()?;
-        validate_child_aabb("compound.sphere.aabb", unsafe {
+        self.include_child_aabb("compound.sphere.aabb", unsafe {
             ffi::b3ComputeSphereAABB(sphere.raw(), Transform::IDENTITY.into_raw())
         })?;
         self.spheres.push(ffi::b3CompoundSphereDef {
@@ -408,7 +412,7 @@ impl<'a> CompoundBuilder<'a> {
         material.validate()?;
         self.validate_additional_child()?;
         let _call = Foundation::enter_transient_call()?;
-        validate_child_aabb("compound.capsule.aabb", unsafe {
+        self.include_child_aabb("compound.capsule.aabb", unsafe {
             ffi::b3ComputeCapsuleAABB(capsule.raw(), Transform::IDENTITY.into_raw())
         })?;
         self.capsules.push(ffi::b3CompoundCapsuleDef {
@@ -499,7 +503,7 @@ impl<'a> CompoundBuilder<'a> {
         }
         self.validate_additional_child()?;
         let _call = Foundation::enter_transient_call()?;
-        validate_child_aabb("compound.hull.aabb", unsafe {
+        self.include_child_aabb("compound.hull.aabb", unsafe {
             ffi::b3ComputeHullAABB(hull, transform.into_raw())
         })?;
         self.hulls.push(ffi::b3CompoundHullDef {
@@ -573,7 +577,7 @@ impl<'a> CompoundBuilder<'a> {
             .collect::<Result<_>>()?;
         self.validate_additional_child()?;
         let _call = Foundation::enter_transient_call()?;
-        validate_child_aabb("compound.mesh.aabb", unsafe {
+        self.include_child_aabb("compound.mesh.aabb", unsafe {
             ffi::b3ComputeMeshAABB(mesh.as_ptr(), transform.into_raw(), scale.into_raw())
         })?;
         self.mesh_materials.push(raw_materials.into_boxed_slice());
@@ -599,6 +603,9 @@ impl<'a> CompoundBuilder<'a> {
             return Err(error);
         }
         self.validate_layout()?;
+        if let Some(bounds) = self.bounds {
+            validate_child_aabb("compound.aabb", bounds)?;
+        }
         let def = ffi::b3CompoundDef {
             capsules: self.capsules.as_mut_ptr(),
             capsuleCount: self.capsules.len() as i32,
@@ -610,6 +617,21 @@ impl<'a> CompoundBuilder<'a> {
             sphereCount: self.spheres.len() as i32,
         };
         Compound::from_native(|| unsafe { ffi::b3CreateCompound(&def) })
+    }
+
+    fn include_child_aabb(&mut self, context: &'static str, raw: ffi::b3AABB) -> Result<()> {
+        let child = Aabb::from_raw(raw);
+        validate_child_aabb(context, child)?;
+        let bounds = self.bounds.get_or_insert(child);
+        let lo = &mut bounds.lower_bound;
+        let hi = &mut bounds.upper_bound;
+        lo.x = lo.x.min(child.lower_bound.x);
+        lo.y = lo.y.min(child.lower_bound.y);
+        lo.z = lo.z.min(child.lower_bound.z);
+        hi.x = hi.x.max(child.upper_bound.x);
+        hi.y = hi.y.max(child.upper_bound.y);
+        hi.z = hi.z.max(child.upper_bound.z);
+        Ok(())
     }
 
     fn child_count(&self) -> usize {

@@ -1,5 +1,5 @@
 use crate::error::{Error, InvalidValueReason, Result};
-use crate::types::{Pos, Quat, Transform, Vec3};
+use crate::types::{Matrix3, Pos, Quat, Transform, Vec3};
 pub(crate) use boxddd_sys::native_abi;
 use std::ffi::CString;
 
@@ -55,6 +55,13 @@ pub(crate) fn vec3(context: &'static str, value: Vec3) -> Result<()> {
     } else {
         Err(invalid(context, InvalidValueReason::NonFinite))
     }
+}
+
+#[inline]
+pub(crate) fn matrix3(context: &'static str, value: Matrix3) -> Result<()> {
+    vec3(context, value.cx)?;
+    vec3(context, value.cy)?;
+    vec3(context, value.cz)
 }
 
 #[inline]

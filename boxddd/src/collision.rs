@@ -831,9 +831,53 @@ pub fn compute_height_field_aabb(height_field: &HeightField, transform: Transfor
     callback_state::check_not_in_callback()?;
     transform.validate()?;
     let _call = Foundation::enter_transient_call()?;
-    Ok(Aabb::from_raw(unsafe {
-        ffi::b3ComputeHeightFieldAABB(height_field.as_ptr(), transform.into_raw())
-    }))
+    let bounds = height_field.as_view().aabb().validate()?;
+    if transform == Transform::IDENTITY {
+        return Ok(bounds);
+    }
+
+    // The f32 center/extents round trip can erase the smaller endpoint.
+    // Rotate all corners in f64 and round each final bound outwards.
+    let (lo, hi) = (bounds.lower_bound, bounds.upper_bound);
+    let q = transform.q.v;
+    let [i, j, k, w] = [q.x, q.y, q.z, transform.q.s].map(f64::from);
+    let p = transform.p;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for x in [lo.x, hi.x].map(f64::from) {
+        for y in [lo.y, hi.y].map(f64::from) {
+            for z in [lo.z, hi.z].map(f64::from) {
+                // v + 2 * cross(q.v, cross(q.v, v) + q.s * v)
+                let tx = j * z - k * y + w * x;
+                let ty = k * x - i * z + w * y;
+                let tz = i * y - j * x + w * z;
+                let corner = [
+                    x + 2. * (j * tz - k * ty) + f64::from(p.x),
+                    y + 2. * (k * tx - i * tz) + f64::from(p.y),
+                    z + 2. * (i * ty - j * tx) + f64::from(p.z),
+                ];
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(corner[axis]);
+                    max[axis] = max[axis].max(corner[axis]);
+                }
+            }
+        }
+    }
+    Aabb {
+        lower_bound: min
+            .map(|v| {
+                let f = v as f32;
+                if f64::from(f) > v { f.next_down() } else { f }
+            })
+            .into(),
+        upper_bound: max
+            .map(|v| {
+                let f = v as f32;
+                if f64::from(f) < v { f.next_up() } else { f }
+            })
+            .into(),
+    }
+    .validate()
 }
 
 /// Computes the world-space AABB for a transformed compound.
@@ -841,9 +885,8 @@ pub fn compute_compound_aabb(compound: &Compound, transform: Transform) -> Resul
     callback_state::check_not_in_callback()?;
     transform.validate()?;
     let _call = Foundation::enter_transient_call()?;
-    Ok(Aabb::from_raw(unsafe {
-        ffi::b3ComputeCompoundAABB(compound.as_ptr(), transform.into_raw())
-    }))
+    Aabb::from_raw(unsafe { ffi::b3ComputeCompoundAABB(compound.as_ptr(), transform.into_raw()) })
+        .validate()
 }
 
 /// Computes closest points and distance between two shape proxies.
@@ -1477,7 +1520,7 @@ fn cast_output(raw: ffi::b3CastOutput, scale: f32) -> Result<CastOutput> {
     Ok(hit)
 }
 
-fn unit_shape_cast(input: ShapeCastInput) -> Result<(ShapeCastInput, f32)> {
+pub(crate) fn unit_shape_cast(input: ShapeCastInput) -> Result<(ShapeCastInput, f32)> {
     let mut input = input.validate()?;
     let scale;
     (input.translation, input.max_fraction, scale) = normalize_segment(

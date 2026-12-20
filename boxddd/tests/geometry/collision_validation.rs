@@ -460,3 +460,20 @@ fn extended_rays_reject_overflow_in_displacement_or_squared_length() -> boxddd::
     }
     Ok(())
 }
+
+#[test]
+fn stationary_grid_line_rays_keep_both_neighbors_after_crossing_cells() -> boxddd::Result<()> {
+    use boxddd::{HEIGHT_FIELD_HOLE as H, RayCastInput, ray_cast_height_field};
+    Foundation::initialize_default()?;
+    for (materials, origin, translation) in [
+        ([H, H, 0, H], [1., 0.03125, 0.5], [0., -0.0625, 1.5]),
+        ([H, 0, H, H], [0.5, 0.03125, 1.], [1.5, -0.0625, 0.]),
+    ] {
+        let field = HeightField::from_samples(3, 3, [0.; 9], [1.; 3], Some(&materials), false)?;
+        let hit = ray_cast_height_field(&field, RayCastInput::new(origin, translation)?)?;
+        assert!(hit.hit, "{origin:?}");
+        assert!((hit.fraction - 0.5).abs() < 1e-6, "{hit:?}");
+        assert_eq!(hit.point.y, 0.);
+    }
+    Ok(())
+}

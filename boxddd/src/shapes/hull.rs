@@ -3,7 +3,7 @@ use super::{layout, validate_mesh_scale};
 use crate::core::foundation::OrdinaryLease;
 use crate::core::{callback_state, validation};
 use crate::error::{Error, InvalidValueReason, Result};
-use crate::types::{Aabb, Transform, Vec3, vec3_cross, vec3_dot};
+use crate::types::{Aabb, Matrix3, Transform, Vec3, vec3_cross, vec3_dot};
 use boxddd_sys::ffi;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
@@ -233,13 +233,39 @@ impl Hull {
     }
 
     fn from_native(create: impl FnOnce() -> *mut ffi::b3HullData) -> Result<Self> {
-        create_native_owner(create)
-            .map(|(raw, foundation_lease)| HullInner {
+        let (raw, foundation_lease) = create_native_owner(create)?;
+        let hull = Self {
+            inner: Some(HullInner {
                 raw,
                 _foundation_lease: foundation_lease,
                 _not_send_sync: PhantomData,
-            })
-            .map(|inner| Self { inner: Some(inner) })
+            }),
+        };
+        // Take ownership before checking the cooked data so rejection also
+        // frees allocations returned by externally linked Box3D builds.
+        hull.validate_geometry()
+            .map_err(|_| validation::invalid("hull.geometry", InvalidValueReason::OutOfRange))?;
+        Ok(hull)
+    }
+
+    fn validate_geometry(&self) -> Result<()> {
+        let data = self.as_hull_data();
+        validation::positive("hull.volume", data.volume)?;
+        validation::positive("hull.surface_area", data.surfaceArea)?;
+        validation::positive("hull.inner_radius", data.innerRadius)?;
+        validation::vec3("hull.center", Vec3::from_raw(data.center))?;
+        validation::matrix3(
+            "hull.central_inertia",
+            Matrix3::from_raw(data.centralInertia),
+        )?;
+        validation::vec3(
+            "hull.aabb.lower_bound",
+            Vec3::from_raw(data.aabb.lowerBound),
+        )?;
+        validation::vec3(
+            "hull.aabb.upper_bound",
+            Vec3::from_raw(data.aabb.upperBound),
+        )
     }
 
     fn inner(&self) -> &HullInner {
@@ -459,4 +485,24 @@ impl<'a> ShapeHull<'a> {
     pub const fn face_count(&self) -> i32 {
         self.raw.faceCount
     }
+}
+
+#[test]
+fn owned_hull_rejects_nonfinite_inertia_from_native_constructor() -> Result<()> {
+    crate::Foundation::initialize_default()?;
+    let source = Hull::from_points([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 4)?;
+    // Simulate an external library returning a non-null, malformed hull.
+    // Only the new allocation is modified, before ownership passes to Hull.
+    let result = Hull::from_native(|| unsafe {
+        let raw = ffi::b3CloneHull(source.as_ptr());
+        if let Some(data) = raw.as_mut() {
+            data.centralInertia.cz.y = f32::INFINITY;
+        }
+        raw
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        validation::invalid("hull.geometry", InvalidValueReason::OutOfRange)
+    );
+    Ok(())
 }

@@ -447,7 +447,7 @@ impl HeightField {
         Ok(true)
     }
 
-    fn as_view(&self) -> ShapeHeightField<'_> {
+    pub(crate) fn as_view(&self) -> ShapeHeightField<'_> {
         ShapeHeightField::from_raw(unsafe { self.inner().raw.as_ref() })
     }
 

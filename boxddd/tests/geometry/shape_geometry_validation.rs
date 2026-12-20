@@ -666,3 +666,37 @@ fn box_hulls_reject_collapsed_planes_and_nonfinite_derived_geometry() {
         ));
     }
 }
+
+#[test]
+fn tetrahedron_rejects_rounded_center_and_overflowing_inertia() -> boxddd::Result<()> {
+    foundation();
+    let x = 8_388_608.;
+    let points = [
+        Vec3::new(x, 0., 0.),
+        Vec3::new(x + 1., 0., 0.),
+        Vec3::new(x, 1., 0.),
+        Vec3::new(x, 0., 1.),
+    ];
+    assert!(Hull::from_points(points, 4).is_err());
+    let hull = Hull::from_points([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], 4)?;
+    assert!(
+        hull.clone_transformed(Transform::IDENTITY, [5e7; 3])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn compound_rejects_overflow_in_center_sum_and_combined_span() -> boxddd::Result<()> {
+    foundation();
+    let material = SurfaceMaterial::default();
+    assert!(matches!(
+        Compound::single_sphere(Sphere::new([2e38, 0., 0.], 1.), material),
+        Err(Error::InvalidValue { .. })
+    ));
+    let builder = Compound::builder()
+        .with_sphere(Sphere::new([-1.5e38, 0., 0.], 5e37), material)?
+        .with_sphere(Sphere::new([1.5e38, 0., 0.], 5e37), material)?;
+    assert!(matches!(builder.build(), Err(Error::InvalidValue { .. })));
+    Ok(())
+}

@@ -1,31 +1,51 @@
 //! Capture IDs while components are still readable, even across paused fixed ticks.
 use super::*;
 use bevy_ecs::prelude::{Discard, On, Or, Remove, ResMut, Resource};
+use bevy_ecs::query::QueryItem;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalReason {
+    Forced,
+    Rebuild,
+}
 
 #[derive(Resource, Default)]
 pub(crate) struct PendingRemovals {
     bodies: Vec<(Entity, BodyId)>,
-    shapes: Vec<(Entity, ShapeId)>,
-    joints: Vec<(Entity, JointId)>,
+    shapes: Vec<(Entity, ShapeId, RemovalReason)>,
+    joints: Vec<(Entity, JointId, RemovalReason)>,
 }
 
 impl PendingRemovals {
     fn push_body(&mut self, entity: Entity, id: BodyId) {
-        push_unique(&mut self.bodies, (entity, id));
+        if !self.bodies.contains(&(entity, id)) {
+            self.bodies.push((entity, id));
+        }
     }
 
-    fn push_shape(&mut self, entity: Entity, id: ShapeId) {
-        push_unique(&mut self.shapes, (entity, id));
+    fn push_shape(&mut self, entity: Entity, id: ShapeId, reason: RemovalReason) {
+        push_unique(&mut self.shapes, entity, id, reason);
     }
 
-    fn push_joint(&mut self, entity: Entity, id: JointId) {
-        push_unique(&mut self.joints, (entity, id));
+    fn push_joint(&mut self, entity: Entity, id: JointId, reason: RemovalReason) {
+        push_unique(&mut self.joints, entity, id, reason);
     }
 }
 
-fn push_unique<Id: PartialEq>(queue: &mut Vec<(Entity, Id)>, pair: (Entity, Id)) {
-    if !queue.contains(&pair) {
-        queue.push(pair);
+// A discarded handle or removed declaration takes precedence over a rebuild,
+// regardless of observer order or a failed attempt on a previous tick.
+fn push_unique<Id: PartialEq>(
+    queue: &mut Vec<(Entity, Id, RemovalReason)>,
+    entity: Entity,
+    id: Id,
+    reason: RemovalReason,
+) {
+    if let Some((_, _, existing)) = queue.iter_mut().find(|(e, i, _)| *e == entity && *i == id) {
+        if reason == RemovalReason::Forced {
+            *existing = reason;
+        }
+    } else {
+        queue.push((entity, id, reason));
     }
 }
 
@@ -39,15 +59,23 @@ pub(crate) fn queue_body(
     }
 }
 
-type ShapeComponents = (Collider, PhysicsMaterial, ChildOf, Transform);
-
 pub(crate) fn queue_shape(
-    event: On<Remove<ShapeComponents>>,
+    event: On<Remove<Collider>>,
     handles: Query<&BoxdddShape, Allow<Disabled>>,
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(shape) = handles.get(event.entity) {
-        pending.push_shape(event.entity, shape.id());
+        pending.push_shape(event.entity, shape.id(), RemovalReason::Forced);
+    }
+}
+
+pub(crate) fn queue_shape_rebuild(
+    event: On<Remove<(PhysicsMaterial, ChildOf, Transform)>>,
+    handles: Query<&BoxdddShape, Allow<Disabled>>,
+    mut pending: ResMut<PendingRemovals>,
+) {
+    if let Ok(shape) = handles.get(event.entity) {
+        pending.push_shape(event.entity, shape.id(), RemovalReason::Rebuild);
     }
 }
 
@@ -57,7 +85,7 @@ pub(crate) fn queue_joint(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(joint) = handles.get(event.entity) {
-        pending.push_joint(event.entity, joint.id());
+        pending.push_joint(event.entity, joint.id(), RemovalReason::Forced);
     }
 }
 
@@ -79,7 +107,7 @@ pub(crate) fn discard_shape(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(handle) = handles.get(event.entity) {
-        pending.push_shape(event.entity, handle.id());
+        pending.push_shape(event.entity, handle.id(), RemovalReason::Forced);
     }
 }
 
@@ -89,7 +117,7 @@ pub(crate) fn discard_joint(
     mut pending: ResMut<PendingRemovals>,
 ) {
     if let Ok(handle) = handles.get(event.entity) {
-        pending.push_joint(event.entity, handle.id());
+        pending.push_joint(event.entity, handle.id(), RemovalReason::Forced);
     }
 }
 
@@ -188,7 +216,7 @@ pub(crate) fn reconcile_stale_handles(
         if world.contains_shape(id) == Ok(false) {
             dead_shapes.push(id);
         } else if declaration.is_err() {
-            pending.push_shape(entity, id);
+            pending.push_shape(entity, id, RemovalReason::Forced);
         } else {
             commands.entity(entity).insert(BoxdddShape(id));
         }
@@ -206,7 +234,7 @@ pub(crate) fn reconcile_stale_handles(
         if world.contains_joint(id) == Ok(false) {
             dead_joints.push(id);
         } else if declaration.is_err() {
-            pending.push_joint(entity, id);
+            pending.push_joint(entity, id, RemovalReason::Forced);
         } else {
             commands.entity(entity).insert(BoxdddJoint(id));
         }
@@ -256,18 +284,35 @@ pub(crate) fn cleanup_removed_bodies(
     });
 }
 
+type ShapeDeclaration = (
+    Has<RigidBody>,
+    &'static Collider,
+    Option<&'static PhysicsMaterial>,
+    Option<&'static Transform>,
+    Option<&'static ChildOf>,
+);
+
+fn shape_matches(
+    registry: &PhysicsRegistry,
+    entity: Entity,
+    id: ShapeId,
+    (has_own_rigid_body, collider, material, transform, parent): QueryItem<
+        '_,
+        '_,
+        ShapeDeclaration,
+    >,
+) -> bool {
+    let own_body = registry.body_id(entity);
+    resolve_collider_body(has_own_rigid_body, own_body, parent, registry).is_ok_and(|body| {
+        let descriptor = shape_descriptor(own_body, *collider, material, transform);
+        registry.matches_shape(id, body, descriptor)
+    })
+}
+
 type ChangedShapes<'w, 's> = Query<
     'w,
     's,
-    (
-        Entity,
-        &'static BoxdddShape,
-        Has<RigidBody>,
-        &'static Collider,
-        Option<&'static PhysicsMaterial>,
-        Option<&'static Transform>,
-        Option<&'static ChildOf>,
-    ),
+    (Entity, &'static BoxdddShape, ShapeDeclaration),
     (
         Allow<Disabled>,
         Or<(
@@ -289,18 +334,23 @@ pub(crate) fn cleanup_removed_colliders(
     mut errors: MessageWriter<BoxdddErrorMessage>,
     mut pending: ResMut<PendingRemovals>,
     shapes: ChangedShapes,
+    current: Query<ShapeDeclaration, Allow<Disabled>>,
 ) {
-    for (entity, shape, has_own_rigid_body, collider, material, transform, parent) in &shapes {
-        let own_body = context.registry.body_id(entity);
-        let descriptor = shape_descriptor(own_body, *collider, material, transform);
-        if !resolve_collider_body(has_own_rigid_body, own_body, parent, &context.registry)
-            .is_ok_and(|body| context.registry.matches_shape(shape.id(), body, descriptor))
-        {
-            pending.push_shape(entity, shape.id());
+    for (entity, shape, declaration) in &shapes {
+        if !shape_matches(&context.registry, entity, shape.id(), declaration) {
+            pending.push_shape(entity, shape.id(), RemovalReason::Rebuild);
         }
     }
-    pending.shapes.retain(|&(entity, id)| {
+    pending.shapes.retain(|&(entity, id, reason)| {
         if !context.registry.owns_shape(entity, id) {
+            return false;
+        }
+        // Optional component removals and retries can leave the descriptor unchanged.
+        if reason == RemovalReason::Rebuild
+            && current
+                .get(entity)
+                .is_ok_and(|declaration| shape_matches(&context.registry, entity, id, declaration))
+        {
             return false;
         }
         match context
@@ -330,15 +380,21 @@ pub(crate) fn cleanup_removed_colliders(
     });
 }
 
+type JointDeclaration = (&'static JointTarget, &'static Joint);
+
+fn joint_matches(
+    registry: &PhysicsRegistry,
+    id: JointId,
+    (target, joint): QueryItem<'_, '_, JointDeclaration>,
+) -> bool {
+    resolve_joint_bodies(target, registry)
+        .is_ok_and(|endpoints| registry.matches_joint(id, endpoints, *joint))
+}
+
 type ChangedJoints<'w, 's> = Query<
     'w,
     's,
-    (
-        Entity,
-        &'static BoxdddJoint,
-        &'static JointTarget,
-        &'static Joint,
-    ),
+    (Entity, &'static BoxdddJoint, JointDeclaration),
     (
         Allow<Disabled>,
         Or<(Changed<BoxdddJoint>, Changed<JointTarget>, Changed<Joint>)>,
@@ -352,16 +408,22 @@ pub(crate) fn cleanup_removed_joints(
     mut errors: MessageWriter<BoxdddErrorMessage>,
     mut pending: ResMut<PendingRemovals>,
     joints: ChangedJoints,
+    current: Query<JointDeclaration, Allow<Disabled>>,
 ) {
-    for (entity, id, target, joint) in &joints {
-        if !resolve_joint_bodies(target, &context.registry)
-            .is_ok_and(|endpoints| context.registry.matches_joint(id.id(), endpoints, *joint))
-        {
-            pending.push_joint(entity, id.id());
+    for (entity, joint, declaration) in &joints {
+        if !joint_matches(&context.registry, joint.id(), declaration) {
+            pending.push_joint(entity, joint.id(), RemovalReason::Rebuild);
         }
     }
-    pending.joints.retain(|&(entity, id)| {
+    pending.joints.retain(|&(entity, id, reason)| {
         if !context.registry.owns_joint(entity, id) {
+            return false;
+        }
+        if reason == RemovalReason::Rebuild
+            && current
+                .get(entity)
+                .is_ok_and(|declaration| joint_matches(&context.registry, id, declaration))
+        {
             return false;
         }
         match context

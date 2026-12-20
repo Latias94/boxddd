@@ -172,6 +172,7 @@ impl World {
                 col.z += local.z + delta.z;
             }
         }
-        total.validate()
+        total.validate()?;
+        body_api::validate_mass_center_velocity_shift(body.into_raw(), total.center)
     }
 }

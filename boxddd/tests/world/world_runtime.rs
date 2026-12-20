@@ -605,3 +605,169 @@ fn world_cast_clips_never_widen_across_body_types() -> boxddd::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn accumulated_forces_keep_velocity_finite_even_at_zero_dt() -> boxddd::Result<()> {
+    let f = foundation();
+    for dt in [1. / 60., 0.] {
+        let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+        let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+        world.create_sphere_shape(
+            body,
+            &f.shape_def_builder().density(1.).build(),
+            &Sphere::new(Vec3::ZERO, 1.),
+        )?;
+        assert!(world.body_awake(body)?);
+        for _ in 0..2 {
+            world.apply_force_to_center(body, Vec3::new(2e38, 0., 0.), true)?;
+        }
+        world.step(dt, 1)?.into_result()?;
+        let velocity = world.body_linear_velocity(body)?;
+        assert!(velocity.is_valid(), "dt={dt}, velocity={velocity:?}");
+        if dt == 0. {
+            assert_eq!(velocity, Vec3::ZERO);
+        } else {
+            assert!(velocity.x > 0.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gyroscopic_overflow_keeps_angular_velocity_finite() -> boxddd::Result<()> {
+    use boxddd::{MassData, Matrix3};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .linear_damping(0.)
+            .angular_damping(0.)
+            .build(),
+    )?;
+    world.set_body_mass_data(
+        body,
+        MassData {
+            mass: 1.,
+            center: Vec3::ZERO,
+            inertia: Matrix3 {
+                cx: Vec3::X,
+                cy: Vec3::new(0., 2., 0.),
+                cz: Vec3::new(0., 0., 2.),
+            },
+        },
+    )?;
+    world.apply_angular_impulse(body, Vec3::new(1e15, 2e15, 0.), true)?;
+    assert_eq!(
+        world.body_angular_velocity(body)?,
+        Vec3::new(1e15, 1e15, 0.)
+    );
+    world.step(1. / 60., 1)?.into_result()?;
+    assert!(world.body_angular_velocity(body)?.is_valid());
+    Ok(())
+}
+
+#[test]
+fn target_transform_rejects_overflow_before_changing_velocity() -> boxddd::Result<()> {
+    use boxddd::{Pos, Quat, WorldTransform, error::InvalidValueReason};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def_builder().gravity(Vec3::ZERO).build())?;
+    let body = world.create_body(f.body_def_builder().body_type(BodyType::Dynamic).build())?;
+    assert!(world.body_awake(body)?);
+    let target = WorldTransform::new(Pos::new(8., 0., 0.), Quat::IDENTITY);
+    for (xf, dt) in [
+        (target, f32::MIN_POSITIVE),
+        (target, 1e-20), // The components fit, but the squared speed overflows.
+        (WorldTransform::IDENTITY, f32::from_bits(1)),
+        (
+            WorldTransform::new(Pos::ZERO, Quat::new(Vec3::X, 0.)),
+            5e-39,
+        ),
+    ] {
+        assert_eq!(
+            world.set_body_target_transform(body, xf, dt, true),
+            Err(Error::InvalidValue {
+                context: "body.target_transform",
+                reason: InvalidValueReason::OutOfRange,
+            })
+        );
+        assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+        assert_eq!(world.body_angular_velocity(body)?, Vec3::ZERO);
+    }
+    world.step(1. / 60., 1)?.into_result()?;
+
+    // Rotation alone can move an offset center even when the origin stays put.
+    world.create_sphere_shape(
+        body,
+        &f.shape_def_builder().density(1.).build(),
+        &Sphere::new(Vec3::X, 1.),
+    )?;
+    let turn = WorldTransform::new(Pos::ZERO, Quat::new(Vec3::Z, 0.));
+    assert!(matches!(
+        world.set_body_target_transform(body, turn, 1e-20, true),
+        Err(Error::InvalidValue { .. })
+    ));
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+    world.set_body_target_transform(body, turn, 0.5, true)?;
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::new(-4., 0., 0.));
+    assert_eq!(world.body_angular_velocity(body)?, Vec3::new(0., 0., 4.));
+    Ok(())
+}
+
+#[test]
+fn mass_center_shift_rejects_velocity_overflow_before_mutation() -> boxddd::Result<()> {
+    use boxddd::{MassData, Matrix3, error::InvalidValueReason};
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(
+        f.body_def_builder()
+            .body_type(BodyType::Dynamic)
+            .angular_velocity([0., 0., 2.])
+            .build(),
+    )?;
+    assert!(world.body_awake(body)?);
+    let before = world.body_mass_data(body)?;
+    let mass = MassData {
+        mass: 1.,
+        center: Vec3::new(2e38, 0., 0.),
+        inertia: Matrix3 {
+            cx: Vec3::X,
+            cy: Vec3::Y,
+            cz: Vec3::Z,
+        },
+    };
+    let expected = Error::InvalidValue {
+        context: "body.mass_center",
+        reason: InvalidValueReason::OutOfRange,
+    };
+    assert_eq!(world.set_body_mass_data(body, mass).unwrap_err(), expected);
+    assert_eq!(world.body_mass_data(body)?, before);
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+
+    // Attaching an offset shape recomputes the same velocity shift from its mass.
+    world.set_body_angular_velocity(body, [0., 0., 2e38])?;
+    let attach = world.create_sphere_shape(
+        body,
+        &f.shape_def_builder().density(1.).build(),
+        &Sphere::new([2., 0., 0.], 1.),
+    );
+    assert_eq!(attach.unwrap_err(), expected);
+    assert!(world.body_shapes(body)?.is_empty());
+    assert_eq!(world.body_mass_data(body)?, before);
+    assert_eq!(world.body_linear_velocity(body)?, Vec3::ZERO);
+
+    // The cross product fits here, but adding it to the initial velocity does not.
+    let velocity = Vec3::new(0., 2e38, 0.);
+    world.set_body_linear_velocity(body, velocity)?;
+    let offset = MassData {
+        center: Vec3::X,
+        ..mass
+    };
+    assert_eq!(
+        world.set_body_mass_data(body, offset).unwrap_err(),
+        expected
+    );
+    assert_eq!(world.body_linear_velocity(body)?, velocity);
+    assert_eq!(world.body_mass_data(body)?, before);
+    Ok(())
+}

@@ -1,6 +1,8 @@
 use super::convex::MassChange;
 use super::*;
-use crate::collision::{ShapeCastInput, ShapeProxy, normalize_ray, restore_ray_fraction};
+use crate::collision::{
+    ShapeCastInput, ShapeProxy, normalize_ray, restore_ray_fraction, unit_shape_cast,
+};
 use crate::error::InvalidValueReason;
 use crate::query::{BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter};
 use crate::types::{Transform, vec3_cross, vec3_dot};
@@ -228,6 +230,7 @@ impl World {
         validation::quaternion("body.target_transform.rotation", target.q)?;
         validation::positive("body.target_transform.time_step", time_step)?;
         let _call = self.enter_body_call(body_id)?;
+        validate_target_velocities(body_id.into_raw(), target, time_step)?;
         unsafe {
             ffi::b3Body_SetTargetTransform(body_id.into_raw(), target.into_raw(), time_step, wake)
         };
@@ -525,6 +528,7 @@ impl World {
                 InvalidValueReason::InvalidCombination,
             ));
         }
+        validate_mass_center_velocity_shift(body_id.into_raw(), mass_data.center)?;
         let storage = &mut self.state_mut().storage;
         storage
             .explicit_mass_bodies
@@ -819,7 +823,7 @@ impl World {
     ) -> Result<Option<BodyCastHit>> {
         callback_state::check_not_in_callback()?;
         let origin = origin.into().validate()?;
-        let input = input.validate()?;
+        let (input, scale) = unit_shape_cast(input)?;
         let relative = relative_query_transform(body_transform, origin)?;
         let translation = local_translation(relative.q, input.translation)?;
         let fraction = input.max_fraction;
@@ -836,9 +840,30 @@ impl World {
                 Vec3::new(local.x + sweep.x, local.y + sweep.y, local.z + sweep.z),
             )?;
         }
+        // A mesh shape cast stops a contact tolerance short of the triangle.
+        // Cast a point as a ray in the same relative frame so a large world
+        // origin cannot round away the point's offset before intersection.
+        if let [point] = input.proxy.points()
+            && input.proxy.radius() == 0.
+            && !input.can_encroach
+        {
+            let mut hit = self.body_cast_ray_with_options(
+                body_id,
+                *point,
+                input.translation,
+                filter,
+                input.max_fraction,
+                WorldTransform::new(relative.p.into(), relative.q),
+            )?;
+            if let Some(hit) = &mut hit {
+                hit.point = offset_position(origin, hit.point).validate()?;
+                hit.fraction = restore_ray_fraction(hit.fraction, scale)?;
+            }
+            return Ok(hit);
+        }
         let raw_input = input.raw();
         let _call = self.enter_body_call(body_id)?;
-        let raw = unsafe {
+        let mut raw = unsafe {
             ffi::b3Body_CastShape(
                 body_id.into_raw(),
                 origin.into_raw(),
@@ -851,6 +876,7 @@ impl World {
             )
         };
         if raw.hit {
+            raw.fraction = restore_ray_fraction(raw.fraction, scale)?;
             let shape_id = self.state().storage.resolve_shape(raw.shapeId)?;
             Ok(BodyCastHit::from_raw(raw, shape_id))
         } else {
@@ -1069,6 +1095,78 @@ impl World {
             Ok(unsafe { ContactData::from_raw_parts(raw, contact_id, shape_id_a, shape_id_b) })
         })
     }
+}
+
+fn offset_position(p: Pos, offset: Pos) -> Pos {
+    Pos::new(p.x + offset.x, p.y + offset.y, p.z + offset.z)
+}
+
+// Match b3TransformWorldPoint and b3SubPos. Rotate in f32, then subtract
+// the centers in world precision before narrowing the displacement to f32.
+fn center_displacement(
+    body: ffi::b3BodyId,
+    transform: WorldTransform,
+    local: Vec3,
+    context: &'static str,
+) -> Result<Vec3> {
+    let q = transform.q;
+    let inner = vec3_cross(q.v, local).plus(local.scaled(q.s));
+    let rotated = local.plus(vec3_cross(q.v, inner).scaled(2.));
+    let center = offset_position(transform.p, rotated.into());
+    let old = Pos::from_raw(unsafe { ffi::b3Body_GetWorldCenter(body) });
+    validation::relative_position(context, center, old)
+        .map_err(|_| validation::invalid(context, InvalidValueReason::OutOfRange))
+}
+
+fn validate_target_velocities(
+    body: ffi::b3BodyId,
+    target: WorldTransform,
+    time_step: f32,
+) -> Result<()> {
+    const CONTEXT: &str = "body.target_transform";
+    let invalid = || validation::invalid(CONTEXT, InvalidValueReason::OutOfRange);
+    let inv_dt = time_step.recip();
+    if !inv_dt.is_finite() {
+        return Err(invalid());
+    }
+    let local = Vec3::from_raw(unsafe { ffi::b3Body_GetLocalCenter(body) });
+    let linear = center_displacement(body, target, local, CONTEXT)?.scaled(inv_dt);
+    if !vec3_dot(linear, linear).is_finite() {
+        return Err(invalid());
+    }
+
+    // b3Body_SetTargetTransform takes the shortest arc, then multiplies
+    // (q2 - q1) by conjugate(q1) before scaling the vector part.
+    let q1 = Quat::from_raw(unsafe { ffi::b3Body_GetRotation(body) });
+    let mut q2 = target.q;
+    if vec3_dot(q1.v, q2.v) + q1.s * q2.s < 0. {
+        q2 = Quat::new(q2.v.scaled(-1.), -q2.s);
+    }
+    let dv = q2.v.minus(q1.v);
+    let conjugate = q1.v.scaled(-1.);
+    let omega = vec3_cross(dv, conjugate)
+        .plus(conjugate.scaled(q2.s - q1.s))
+        .plus(dv.scaled(q1.s));
+    if !omega.scaled(2. * inv_dt).is_valid() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_mass_center_velocity_shift(
+    body: ffi::b3BodyId,
+    new_local_center: Vec3,
+) -> Result<()> {
+    const CONTEXT: &str = "body.mass_center";
+    let transform = WorldTransform::from_raw(unsafe { ffi::b3Body_GetTransform(body) });
+    let delta = center_displacement(body, transform, new_local_center, CONTEXT)?;
+    let omega = Vec3::from_raw(unsafe { ffi::b3Body_GetAngularVelocity(body) });
+    let velocity = Vec3::from_raw(unsafe { ffi::b3Body_GetLinearVelocity(body) });
+    let shift = vec3_cross(omega, delta);
+    if !shift.is_valid() || !velocity.plus(shift).is_valid() {
+        return Err(validation::invalid(CONTEXT, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
 }
 
 fn receives_load(body: ffi::b3BodyId, wake: bool) -> bool {
