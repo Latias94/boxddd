@@ -70,5 +70,9 @@ path = "examples/physics_picking_3d.rs"
 
 [[example]]
 name = "testbed_3d"
-path = "examples/testbed_3d/main.rs"
+path = "examples/testbed_3d.rs"
 required-features = ["debug-gizmos"]
+
+[[test]]
+name = "testbed"
+path = "examples/testbed_3d/tests.rs"

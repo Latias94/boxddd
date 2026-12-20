@@ -1,32 +1,9 @@
+use super::{physics_app, physics_world, run_fixed_frames};
 use bevy_app::App;
 use bevy_boxddd::prelude::*;
 use bevy_ecs::message::Messages;
 use bevy_math::Vec3;
-use bevy_time::{TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
-
-fn physics_app(settings: BoxdddPhysicsSettings) -> App {
-    let mut app = App::new();
-    app.add_plugins(TimePlugin)
-        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
-        .add_plugins(
-            BoxdddPhysicsPlugin::new(boxddd::FoundationConfig::default()).with_settings(settings),
-        );
-    app
-}
-
-fn run_fixed_frames(app: &mut App, count: usize) {
-    for _ in 0..count {
-        app.update();
-    }
-}
-
-fn physics_world(app: &App) -> &boxddd::World {
-    app.world()
-        .get_non_send::<BoxdddPhysicsContext>()
-        .and_then(BoxdddPhysicsContext::world)
-        .expect("physics world should be initialized")
-}
 
 fn dynamic_body(app: &mut App, position: Vec3) -> bevy_ecs::entity::Entity {
     app.world_mut()
@@ -43,6 +20,16 @@ fn every_public_joint_variant_creates_expected_native_joint_type() {
         (Joint::weld(), boxddd::JointType::Weld),
         (Joint::prismatic(), boxddd::JointType::Prismatic),
         (Joint::wheel(), boxddd::JointType::Wheel),
+        (Joint::Filter, boxddd::JointType::Filter),
+        (Joint::Motor, boxddd::JointType::Motor),
+        (Joint::Mover, boxddd::JointType::Mover),
+        (Joint::Parallel, boxddd::JointType::Parallel),
+        (Joint::Pogo, boxddd::JointType::Pogo),
+        (Joint::Tire, boxddd::JointType::Tire),
+        (
+            Joint::motion_lock(false, true, false, true),
+            boxddd::JointType::MotionLock,
+        ),
     ];
 
     for (joint, expected_type) in cases {
@@ -281,4 +268,34 @@ fn changing_joint_descriptor_recreates_native_joint() {
     assert_eq!(world.contains_joint(new_joint), Ok(true));
     assert_ne!(old_joint, new_joint);
     assert_eq!(world.distance_joint_length(new_joint).unwrap(), 2.0);
+}
+
+#[test]
+fn motion_lock_projects_each_axis_and_rebuilds_on_change() {
+    use boxddd::Axis;
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let anchor = app.world_mut().spawn(RigidBody::Static).id();
+    let body = dynamic_body(&mut app, Vec3::ZERO);
+    let joint = app.world_mut().spawn(JointTarget::new(anchor, body)).id();
+    app.update();
+    for [x, y, z, angular] in [[true, false, true, true], [false, true, false, false]] {
+        app.world_mut()
+            .entity_mut(joint)
+            .insert(Joint::motion_lock(x, y, z, angular));
+        app.update();
+        let id = app.world().get::<BoxdddJoint>(joint).unwrap().id();
+        let world = physics_world(&app);
+        for (axis, expected) in [(Axis::X, x), (Axis::Y, y), (Axis::Z, z)] {
+            assert_eq!(
+                world
+                    .motion_lock_joint_linear_lock_enabled(id, axis)
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            world.motion_lock_joint_angular_lock_enabled(id).unwrap(),
+            angular
+        );
+    }
 }

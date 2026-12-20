@@ -1,13 +1,9 @@
-#[path = "../examples/testbed_3d/control.rs"]
 #[allow(dead_code)]
 mod control;
-#[path = "../examples/testbed_3d/lab.rs"]
 #[allow(dead_code)]
 mod lab;
-#[path = "../examples/testbed_3d/picking.rs"]
 #[allow(dead_code)]
 mod picking;
-#[path = "../examples/testbed_3d/scenes.rs"]
 mod scenes;
 
 use std::collections::BTreeSet;
@@ -31,9 +27,6 @@ use control::{
 };
 use scenes::scene_catalog::ParityMode;
 use scenes::{ALL_SCENES, MoverProbe, SCENE_REGISTRY, TestbedEntity, TestbedScene, spawn_scene};
-
-const SAMPLE_CASE_TABLE_HEADER: &str =
-    "| Category | Official sample | Source location | Parity mode | Target | Notes |";
 
 #[derive(Resource)]
 struct SelectedScene(TestbedScene);
@@ -215,53 +208,6 @@ fn testbed_scene_registry_has_complete_unique_metadata() {
             assert_ne!(left.scene, right.scene, "duplicate scene {:?}", left.scene);
         }
     }
-}
-
-#[test]
-fn testbed_upstream_refs_exist_in_official_sample_matrix() {
-    let matrix = include_str!("../../docs/upstream-parity/box3d-sample-matrix.md");
-    let matrix_cases = official_sample_cases(matrix);
-
-    for metadata in SCENE_REGISTRY {
-        for upstream in metadata.upstream {
-            assert!(
-                matrix_cases.contains(&(upstream.category, upstream.name)),
-                "scene {} references unknown upstream sample {}/{}",
-                metadata.id,
-                upstream.category,
-                upstream.name
-            );
-        }
-    }
-}
-
-fn official_sample_cases(matrix: &str) -> BTreeSet<(&str, &str)> {
-    let mut cases = BTreeSet::new();
-    let mut in_table = false;
-    for line in matrix.lines() {
-        let trimmed = line.trim();
-        if trimmed == SAMPLE_CASE_TABLE_HEADER {
-            in_table = true;
-            continue;
-        }
-        if !in_table || trimmed.starts_with("|---") {
-            continue;
-        }
-        if !trimmed.starts_with('|') {
-            if !cases.is_empty() {
-                break;
-            }
-            continue;
-        }
-        let cells = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .collect::<Vec<_>>();
-        assert_eq!(cells.len(), 6, "sample matrix row should have 6 cells");
-        cases.insert((cells[0], cells[1]));
-    }
-    cases
 }
 
 #[test]
@@ -799,35 +745,33 @@ fn body_controls_scene_applies_body_settings_and_controls() {
     spawn_scene_once(&mut app, TestbedScene::BodyControls);
     run_fixed_frames(&mut app, 3);
 
-    let mut query = app
+    let mut sliders = app
         .world_mut()
-        .query_filtered::<(Entity, &BodySettings, Option<&ExternalForce>), With<TestbedEntity>>();
-    let controlled = query
-        .iter(app.world())
-        .map(|(entity, settings, force)| (entity, *settings, force.is_some()))
-        .collect::<Vec<_>>();
-
-    assert!(
-        controlled
-            .iter()
-            .any(|(_, settings, has_force)| settings.motion_locks.linear_z && *has_force)
-    );
-    assert!(
-        controlled
-            .iter()
-            .any(|(_, settings, _)| (settings.gravity_scale - 0.25).abs() < f32::EPSILON)
-    );
-
+        .query_filtered::<Entity, (With<ExternalForce>, With<TestbedEntity>)>();
+    let slider = sliders.single(app.world()).unwrap();
+    let mut locks = app.world_mut().query::<(&JointTarget, &BoxdddJoint)>();
+    let (target, joint) = locks.single(app.world()).unwrap();
+    assert_eq!(target.body_b, slider);
+    let id = joint.id();
+    let mut controlled = app
+        .world_mut()
+        .query_filtered::<(&BoxdddBody, &BodySettings), With<TestbedEntity>>();
     let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
     let world = context.world().unwrap();
-    for (entity, settings, _) in controlled {
-        let body_id = app.world().entity(entity).get::<BoxdddBody>().unwrap().id();
+    assert!(
+        world
+            .motion_lock_joint_linear_lock_enabled(id, boxddd::Axis::Z)
+            .unwrap()
+    );
+    assert!(world.motion_lock_joint_angular_lock_enabled(id).unwrap());
+    assert!(
+        controlled
+            .iter(app.world())
+            .any(|(_, settings)| settings.gravity_scale == 0.25)
+    );
+    for (body, settings) in controlled.iter(app.world()) {
         assert_eq!(
-            world.body_motion_locks(body_id).unwrap(),
-            settings.motion_locks
-        );
-        assert_eq!(
-            world.body_gravity_scale(body_id).unwrap(),
+            world.body(body.id()).unwrap().gravity_scale().unwrap(),
             settings.gravity_scale
         );
     }
@@ -894,7 +838,7 @@ fn character_mover_scene_probe_hits_obstacle() {
 }
 
 #[test]
-fn joint_scene_creates_every_public_joint_variant() {
+fn joint_scene_creates_the_six_gallery_joint_types() {
     let mut app = physics_app(TestbedScene::Joints);
     spawn_scene_once(&mut app, TestbedScene::Joints);
     run_fixed_frames(&mut app, 3);

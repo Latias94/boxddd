@@ -10,15 +10,56 @@ use crate::messages::{
 };
 use crate::resources::{BoxdddErrorPolicy, BoxdddPhysicsContext, BoxdddPhysicsSettings};
 use crate::systems::{
-    apply_body_controls, apply_body_settings, cleanup_removed_bodies, cleanup_removed_colliders,
-    cleanup_removed_joints, create_missing_bodies, create_missing_joints, create_missing_shapes,
-    publish_physics_messages, report_step_error, step_world, sync_bevy_transforms_to_boxddd,
-    sync_boxddd_transforms_to_bevy,
+    PendingRemovals, apply_body_controls, apply_body_settings, apply_body_types,
+    cleanup_removed_bodies, cleanup_removed_colliders, cleanup_removed_joints,
+    create_missing_bodies, create_missing_joints, create_missing_shapes, publish_physics_messages,
+    queue_body, queue_joint, queue_shape, report_step_error, step_world,
+    sync_bevy_transforms_to_boxddd, sync_boxddd_transforms_to_bevy,
 };
 use bevy_app::{App, FixedUpdate, Plugin};
-use bevy_ecs::schedule::{ApplyDeferred, IntoScheduleConfigs};
+use bevy_ecs::schedule::{IntoScheduleConfigs, SystemSet};
 use bevy_time::{Fixed, Time};
 use boxddd::{Foundation, FoundationConfig};
+
+/// Ordered phases of [`FixedUpdate`]. New native handles are visible after
+/// [`Self::Reconcile`]. Write control components before [`Self::Inputs`] or
+/// apply native inputs directly between [`Self::Inputs`] and [`Self::Step`].
+///
+/// ```
+/// use bevy_app::{App, FixedUpdate};
+/// use bevy_boxddd::prelude::*;
+/// use bevy_ecs::prelude::*;
+/// use bevy_math::Vec3;
+///
+/// fn launch(mut commands: Commands, bodies: Query<Entity, Added<BoxdddBody>>) {
+///     for entity in &bodies {
+///         commands.entity(entity).insert(ExternalImpulse::at_center(Vec3::Y));
+///     }
+/// }
+///
+/// App::new()
+///     .add_plugins(BoxdddPhysicsPlugin::new(FoundationConfig::default()))
+///     .add_systems(FixedUpdate, launch
+///         .after(BoxdddPhysicsSet::Reconcile)
+///         .before(BoxdddPhysicsSet::Inputs));
+/// ```
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoxdddPhysicsSet {
+    /// Retire removed objects and reconcile bodies, settings, shapes and joints.
+    Reconcile,
+    /// Apply forces, velocities, impulses and Bevy-authored transforms.
+    Inputs,
+    /// Advance the native world.
+    Step,
+    /// Publish messages from the advanced step.
+    Events,
+    /// Write physics-authored transforms back to Bevy.
+    Transforms,
+    /// Collect debug assets and draw commands when enabled.
+    DebugDraw,
+    /// Report step errors after publishing any advanced state.
+    ReportErrors,
+}
 
 /// Plugin that owns the Box3D world and registers fixed-step physics systems.
 #[derive(Clone, Debug)]
@@ -102,29 +143,52 @@ impl Plugin for BoxdddPhysicsPlugin {
             }
         };
 
-        app.insert_non_send(context);
-
-        app.add_systems(
-            FixedUpdate,
-            (
-                cleanup_removed_joints,
-                cleanup_removed_colliders,
-                cleanup_removed_bodies,
-                create_missing_bodies,
-                ApplyDeferred,
-                apply_body_settings,
-                create_missing_shapes,
-                create_missing_joints,
-                apply_body_controls,
-                sync_bevy_transforms_to_boxddd,
-                step_world,
-                collect_debug_draw_commands,
-                publish_physics_messages,
-                sync_boxddd_transforms_to_bevy,
-                report_step_error,
+        use BoxdddPhysicsSet::*;
+        app.insert_non_send(context)
+            .init_resource::<PendingRemovals>()
+            .add_observer(queue_body)
+            .add_observer(queue_shape)
+            .add_observer(queue_joint)
+            .configure_sets(
+                FixedUpdate,
+                (
+                    Reconcile,
+                    Inputs,
+                    Step,
+                    Events,
+                    Transforms,
+                    DebugDraw,
+                    ReportErrors,
+                )
+                    .chain(),
             )
-                .chain(),
-        );
+            .add_systems(
+                FixedUpdate,
+                (
+                    (
+                        cleanup_removed_bodies,
+                        // New bodies get all settings from their definition.
+                        apply_body_settings,
+                        create_missing_bodies,
+                        cleanup_removed_colliders,
+                        cleanup_removed_joints,
+                        // Detach replaced static-only shapes before changing type.
+                        apply_body_types,
+                        create_missing_shapes,
+                        create_missing_joints,
+                    )
+                        .chain()
+                        .in_set(Reconcile),
+                    (apply_body_controls, sync_bevy_transforms_to_boxddd)
+                        .chain()
+                        .in_set(Inputs),
+                    step_world.in_set(Step),
+                    publish_physics_messages.in_set(Events),
+                    sync_boxddd_transforms_to_bevy.in_set(Transforms),
+                    collect_debug_draw_commands.in_set(DebugDraw),
+                    report_step_error.in_set(ReportErrors),
+                ),
+            );
     }
 }
 

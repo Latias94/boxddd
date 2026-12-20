@@ -1,18 +1,7 @@
-use bevy_app::App;
+use super::physics_app;
 use bevy_boxddd::prelude::*;
 use bevy_math::Vec3;
-use bevy_time::{TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
-
-fn physics_app(settings: BoxdddPhysicsSettings) -> App {
-    let mut app = App::new();
-    app.add_plugins(TimePlugin)
-        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
-        .add_plugins(
-            BoxdddPhysicsPlugin::new(boxddd::FoundationConfig::default()).with_settings(settings),
-        );
-    app
-}
 
 #[test]
 fn fixed_step_moves_dynamic_body_and_syncs_transform() {
@@ -120,5 +109,68 @@ fn external_impulse_is_applied_once_and_then_removed() {
             .entity(entity)
             .get::<ExternalImpulse>()
             .is_none()
+    );
+}
+
+#[test]
+fn fixed_update_sets_expose_reconciled_handles_events_and_transforms_in_order() {
+    use bevy_app::FixedUpdate;
+    use bevy_ecs::prelude::*;
+
+    fn launch(mut commands: Commands, new: Query<Entity, (Added<BoxdddBody>, With<BoxdddShape>)>) {
+        commands
+            .entity(new.single().unwrap())
+            .insert(LinearVelocity(Vec3::X));
+    }
+
+    fn before_writeback(
+        mut moves: MessageReader<BoxdddBodyMoveMessage>,
+        transforms: Query<&Transform>,
+    ) {
+        let movement = moves.read().next().unwrap();
+        assert!(movement.transform.p.x > 0.0);
+        assert_eq!(
+            transforms
+                .get(movement.entity.unwrap())
+                .unwrap()
+                .translation,
+            Vec3::ZERO
+        );
+    }
+
+    fn after_writeback(transforms: Query<&Transform>, frame: Res<BoxdddDebugDrawFrame>) {
+        assert!(transforms.single().unwrap().translation.x > 0.0);
+        assert!(frame.commands().is_empty());
+    }
+
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    app.world_mut()
+        .resource_mut::<BoxdddDebugDrawSettings>()
+        .enabled = true;
+    app.add_systems(
+        FixedUpdate,
+        (
+            launch
+                .after(BoxdddPhysicsSet::Reconcile)
+                .before(BoxdddPhysicsSet::Inputs),
+            before_writeback
+                .after(BoxdddPhysicsSet::Events)
+                .before(BoxdddPhysicsSet::Transforms),
+            after_writeback
+                .after(BoxdddPhysicsSet::Transforms)
+                .before(BoxdddPhysicsSet::DebugDraw),
+        ),
+    );
+    app.world_mut().spawn((
+        RigidBody::Dynamic,
+        Collider::cube(0.25),
+        Transform::IDENTITY,
+    ));
+    super::run_fixed_frames(&mut app, 2);
+    assert!(
+        !app.world()
+            .resource::<BoxdddDebugDrawFrame>()
+            .commands()
+            .is_empty()
     );
 }

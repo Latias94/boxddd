@@ -1,10 +1,12 @@
-mod control;
-mod lab;
-mod picking;
-mod scenes;
-#[path = "../support/mod.rs"]
 mod support;
-mod ui;
+mod testbed_3d {
+    pub(crate) mod control;
+    pub(crate) mod lab;
+    pub(crate) mod picking;
+    pub(crate) mod scenes;
+    pub(crate) mod ui;
+}
+use testbed_3d::{control, lab, picking, scenes, ui};
 
 use std::fmt::Write as _;
 

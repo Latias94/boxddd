@@ -197,26 +197,28 @@ fn bodies_and_simple_colliders_are_created_and_cleaned_up() {
 }
 
 #[test]
-fn body_settings_create_and_update_native_body_properties() {
+fn unchanged_settings_apply_when_body_is_created_and_later_edits_update_it() {
     let mut app = physics_app(BoxdddPhysicsSettings::default());
-    let initial_locks = boxddd::MotionLocks::new(false, true, false, true, false, true);
     let entity = app
         .world_mut()
         .spawn((
-            RigidBody::Dynamic,
             BodySettings {
                 gravity_scale: 0.25,
                 linear_damping: 0.2,
                 angular_damping: 0.3,
                 sleep_enabled: false,
                 bullet: true,
-                motion_locks: initial_locks,
             },
             Transform::from_xyz(0.0, 2.0, 0.0),
         ))
         .id();
 
-    run_fixed_frames(&mut app, 2);
+    // Let Changed<BodySettings> expire before this entity becomes a body.
+    run_fixed_frames(&mut app, 3);
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(RigidBody::Dynamic);
+    app.update();
 
     let body_id = app.world().entity(entity).get::<BoxdddBody>().unwrap().id();
     {
@@ -227,17 +229,14 @@ fn body_settings_create_and_update_native_body_properties() {
         assert_eq!(world.body_angular_damping(body_id).unwrap(), 0.3);
         assert!(!world.body_sleep_enabled(body_id).unwrap());
         assert!(world.body_bullet(body_id).unwrap());
-        assert_eq!(world.body_motion_locks(body_id).unwrap(), initial_locks);
     }
 
-    let updated_locks = boxddd::MotionLocks::new(true, false, true, false, true, false);
     app.world_mut().entity_mut(entity).insert(BodySettings {
         gravity_scale: 1.5,
         linear_damping: 0.4,
         angular_damping: 0.6,
         sleep_enabled: true,
         bullet: false,
-        motion_locks: updated_locks,
     });
     run_fixed_frames(&mut app, 2);
 
@@ -248,7 +247,6 @@ fn body_settings_create_and_update_native_body_properties() {
     assert_eq!(world.body_angular_damping(body_id).unwrap(), 0.6);
     assert!(world.body_sleep_enabled(body_id).unwrap());
     assert!(!world.body_bullet(body_id).unwrap());
-    assert_eq!(world.body_motion_locks(body_id).unwrap(), updated_locks);
 }
 
 #[test]
@@ -825,7 +823,7 @@ fn plugin_foundation_lifecycle_subprocess() {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "plugin_foundation_lifecycle_subprocess",
+                    "plugin_lifecycle::plugin_foundation_lifecycle_subprocess",
                     "--nocapture",
                 ])
                 .env(FOUNDATION_SUBPROCESS_ENV, case)
@@ -840,7 +838,6 @@ fn plugin_foundation_lifecycle_subprocess() {
         "same-config" => {
             let config = boxddd::FoundationConfig {
                 length_units_per_meter: 2.0,
-                stall_threshold: boxddd::StallThreshold::Seconds(0.25),
             };
             let first = physics_app_with_foundation(config, BoxdddPhysicsSettings::default());
             let second = physics_app_with_foundation(config, BoxdddPhysicsSettings::default());
@@ -875,7 +872,6 @@ fn plugin_foundation_lifecycle_subprocess() {
         "conflict" => {
             let custom = boxddd::FoundationConfig {
                 length_units_per_meter: 2.0,
-                stall_threshold: boxddd::StallThreshold::Seconds(0.25),
             };
             let first = physics_app_with_foundation(custom, BoxdddPhysicsSettings::default());
             let first_context = first
@@ -925,4 +921,178 @@ fn plugin_foundation_lifecycle_subprocess() {
         }
         other => panic!("unknown Foundation subprocess case: {other}"),
     }
+}
+
+#[test]
+fn changing_rigid_body_type_preserves_native_handles_and_removal_retires_them() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let entity = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::cube(0.5), Transform::IDENTITY))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let body = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    let shape = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    assert_eq!(
+        physics_world(&app).body(body).unwrap().kind().unwrap(),
+        boxddd::BodyType::Static
+    );
+    for kind in [RigidBody::Dynamic, RigidBody::Kinematic] {
+        *app.world_mut().get_mut::<RigidBody>(entity).unwrap() = kind;
+        app.update();
+        assert_eq!(
+            physics_world(&app).body(body).unwrap().kind().unwrap(),
+            kind.into()
+        );
+        assert_eq!(app.world().get::<BoxdddBody>(entity).unwrap().id(), body);
+        assert_eq!(app.world().get::<BoxdddShape>(entity).unwrap().id(), shape);
+    }
+    app.world_mut().entity_mut(entity).remove::<RigidBody>();
+    app.update();
+    assert!(app.world().get::<BoxdddBody>(entity).is_none());
+    assert!(app.world().get::<BoxdddShape>(entity).is_none());
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.body_entity(body), None);
+    assert_eq!(context.shape_entity(shape), None);
+    assert!(!physics_world(&app).contains_body(body).unwrap());
+    assert!(!physics_world(&app).contains_shape(shape).unwrap());
+}
+
+#[test]
+fn batch_despawn_retires_attached_shapes_and_shared_joints_only_once() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let survivor = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::cube(0.25)))
+        .id();
+    let mut previous = survivor;
+    let mut entities = Vec::new();
+    for i in 1..=16 {
+        let body = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Collider::sphere(0.2),
+                Transform::from_xyz(i as f32, 0.0, 0.0),
+            ))
+            .id();
+        let child = app
+            .world_mut()
+            .spawn((
+                ChildOf(body),
+                Collider::sphere(0.1),
+                Transform::from_xyz(0.0, 0.5, 0.0),
+            ))
+            .id();
+        let joint = app
+            .world_mut()
+            .spawn((JointTarget::new(previous, body), Joint::distance(1.0)))
+            .id();
+        entities.push((body, child, joint));
+        previous = body;
+    }
+    run_fixed_frames(&mut app, 2);
+    let mut removed = Vec::new();
+    for (body, child, joint) in entities {
+        let ecs = app.world();
+        removed.push((
+            ecs.get::<BoxdddBody>(body).unwrap().id(),
+            [body, child].map(|e| ecs.get::<BoxdddShape>(e).unwrap().id()),
+            joint,
+            ecs.get::<BoxdddJoint>(joint).unwrap().id(),
+        ));
+        app.world_mut().entity_mut(body).despawn();
+    }
+    app.update();
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    let world = physics_world(&app);
+    for (body, shapes, entity, joint) in removed {
+        assert!(context.body_entity(body).is_none());
+        assert!(!world.contains_body(body).unwrap());
+        for shape in shapes {
+            assert!(context.shape_entity(shape).is_none());
+            assert!(!world.contains_shape(shape).unwrap());
+        }
+        assert!(app.world().get::<BoxdddJoint>(entity).is_none());
+        assert!(context.joint_entity(joint).is_none());
+        assert!(!world.contains_joint(joint).unwrap());
+    }
+    let body = app.world().get::<BoxdddBody>(survivor).unwrap().id();
+    let shape = app.world().get::<BoxdddShape>(survivor).unwrap().id();
+    assert_eq!(context.body_entity(body), Some(survivor));
+    assert_eq!(context.shape_entity(shape), Some(survivor));
+    assert!(world.body(body).unwrap().joints().unwrap().is_empty());
+    assert!(
+        !app.world_mut()
+            .resource_mut::<Messages<BoxdddErrorMessage>>()
+            .drain()
+            .any(|error| matches!(
+                error.operation,
+                BoxdddOperation::DestroyBody
+                    | BoxdddOperation::DestroyShape
+                    | BoxdddOperation::DestroyJoint
+            ))
+    );
+}
+
+#[test]
+fn replacing_a_static_only_collider_and_changing_type_in_one_tick() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::mesh_box(Vec3::ZERO, Vec3::ONE, Vec3::ONE, true),
+        ))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let id = app.world().get::<BoxdddBody>(entity).unwrap().id();
+    let old_shape = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    app.world_mut()
+        .entity_mut(entity)
+        .insert((RigidBody::Dynamic, Collider::sphere(0.3)));
+    app.update();
+    let world = physics_world(&app);
+    assert!(!world.contains_shape(old_shape).unwrap());
+    assert_eq!(
+        world.body(id).unwrap().kind().unwrap(),
+        boxddd::BodyType::Dynamic
+    );
+    let replacement = app.world().get::<BoxdddShape>(entity).unwrap().id();
+    assert_eq!(world.shape_body(replacement).unwrap(), id);
+}
+
+#[test]
+fn cloning_entities_creates_independent_native_handles() {
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
+    let anchor = app.world_mut().spawn(RigidBody::Static).id();
+    let body = app
+        .world_mut()
+        .spawn((RigidBody::Dynamic, Collider::sphere(0.25)))
+        .id();
+    let joint = app
+        .world_mut()
+        .spawn((JointTarget::new(anchor, body), Joint::distance(1.0)))
+        .id();
+    run_fixed_frames(&mut app, 2);
+    let copy = app.world_mut().entity_mut(body).clone_and_spawn();
+    let link = app.world_mut().entity_mut(joint).clone_and_spawn();
+    app.world_mut()
+        .entity_mut(link)
+        .insert(JointTarget::new(anchor, copy));
+    app.update();
+    let ecs = app.world();
+    let original_body = ecs.get::<BoxdddBody>(body).unwrap().id();
+    let original_shape = ecs.get::<BoxdddShape>(body).unwrap().id();
+    let original_joint = ecs.get::<BoxdddJoint>(joint).unwrap().id();
+    assert_ne!(original_body, ecs.get::<BoxdddBody>(copy).unwrap().id());
+    assert_ne!(original_shape, ecs.get::<BoxdddShape>(copy).unwrap().id());
+    assert_ne!(original_joint, ecs.get::<BoxdddJoint>(link).unwrap().id());
+    app.world_mut().entity_mut(link).despawn();
+    app.world_mut().entity_mut(copy).despawn();
+    app.update();
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    assert_eq!(context.body_entity(original_body), Some(body));
+    assert_eq!(context.shape_entity(original_shape), Some(body));
+    assert_eq!(context.joint_entity(original_joint), Some(joint));
 }

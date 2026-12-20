@@ -1,19 +1,8 @@
-use bevy_app::App;
+use super::physics_app;
 use bevy_boxddd::prelude::*;
 use bevy_ecs::message::Messages;
 use bevy_math::Vec3;
-use bevy_time::{TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
-
-fn physics_app(settings: BoxdddPhysicsSettings) -> App {
-    let mut app = App::new();
-    app.add_plugins(TimePlugin)
-        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
-        .add_plugins(
-            BoxdddPhysicsPlugin::new(boxddd::FoundationConfig::default()).with_settings(settings),
-        );
-    app
-}
 
 #[test]
 fn contact_messages_include_boxddd_ids_and_bevy_entities() {

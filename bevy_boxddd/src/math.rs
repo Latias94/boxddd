@@ -16,7 +16,7 @@ pub fn to_boxddd_vec3(value: BevyVec3) -> boxddd::Vec3 {
 /// Converts a Bevy `Vec3` to a Box3D world position.
 #[inline]
 pub fn to_boxddd_pos(value: BevyVec3) -> boxddd::Pos {
-    boxddd::Pos::new(value.x.into(), value.y.into(), value.z.into())
+    value.to_array().into()
 }
 
 /// Converts and validates a Bevy quaternion.
@@ -59,6 +59,10 @@ pub fn to_bevy_vec3(value: boxddd::Vec3) -> BevyVec3 {
 /// In double-precision builds this intentionally casts the world position down
 /// to Bevy's `f32` coordinate type.
 #[inline]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "boxddd/double-precision changes Pos coordinates to f64 through Cargo feature unification"
+)]
 pub fn to_bevy_pos(value: boxddd::Pos) -> BevyVec3 {
     BevyVec3::new(value.x as f32, value.y as f32, value.z as f32)
 }

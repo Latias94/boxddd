@@ -22,6 +22,7 @@ pub struct BoxdddDebugDrawSettings {
 #[derive(Resource, Clone, Debug, Default)]
 pub struct BoxdddDebugDrawFrame {
     frame: boxddd::DebugDrawFrame,
+    asset_revision: Option<u64>,
     assets: HashMap<boxddd::DebugShapeHandle, boxddd::DebugShapeAsset>,
 }
 
@@ -63,9 +64,11 @@ impl BoxdddDebugDrawFrame {
 
     /// Clears cached debug shape assets without touching the most recent frame.
     ///
-    /// This is useful when a renderer rebuilds all of its GPU resources.
+    /// The next successful collection restores every live asset from the world's
+    /// snapshot, including shapes with no new lifecycle events.
     pub fn clear_cached_assets(&mut self) {
         self.assets.clear();
+        self.asset_revision = None;
     }
 
     /// Clears both the current frame and all cached debug shape assets.
@@ -74,20 +77,39 @@ impl BoxdddDebugDrawFrame {
         self.clear_cached_assets();
     }
 
-    fn apply_events(&mut self) {
-        for event in &self.frame.events {
+    fn sync_assets(&mut self, store: &boxddd::DebugAssetStore) {
+        let revision = store.revision();
+        debug_assert_eq!(self.frame.revision, revision);
+        // The native frame drain is shared by all readers. Keep our own cursor so
+        // another reader, a failed draw or a renderer reset cannot lose changes.
+        let Some(previous) = self.asset_revision else {
+            self.assets.clear();
+            self.assets.extend(
+                store
+                    .snapshot()
+                    .into_iter()
+                    .map(|asset| (asset.handle, asset)),
+            );
+            self.asset_revision = Some(revision);
+            return;
+        };
+        if previous == revision {
+            return;
+        }
+        for event in store.changes_since(previous) {
             match event {
                 boxddd::DebugShapeEvent::Created(asset) => {
-                    self.assets.insert(asset.handle, asset.clone());
+                    self.assets.insert(asset.handle, asset);
                 }
                 boxddd::DebugShapeEvent::Destroyed { handle } => {
-                    self.assets.remove(handle);
+                    self.assets.remove(&handle);
                 }
                 boxddd::DebugShapeEvent::ClearAll => {
                     self.assets.clear();
                 }
             }
         }
+        self.asset_revision = Some(revision);
     }
 
     fn record_missing_asset_diagnostics(&mut self) {
@@ -152,7 +174,7 @@ pub fn collect_debug_draw_commands(
             },
         );
     } else {
-        debug_frame.apply_events();
+        debug_frame.sync_assets(&world.debug_assets());
         debug_frame.record_missing_asset_diagnostics();
     }
 }

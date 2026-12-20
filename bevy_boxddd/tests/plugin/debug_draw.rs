@@ -64,7 +64,7 @@ fn debug_draw_collects_shape_events_commands_and_cache_entries() {
             event,
             boxddd::DebugShapeEvent::Created(asset)
                 if asset.handle == handle
-                    && matches!(asset.geometry, boxddd::DebugShapeGeometry::Sphere { .. })
+                    && matches!(asset.geometry.as_ref(), boxddd::DebugShapeGeometry::Sphere { .. })
         )),
         "expected first frame to emit a sphere asset create event: {:?}",
         debug_frame.frame()
@@ -217,34 +217,40 @@ fn debug_draw_destroy_events_remove_cached_assets() {
 }
 
 #[test]
-fn debug_draw_reports_missing_cached_shape_assets() {
+fn clearing_cached_assets_recovers_every_live_shape_and_shares_geometry() {
     let mut app = physics_app(BoxdddDebugDrawSettings {
         enabled: true,
-        options: boxddd::DebugDrawOptions::default(),
+        ..Default::default()
     });
-
-    dynamic_body(&mut app, Vec3::new(0.0, 1.0, 0.0));
+    dynamic_body(&mut app, Vec3::Y);
+    dynamic_body(&mut app, Vec3::X);
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Collider::cube(0.25),
+        Transform::from_xyz(3.0, 0.0, 0.0),
+    ));
     run_fixed_frames(&mut app, 2);
-    let handle = first_shape_handle(app.world().resource::<BoxdddDebugDrawFrame>())
-        .expect("expected shape handle before cache clear");
-
+    let context = app.world().get_non_send::<BoxdddPhysicsContext>().unwrap();
+    let assets = context.world().unwrap().debug_assets().snapshot();
+    assert_eq!(assets.len(), 3);
     app.world_mut()
         .resource_mut::<BoxdddDebugDrawFrame>()
         .clear_cached_assets();
-    run_fixed_frames(&mut app, 1);
-
-    let debug_frame = app.world().resource::<BoxdddDebugDrawFrame>();
-    assert!(debug_frame.asset(handle).is_none());
     assert!(
-        debug_frame.diagnostics().iter().any(|diagnostic| {
-            diagnostic.message.contains("debug shape asset missing")
-                && diagnostic
-                    .message
-                    .contains(&format!("{}:{}", handle.index, handle.generation))
-        }),
-        "expected missing asset diagnostic: {:?}",
-        debug_frame.frame()
+        app.world()
+            .resource::<BoxdddDebugDrawFrame>()
+            .assets()
+            .is_empty()
     );
+    app.update();
+    let frame = app.world().resource::<BoxdddDebugDrawFrame>();
+    assert_eq!(frame.assets().len(), assets.len());
+    assert!(frame.diagnostics().is_empty());
+    for asset in assets {
+        let cached = frame.asset(asset.handle).unwrap();
+        assert_eq!(cached.shape_id, asset.shape_id);
+        assert!(std::sync::Arc::ptr_eq(&asset.geometry, &cached.geometry));
+    }
 }
 
 #[test]
@@ -278,4 +284,52 @@ fn debug_draw_collects_joint_commands_when_enabled() {
         "expected joint debug drawing to emit visible primitives: {:?}",
         commands.commands()
     );
+}
+
+#[test]
+fn failed_draw_and_another_reader_cannot_consume_cache_updates() {
+    let mut app = physics_app(BoxdddDebugDrawSettings {
+        enabled: true,
+        ..Default::default()
+    });
+    let old = dynamic_body(&mut app, Vec3::X);
+    run_fixed_frames(&mut app, 2);
+    let retired = first_shape_handle(app.world().resource::<BoxdddDebugDrawFrame>()).unwrap();
+    app.world_mut()
+        .resource_mut::<BoxdddDebugDrawSettings>()
+        .options
+        .force_scale = f32::NAN;
+    app.world_mut().entity_mut(old).despawn();
+    let new = dynamic_body(&mut app, Vec3::Y);
+    app.update();
+    let shape = app.world().get::<BoxdddShape>(new).unwrap().id();
+    let revision = {
+        let mut context = app
+            .world_mut()
+            .get_non_send_mut::<BoxdddPhysicsContext>()
+            .unwrap();
+        let frame = context
+            .world_mut()
+            .unwrap()
+            .debug_draw_frame(Default::default())
+            .unwrap();
+        assert!(!frame.events.is_empty());
+        frame.revision
+    };
+    app.world_mut()
+        .resource_mut::<BoxdddDebugDrawSettings>()
+        .options = Default::default();
+    app.update();
+    let frame = app.world().resource::<BoxdddDebugDrawFrame>();
+    assert_eq!(frame.frame().revision, revision);
+    assert!(frame.asset(retired).is_none());
+    assert_eq!(frame.assets().len(), 1);
+    assert_eq!(
+        frame
+            .asset(first_shape_handle(frame).unwrap())
+            .unwrap()
+            .shape_id,
+        shape
+    );
+    assert!(frame.diagnostics().is_empty());
 }

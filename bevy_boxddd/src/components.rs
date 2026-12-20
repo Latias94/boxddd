@@ -2,9 +2,7 @@
 
 use bevy_ecs::prelude::{Component, Entity};
 use bevy_math::Vec3;
-use boxddd::{
-    BodyId, BodyType, Filter, Foundation, JointId, MotionLocks, ShapeDef, ShapeId, SurfaceMaterial,
-};
+use boxddd::{BodyId, BodyType, Filter, Foundation, JointId, ShapeDef, ShapeId, SurfaceMaterial};
 
 /// Body type to create for an entity that participates in the physics world.
 #[derive(Component, Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -44,8 +42,6 @@ pub struct BodySettings {
     pub sleep_enabled: bool,
     /// Whether the body uses bullet-style continuous collision handling.
     pub bullet: bool,
-    /// Per-axis translation and rotation locks.
-    pub motion_locks: MotionLocks,
 }
 
 impl BodySettings {
@@ -55,6 +51,28 @@ impl BodySettings {
             bullet: true,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn apply_to_definition(self, def: &mut boxddd::BodyDef) -> boxddd::Result<()> {
+        self.validate()?;
+        def.gravity_scale = self.gravity_scale;
+        def.linear_damping = self.linear_damping;
+        def.angular_damping = self.angular_damping;
+        def.enable_sleep = self.sleep_enabled;
+        def.bullet = self.bullet;
+        Ok(())
+    }
+
+    pub(crate) fn apply_to_existing_body(
+        self,
+        mut body: boxddd::BodyMut<'_>,
+    ) -> boxddd::Result<()> {
+        self.validate()?;
+        body.set_gravity_scale(self.gravity_scale)?;
+        body.set_linear_damping(self.linear_damping)?;
+        body.set_angular_damping(self.angular_damping)?;
+        body.enable_sleep(self.sleep_enabled)?;
+        body.set_bullet(self.bullet)
     }
 
     /// Validates finite tuning values before applying them.
@@ -73,7 +91,6 @@ impl Default for BodySettings {
             angular_damping: 0.0,
             sleep_enabled: true,
             bullet: false,
-            motion_locks: MotionLocks::new(false, false, false, false, false, false),
         }
     }
 }
@@ -491,7 +508,7 @@ pub struct PhysicsMaterial {
 
 impl PhysicsMaterial {
     /// Converts the component into the `boxddd` shape definition used by the plugin.
-    pub fn shape_def(self, foundation: &Foundation) -> boxddd::Result<ShapeDef> {
+    pub fn shape_def(self, foundation: &Foundation) -> ShapeDef {
         foundation
             .shape_def_builder()
             .density(self.density)
@@ -523,6 +540,7 @@ impl Default for PhysicsMaterial {
 
 /// Native Box3D body id inserted after the plugin creates a body.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[component(clone_behavior = Ignore)]
 pub struct BoxdddBody(pub BodyId);
 
 impl BoxdddBody {
@@ -534,6 +552,7 @@ impl BoxdddBody {
 
 /// Native Box3D shape id inserted after the plugin creates a shape.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[component(clone_behavior = Ignore)]
 pub struct BoxdddShape(pub ShapeId);
 
 impl BoxdddShape {
@@ -577,6 +596,29 @@ pub enum Joint {
     Prismatic,
     /// Wheel joint using Box3D defaults.
     Wheel,
+    /// Suppresses collisions between the two bodies.
+    Filter,
+    /// Motor joint using Box3D defaults.
+    Motor,
+    /// Mover joint using Box3D defaults.
+    Mover,
+    /// Parallel joint using Box3D defaults.
+    Parallel,
+    /// Pogo joint using Box3D defaults.
+    Pogo,
+    /// Tire joint using Box3D defaults.
+    Tire,
+    /// Locks motion relative to the first body in [`JointTarget`].
+    MotionLock {
+        /// Restrict translation along X.
+        lock_linear_x: bool,
+        /// Restrict translation along Y.
+        lock_linear_y: bool,
+        /// Restrict translation along Z.
+        lock_linear_z: bool,
+        /// Restrict rotation about X and Y together.
+        lock_angular_xy: bool,
+    },
 }
 
 impl Joint {
@@ -610,13 +652,28 @@ impl Joint {
         Self::Wheel
     }
 
+    /// Creates a motion lock with independent linear axes and a coupled XY angular lock.
+    pub const fn motion_lock(
+        lock_linear_x: bool,
+        lock_linear_y: bool,
+        lock_linear_z: bool,
+        lock_angular_xy: bool,
+    ) -> Self {
+        Self::MotionLock {
+            lock_linear_x,
+            lock_linear_y,
+            lock_linear_z,
+            lock_angular_xy,
+        }
+    }
+
     /// Validates descriptor parameters before creating the native joint.
     pub fn validate(self) -> boxddd::Result<()> {
         match self {
             Self::Distance { length } => {
                 validate_nonnegative_scalar("joint.distance.length", length)
             }
-            Self::Revolute | Self::Spherical | Self::Weld | Self::Prismatic | Self::Wheel => Ok(()),
+            _ => Ok(()),
         }
     }
 }
@@ -629,6 +686,7 @@ impl Default for Joint {
 
 /// Native Box3D joint id inserted after the plugin creates a joint.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[component(clone_behavior = Ignore)]
 pub struct BoxdddJoint(pub JointId);
 
 impl BoxdddJoint {

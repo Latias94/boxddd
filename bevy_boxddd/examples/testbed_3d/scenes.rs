@@ -374,17 +374,23 @@ fn spawn_body_controls(
     let kinematic_material = materials.add(Color::srgb(0.34, 0.72, 0.42));
     let low_gravity_material = materials.add(Color::srgb(0.82, 0.68, 0.24));
 
+    let anchor = commands
+        .spawn((RigidBody::Static, Transform::IDENTITY, TestbedEntity))
+        .id();
+    let slider = commands
+        .spawn((
+            Mesh3d(cube_mesh.clone()),
+            MeshMaterial3d(force_material),
+            Transform::from_xyz(-4.0, 1.4, 0.0),
+            RigidBody::Dynamic,
+            Collider::cube(0.375),
+            ExternalForce::at_center(Vec3::new(18.0, 0.0, 0.0)),
+            TestbedEntity,
+        ))
+        .id();
     commands.spawn((
-        Mesh3d(cube_mesh.clone()),
-        MeshMaterial3d(force_material),
-        Transform::from_xyz(-4.0, 1.4, 0.0),
-        RigidBody::Dynamic,
-        Collider::cube(0.375),
-        BodySettings {
-            motion_locks: boxddd::MotionLocks::new(false, false, true, true, true, false),
-            ..default()
-        },
-        ExternalForce::at_center(Vec3::new(18.0, 0.0, 0.0)),
+        JointTarget::new(anchor, slider),
+        Joint::motion_lock(false, false, true, true),
         TestbedEntity,
     ));
 

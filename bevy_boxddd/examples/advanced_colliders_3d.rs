@@ -1,7 +1,6 @@
 #[path = "testbed_3d/scenes.rs"]
 #[allow(dead_code)]
 mod scenes;
-#[path = "support/mod.rs"]
 mod support;
 
 use bevy::prelude::*;

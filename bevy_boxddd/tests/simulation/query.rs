@@ -1,22 +1,8 @@
+use super::{physics_app, run_fixed_frames};
 use bevy_app::App;
 use bevy_boxddd::prelude::*;
 use bevy_math::Vec3;
-use bevy_time::{TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
-
-fn physics_app() -> App {
-    let mut app = App::new();
-    app.add_plugins(TimePlugin)
-        .insert_resource(TimeUpdateStrategy::FixedTimesteps(1))
-        .add_plugins(BoxdddPhysicsPlugin::new(boxddd::FoundationConfig::default()));
-    app
-}
-
-fn run_fixed_frames(app: &mut App, count: usize) {
-    for _ in 0..count {
-        app.update();
-    }
-}
 
 fn static_sphere(app: &mut App, position: Vec3, radius: f32) -> bevy_ecs::entity::Entity {
     app.world_mut()
@@ -30,7 +16,7 @@ fn static_sphere(app: &mut App, position: Vec3, radius: f32) -> bevy_ecs::entity
 
 #[test]
 fn closest_ray_hit_maps_to_nearest_bevy_entity() {
-    let mut app = physics_app();
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
     let near = static_sphere(&mut app, Vec3::new(0.0, 0.0, 0.0), 0.35);
     let far = static_sphere(&mut app, Vec3::new(2.0, 0.0, 0.0), 0.35);
 
@@ -52,7 +38,7 @@ fn closest_ray_hit_maps_to_nearest_bevy_entity() {
 
 #[test]
 fn ray_cast_returns_all_mapped_hits_along_ray() {
-    let mut app = physics_app();
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
     let near = static_sphere(&mut app, Vec3::new(0.0, 0.0, 0.0), 0.35);
     let far = static_sphere(&mut app, Vec3::new(2.0, 0.0, 0.0), 0.35);
 
@@ -74,7 +60,7 @@ fn ray_cast_returns_all_mapped_hits_along_ray() {
 
 #[test]
 fn ray_miss_returns_none() {
-    let mut app = physics_app();
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
     static_sphere(&mut app, Vec3::new(0.0, 0.0, 0.0), 0.35);
 
     run_fixed_frames(&mut app, 2);
@@ -93,7 +79,7 @@ fn ray_miss_returns_none() {
 
 #[test]
 fn query_filter_mask_excludes_shapes() {
-    let mut app = physics_app();
+    let mut app = physics_app(BoxdddPhysicsSettings::default());
     let included = app
         .world_mut()
         .spawn((
