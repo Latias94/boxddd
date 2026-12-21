@@ -1766,18 +1766,65 @@ pub fn prepare_height_field_c(original: &Path, source: &str) -> String {
 }
 
 pub fn prepare_replay_c(original: &Path, source: &str) -> String {
-    const ALLOC: &str = "int newCap = need <= INT_MAX / elemSize - 8 ? need + 8 : need;\n\tvoid* grown = b3Alloc( (size_t)newCap * (size_t)elemSize );\n\tif ( *data != NULL )";
+    const RESERVE: &str = r#"static bool b3RecReserveScratch( b3RecReader* rdr, void** data, int* cap, int need, int elemSize )
+{
+	int remaining = rdr->size - rdr->cursor;
+	if ( need < 0 || remaining < 0 || need > remaining || need > INT_MAX / elemSize )
+	{
+		rdr->ok = false;
+		return false;
+	}
+	if ( need <= *cap )
+	{
+		return true;
+	}
+	int newCap = need <= INT_MAX / elemSize - 8 ? need + 8 : need;
+	void* grown = b3Alloc( (size_t)newCap * (size_t)elemSize );
+	if ( *data != NULL )
+	{
+		memcpy( grown, *data, (size_t)*cap * (size_t)elemSize );
+		b3Free( *data, (size_t)*cap * (size_t)elemSize );
+	}
+	*data = grown;
+	*cap = newCap;
+	return true;
+}"#;
     let patched = patch_c_source(
         original,
         source,
         &[],
         &[
             (
-                ALLOC,
-                r#"int newCap = need <= INT_MAX / elemSize - 8 ? need + 8 : need;
+                RESERVE,
+                r#"static bool b3RecReserveScratchCount( b3RecReader* rdr, void** data, int* cap, int need, int newItems, int elemSize )
+{
+	int remaining = rdr->size - rdr->cursor;
+	if ( need < 0 || newItems < 0 || remaining < 0 || newItems > remaining || need > INT_MAX / elemSize )
+	{
+		rdr->ok = false;
+		return false;
+	}
+	if ( need <= *cap )
+	{
+		return true;
+	}
+	int newCap = need <= INT_MAX / elemSize - 8 ? need + 8 : need;
 	void* grown = b3Alloc( (size_t)newCap * (size_t)elemSize );
 	memset( grown, 0, (size_t)newCap * (size_t)elemSize );
-	if ( *data != NULL )"#,
+	if ( *data != NULL )
+	{
+		memcpy( grown, *data, (size_t)*cap * (size_t)elemSize );
+		b3Free( *data, (size_t)*cap * (size_t)elemSize );
+	}
+	*data = grown;
+	*cap = newCap;
+	return true;
+}
+
+static bool b3RecReserveScratch( b3RecReader* rdr, void** data, int* cap, int need, int elemSize )
+{
+	return b3RecReserveScratchCount( rdr, data, cap, need, need, elemSize );
+}"#,
             ),
             (
                 "b3RecEnsureHits( rdr, total + planeCount );",
@@ -1786,12 +1833,94 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 			rdr->ok = false;
 			return;
 		}
-		b3RecEnsureHits( rdr, total + planeCount );"#,
+		b3RecReserveScratchCount( rdr, (void**)&rdr->hits, &rdr->hitCap, total + planeCount, planeCount, (int)sizeof( b3RecRecordedHit ) );"#,
             ),
             (
                 "rdr->hits[total + i].plane = b3RecR_PLANERESULT( rdr );",
                 r#"memset( &rdr->hits[total + i], 0, sizeof( b3RecRecordedHit ) );
 			rdr->hits[total + i].plane = b3RecR_PLANERESULT( rdr );"#,
+            ),
+            (
+                r#"	size_t bodyBytes = (size_t)player->bodyIdCount * sizeof( b3BodyId );
+	size_t newBytes = (size_t)buf.capacity + bodyBytes;
+
+	// Make room under the budget by doubling the spacing and evicting off-grid keyframes.
+	while ( player->keyframeCount > 0 && player->keyframeBytes + newBytes > player->keyframeBudget )
+	{
+		player->keyframeInterval *= 2;
+		int kept = 0;
+		size_t keptBytes = 0;
+		for ( int i = 0; i < player->keyframeCount; ++i )
+		{
+			b3RecKeyframe* kf = player->keyframes + i;
+			if ( kf->frame % player->keyframeInterval == 0 )
+			{
+				player->keyframes[kept] = *kf;
+				keptBytes += (size_t)kf->imageCapacity + (size_t)kf->bodyIdCount * sizeof( b3BodyId );
+				kept += 1;
+			}
+			else
+			{
+				b3FreeKeyframe( kf );
+			}
+		}
+		bool progress = ( kept < player->keyframeCount );
+		player->keyframeCount = kept;
+		player->keyframeBytes = keptBytes;
+		if ( !progress )
+		{
+			break;
+		}
+	}"#,
+                r#"	size_t bodyBytes = (size_t)player->bodyIdCount * sizeof( b3BodyId );
+	size_t newBytes = (size_t)buf.capacity + bodyBytes;
+
+	if ( newBytes > player->keyframeBudget )
+	{
+		if ( buf.data != NULL )
+		{
+			b3Free( buf.data, (size_t)buf.capacity );
+		}
+		return;
+	}
+
+	// Make room under the budget by doubling the spacing and evicting off-grid keyframes.
+	while ( player->keyframeCount > 0 && player->keyframeBytes > player->keyframeBudget - newBytes )
+	{
+		player->keyframeInterval *= 2;
+		int kept = 0;
+		size_t keptBytes = 0;
+		for ( int i = 0; i < player->keyframeCount; ++i )
+		{
+			b3RecKeyframe* kf = player->keyframes + i;
+			if ( kf->frame % player->keyframeInterval == 0 )
+			{
+				player->keyframes[kept] = *kf;
+				keptBytes += (size_t)kf->imageCapacity + (size_t)kf->bodyIdCount * sizeof( b3BodyId );
+				kept += 1;
+			}
+			else
+			{
+				b3FreeKeyframe( kf );
+			}
+		}
+		bool progress = ( kept < player->keyframeCount );
+		player->keyframeCount = kept;
+		player->keyframeBytes = keptBytes;
+		if ( !progress )
+		{
+			break;
+		}
+	}
+
+	if ( player->keyframeBytes > player->keyframeBudget - newBytes )
+	{
+		if ( buf.data != NULL )
+		{
+			b3Free( buf.data, (size_t)buf.capacity );
+		}
+		return;
+	}"#,
             ),
             (
                 r#"bool b3RecPlayer_StepFrame( b3RecPlayer* player )
@@ -1843,7 +1972,66 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 			player->atEnd = true;
 			return stepped;
 		}"#,
-                r#"bool b3RecPlayer_StepFrame( b3RecPlayer* player )
+                r#"typedef struct b3RecSavedQueries
+{
+	b3RecDrawQuery* queries;
+	int queryCount;
+	b3RecRecordedHit* hits;
+	int hitCount;
+} b3RecSavedQueries;
+
+static b3RecSavedQueries b3RecSaveFrameQueries( const b3RecPlayer* player )
+{
+	b3RecSavedQueries saved = { 0 };
+	if ( player->frameQueryCount > 0 )
+	{
+		size_t qBytes = (size_t)player->frameQueryCount * sizeof( b3RecDrawQuery );
+		saved.queries = (b3RecDrawQuery*)b3Alloc( qBytes );
+		memcpy( saved.queries, player->frameQueries, qBytes );
+		saved.queryCount = player->frameQueryCount;
+	}
+	if ( player->frameHitCount > 0 )
+	{
+		size_t hBytes = (size_t)player->frameHitCount * sizeof( b3RecRecordedHit );
+		saved.hits = (b3RecRecordedHit*)b3Alloc( hBytes );
+		memcpy( saved.hits, player->frameHits, hBytes );
+		saved.hitCount = player->frameHitCount;
+	}
+	return saved;
+}
+
+static void b3RecFreeSavedQueries( b3RecSavedQueries* saved )
+{
+	if ( saved->queries != NULL )
+	{
+		b3Free( saved->queries, (size_t)saved->queryCount * sizeof( b3RecDrawQuery ) );
+		saved->queries = NULL;
+	}
+	if ( saved->hits != NULL )
+	{
+		b3Free( saved->hits, (size_t)saved->hitCount * sizeof( b3RecRecordedHit ) );
+		saved->hits = NULL;
+	}
+	saved->queryCount = 0;
+	saved->hitCount = 0;
+}
+
+static void b3RecRestoreSavedQueries( b3RecPlayer* player, b3RecSavedQueries* saved )
+{
+	if ( saved->queryCount > 0 )
+	{
+		memcpy( player->frameQueries, saved->queries, (size_t)saved->queryCount * sizeof( b3RecDrawQuery ) );
+	}
+	if ( saved->hitCount > 0 )
+	{
+		memcpy( player->frameHits, saved->hits, (size_t)saved->hitCount * sizeof( b3RecRecordedHit ) );
+	}
+	player->frameQueryCount = saved->queryCount;
+	player->frameHitCount = saved->hitCount;
+	b3RecFreeSavedQueries( saved );
+}
+
+bool b3RecPlayer_StepFrame( b3RecPlayer* player )
 {
 	bool wasAtPreStep = player->atPreStep;
 	// This is never true when full stepping
@@ -1854,12 +2042,12 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		return false;
 	}
 
-	// Reset the per-frame query store only when starting a new frame, keeping a
-	// fallback snapshot in case only trailing EOF markers remain.
-	int savedQueryCount = player->frameQueryCount;
-	int savedHitCount = player->frameHitCount;
+	// Reset the per-frame query store only when starting a new frame, saving a
+	// rollback copy in case trailing queries hit EOF without another Step.
+	b3RecSavedQueries saved = { 0 };
 	if ( wasAtPreStep == false )
 	{
+		saved = b3RecSaveFrameQueries( player );
 		player->frameQueryCount = 0;
 		player->frameHitCount = 0;
 	}
@@ -1873,10 +2061,13 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		if ( player->rdr.cursor >= player->registryEnd || !player->rdr.ok )
 		{
 			player->atEnd = true;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return stepped;
 		}
@@ -1886,6 +2077,7 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		// the boundary.
 		if ( stepped && player->rdr.data[player->rdr.cursor] != b3_recOpStateHash )
 		{
+			b3RecFreeSavedQueries( &saved );
 			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
 			{
 				b3RecCaptureKeyframe( player );
@@ -1897,20 +2089,26 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		if ( op < 0 )
 		{
 			player->atEnd = true;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return stepped;
 		}
 		if ( op == b3_recOpDestroyWorld ) // end of recording
 		{
 			player->atEnd = true;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return stepped;
 		}"#,
@@ -1970,12 +2168,12 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 			return;
 		}"#,
                 r#"	// Reset the per-frame query store before this frame's records are dispatched,
-	// preserving the previous frame if only trailing EOF markers remain.
+	// saving a rollback copy in case trailing queries hit EOF without another Step.
 	bool wasAtPreStep = player->atPreStep;
-	int savedQueryCount = player->frameQueryCount;
-	int savedHitCount = player->frameHitCount;
+	b3RecSavedQueries saved = { 0 };
 	if ( wasAtPreStep == false )
 	{
+		saved = b3RecSaveFrameQueries( player );
 		player->frameQueryCount = 0;
 		player->frameHitCount = 0;
 	}
@@ -1991,10 +2189,13 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		{
 			player->atEnd = true;
 			player->atPreStep = false;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return;
 		}
@@ -2005,6 +2206,7 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		uint8_t currentOpCode = player->rdr.data[player->rdr.cursor];
 		if ( stepped && currentOpCode != b3_recOpStateHash )
 		{
+			b3RecFreeSavedQueries( &saved );
 			if ( player->frame > player->lastKeyframeFrame && player->frame % player->keyframeInterval == 0 )
 			{
 				b3RecCaptureKeyframe( player );
@@ -2014,6 +2216,7 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 
 		if ( player->atPreStep == false && haveCreateBodyOp == true && currentOpCode == b3_recOpStep )
 		{
+			b3RecFreeSavedQueries( &saved );
 			player->atPreStep = true;
 			return;
 		}
@@ -2023,10 +2226,13 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		{
 			player->atEnd = true;
 			player->atPreStep = false;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return;
 		}
@@ -2034,10 +2240,13 @@ pub fn prepare_replay_c(original: &Path, source: &str) -> String {
 		{
 			player->atEnd = true;
 			player->atPreStep = false;
-			if ( !stepped && !wasAtPreStep && player->frameQueryCount == 0 )
+			if ( !stepped && !wasAtPreStep )
 			{
-				player->frameQueryCount = savedQueryCount;
-				player->frameHitCount = savedHitCount;
+				b3RecRestoreSavedQueries( player, &saved );
+			}
+			else
+			{
+				b3RecFreeSavedQueries( &saved );
 			}
 			return;
 		}"#,

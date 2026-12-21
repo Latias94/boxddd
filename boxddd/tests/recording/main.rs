@@ -876,3 +876,143 @@ fn sensor_overlap_snapshots_are_byte_deterministic_and_replayable() -> boxddd::R
     );
     Ok(())
 }
+
+#[test]
+fn collide_mover_with_128_shapes_before_final_step_replays_and_validates() -> boxddd::Result<()> {
+    use boxddd::{Capsule, Pos, RecQueryType};
+    let _guard = replay_test_lock();
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    let shape_def = f.shape_def();
+    for i in 0..128 {
+        let angle = (i as f32) * (std::f32::consts::TAU / 128.0);
+        let center = Vec3::new(1.25 * angle.cos(), 0.0, 1.25 * angle.sin());
+        world.create_sphere_shape(body, &shape_def, &Sphere::new(center, 0.5))?;
+    }
+
+    let mut recording = Recording::new()?;
+    let mut session = world.record(&mut recording)?;
+    let mover = Capsule::new([0.0, -0.5, 0.0], [0.0, 0.5, 0.0], 1.0);
+    let planes = session
+        .world()
+        .collide_mover(Pos::ZERO, &mover, QueryFilter::default())?;
+    assert_eq!(planes.len(), 128);
+    session.world().step(1.0 / 60.0, 4)?.into_result()?;
+    session.finish()?;
+    drop(world);
+
+    assert!(f.validate_replay(&recording, 1)?);
+    let mut player = f.create_replay_player(&recording, 1)?;
+    assert!(player.step_frame()?);
+    assert_eq!(player.frame()?, 1);
+    assert!(!player.has_diverged()?);
+    assert_eq!(player.frame_query_count()?, 1);
+    let query = player.frame_query(0)?;
+    assert_eq!(query.query_type, RecQueryType::CollideMover);
+    assert_eq!(query.hit_count, 128);
+    assert!(!player.step_frame()?);
+    Ok(())
+}
+
+#[test]
+fn trailing_queries_after_final_step_preserve_last_committed_frame_queries() -> boxddd::Result<()> {
+    use boxddd::RecQueryType;
+    let _guard = replay_test_lock();
+    let f = foundation();
+    let mut world = f.create_world(f.world_def())?;
+    let body = world.create_body(f.body_def())?;
+    world.create_sphere_shape(body, &f.shape_def(), &Sphere::new(Vec3::ZERO, 1.0))?;
+
+    let mut recording = Recording::new()?;
+    let mut session = world.record(&mut recording)?;
+    let w = session.world();
+    assert_eq!(
+        w.cast_ray([-2.0, 0.0, 0.0], [4.0, 0.0, 0.0], QueryFilter::new().id(11))?
+            .len(),
+        1
+    );
+    w.step(1.0 / 60.0, 4)?.into_result()?;
+    // Trailing query after the final Step with no following Step before EOF.
+    assert_eq!(
+        w.cast_ray([0.0, -2.0, 0.0], [0.0, 4.0, 0.0], QueryFilter::new().id(22))?
+            .len(),
+        1
+    );
+    session.finish()?;
+    drop(world);
+
+    let mut player = f.create_replay_player(&recording, 1)?;
+    assert!(player.step_frame()?);
+    assert_eq!(player.frame()?, 1);
+    assert_eq!(player.frame_query_count()?, 1);
+    let committed = player.frame_query(0)?;
+    let committed_hit = player.frame_query_hit(0, 0)?;
+    assert_eq!(committed.query_type, RecQueryType::CastRay);
+    assert_eq!(committed.id, 11);
+
+    // Stepping into EOF must not clobber the last committed frame's queries or hits.
+    assert!(!player.step_frame()?);
+    assert!(player.is_at_end()?);
+    assert_eq!(player.frame()?, 1);
+    assert_eq!(player.frame_query_count()?, 1);
+    assert_eq!(player.frame_query(0)?.id, 11);
+    assert_eq!(player.frame_query_hit(0, 0)?, committed_hit);
+
+    // Seeking the current frame and restarting via sub_step_frame must match identically.
+    player.seek_frame(1)?;
+    assert_eq!(player.frame_query_count()?, 1);
+    assert_eq!(player.frame_query(0)?.id, 11);
+    let sought_hit = player.frame_query_hit(0, 0)?;
+    assert_eq!(
+        (sought_hit.point, sought_hit.normal, sought_hit.fraction),
+        (
+            committed_hit.point,
+            committed_hit.normal,
+            committed_hit.fraction
+        )
+    );
+
+    player.restart()?;
+    player.sub_step_frame()?;
+    assert_eq!(player.frame()?, 1);
+    assert_eq!(player.frame_query(0)?.id, 11);
+    player.sub_step_frame()?;
+    assert!(player.is_at_end()?);
+    assert_eq!(player.frame_query_count()?, 1);
+    assert_eq!(player.frame_query(0)?.id, 11);
+    let eof_hit = player.frame_query_hit(0, 0)?;
+    assert_eq!(
+        (eof_hit.point, eof_hit.normal, eof_hit.fraction),
+        (
+            committed_hit.point,
+            committed_hit.normal,
+            committed_hit.fraction
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn keyframe_policy_strictly_enforces_small_memory_budget() -> boxddd::Result<()> {
+    let _guard = replay_test_lock();
+    let recording = record_body_and_ray_per_frame()?;
+    let mut player = foundation().create_replay_player(&recording, 1)?;
+    player.set_keyframe_policy(1, 1)?;
+    while player.step_frame()? {
+        assert!(
+            player.keyframe_bytes()? <= 1,
+            "keyframe_bytes={} exceeded 1-byte budget at frame {}",
+            player.keyframe_bytes()?,
+            player.frame()?
+        );
+    }
+    assert_eq!(player.frame()?, 4);
+    assert_eq!(player.keyframe_bytes()?, 0);
+    // Seeking still works cleanly by replaying from frame 0.
+    player.seek_frame(2)?;
+    assert_eq!(player.frame()?, 2);
+    assert_eq!(player.body_count()?, 2);
+    assert_eq!(player.keyframe_bytes()?, 0);
+    Ok(())
+}

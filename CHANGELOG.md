@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0]
+## [0.5.0] - 2026-12-21
 
 The 0.5.0 rebirth moves all three crates to Rust 1.98 and adopts the latest pinned Box3D API.
 
@@ -23,7 +23,7 @@ The 0.5.0 rebirth moves all three crates to Rust 1.98 and adopts the latest pinn
 ### Build and release
 
 - `NativeConfig` centralizes C build options. MSVC isolates AVX2 in `wide8.c` and the build applies
-  the continuous collision callback guard in `OUT_DIR`, keeping upstream sources untouched.
+  surgical build-time C overlays hermetically in `OUT_DIR`, keeping upstream sources untouched.
 - Added a native C/Rust ABI probe and binding checks for both precisions. CI separates formatting,
   documentation, packaging and MSRV checks from cross-platform nextest runs.
 - Releases verify a clean tagged checkout, publish in dependency order with crates.io OIDC Trusted
