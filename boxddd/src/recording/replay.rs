@@ -1,3 +1,4 @@
+use super::Recording;
 use crate::core::foundation::{Foundation, ReplayLease, validate_length_units};
 use crate::core::provenance::{
     OwnerToken, ResourceToken, allocate_owner_token, allocate_resource_token,
@@ -59,7 +60,8 @@ impl RecQueryType {
 pub struct RecPlayerInfo {
     /// Number of recorded frames.
     pub frame_count: i32,
-    /// Worker count used by the recording.
+    /// Requested worker count for the current replay world.
+    /// [`RecPlayer::set_worker_count`] updates this value during playback.
     pub worker_count: i32,
     /// Simulation time step for the frame.
     pub time_step: f32,
@@ -139,6 +141,9 @@ impl RecQueryInfo {
 }
 
 /// Hit recorded for a replay-frame query.
+///
+/// Overlaps and mover contacts have deterministic zero `point`, `normal` and
+/// `fraction` fields. Box3D stores mover planes separately for query drawing.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RecQueryHit {
     /// Shape associated with the result.
@@ -277,7 +282,7 @@ impl<'a> ReplayTransactionGuard<'a> {
 
     fn restore(mut self) -> Result<()> {
         if let Some(player) = self.player.take() {
-            unsafe { ffi::b3RecPlayer_Destroy(player.as_ptr()) };
+            unsafe { ffi::b3DestroyPlayer(player.as_ptr()) };
         }
         let result = units::restore_foundation_scale(self.lease);
         self.restore_scale = false;
@@ -293,7 +298,7 @@ impl<'a> ReplayTransactionGuard<'a> {
 impl Drop for ReplayTransactionGuard<'_> {
     fn drop(&mut self) {
         if let Some(player) = self.player.take() {
-            unsafe { ffi::b3RecPlayer_Destroy(player.as_ptr()) };
+            unsafe { ffi::b3DestroyPlayer(player.as_ptr()) };
         }
         if self.restore_scale {
             let _ = units::restore_foundation_scale(self.lease);
@@ -302,8 +307,33 @@ impl Drop for ReplayTransactionGuard<'_> {
 }
 
 impl Foundation {
-    /// Creates a replay player that owns exclusive Foundation activity until native destruction.
+    /// Creates a player from an inactive recording. The player owns a private copy
+    /// and holds exclusive Foundation activity until native destruction.
+    ///
+    /// ```compile_fail
+    /// # use boxddd::Foundation;
+    /// # fn play(f: &'static Foundation, untrusted: &[u8]) {
+    /// f.create_replay_player(untrusted, 1).unwrap();
+    /// # }
+    /// ```
     pub fn create_replay_player(
+        &'static self,
+        recording: &Recording,
+        worker_count: i32,
+    ) -> Result<RecPlayer> {
+        callback_state::check_not_in_callback()?;
+        // SAFETY: Recording admits only native output or a trusted file. The
+        // borrow rejects active and overflowed streams before replay.
+        unsafe { self.create_replay_player_from_bytes(recording.bytes()?, worker_count) }
+    }
+
+    /// Creates a replay player from trusted Box3D bytes.
+    ///
+    /// # Safety
+    /// The caller must guarantee that every dispatched operation meets Box3D's
+    /// native preconditions, as in an unmodified compatible recording. Structural
+    /// preflight cannot make arbitrary untrusted bytes safe for C replay dispatch.
+    pub unsafe fn create_replay_player_from_bytes(
         &'static self,
         bytes: &[u8],
         worker_count: i32,
@@ -317,7 +347,7 @@ impl Foundation {
         let _slot_guard = crate::core::foundation::world_slot_mutation_lock();
         let mut transaction = ReplayTransactionGuard::new(&foundation_lease);
         let raw = NonNull::new(unsafe {
-            ffi::b3RecPlayer_Create(bytes.as_ptr().cast(), bytes.len() as i32, worker_count)
+            ffi::b3CreatePlayer(bytes.as_ptr().cast(), bytes.len() as i32, worker_count)
         });
         let Some(raw) = raw else {
             transaction.restore()?;
@@ -354,8 +384,29 @@ impl Foundation {
         })
     }
 
-    /// Validates replay bytes while holding exclusive Foundation activity for the full native call.
-    pub fn validate_replay(&'static self, bytes: &[u8], worker_count: i32) -> Result<bool> {
+    /// Executes an inactive recording to check determinism while holding
+    /// exclusive Foundation activity for the full native call.
+    pub fn validate_replay(
+        &'static self,
+        recording: &Recording,
+        worker_count: i32,
+    ) -> Result<bool> {
+        callback_state::check_not_in_callback()?;
+        // SAFETY: The same provenance and inactivity checks apply as for player creation.
+        unsafe { self.validate_replay_bytes(recording.bytes()?, worker_count) }
+    }
+
+    /// Checks replay determinism by executing a trusted stream.
+    ///
+    /// # Safety
+    /// The caller must guarantee that every dispatched operation meets Box3D's
+    /// native preconditions, as in an unmodified compatible recording. Structural
+    /// preflight cannot make arbitrary untrusted bytes safe for C replay dispatch.
+    pub unsafe fn validate_replay_bytes(
+        &'static self,
+        bytes: &[u8],
+        worker_count: i32,
+    ) -> Result<bool> {
         callback_state::check_not_in_callback()?;
         validate_replay_input(bytes, worker_count)?;
         let foundation_lease = self.acquire_replay()?;
@@ -506,12 +557,14 @@ impl RecPlayer {
         self.with_native(|raw| unsafe { ffi::b3RecPlayer_GetKeyframeBytes(raw) })
     }
 
-    /// Returns the number of bodies in the replay world.
+    /// Returns the high-water count of body creation slots in the replay,
+    /// including slots for bodies that have since been destroyed.
     pub fn body_count(&self) -> Result<i32> {
         self.with_native(|raw| unsafe { ffi::b3RecPlayer_GetBodyCount(raw) })
     }
 
-    /// Returns a body id from the replay world by index.
+    /// Returns the body in a creation slot, or `None` for a destroyed slot
+    /// or an index at or above [`Self::body_count`]. Negative indices are invalid.
     pub fn body_id(&self, index: i32) -> Result<Option<BodyId>> {
         callback_state::check_not_in_callback()?;
         if index < 0 {
@@ -587,11 +640,12 @@ impl RecPlayer {
         selected_index: Option<i32>,
     ) -> Result<()> {
         callback_state::check_not_in_callback()?;
-        out.clear();
-        let mut collector = CollectDebugDraw::new(out);
-        self.draw_frame_queries(&mut collector, options, query_index, selected_index)?;
-        collector.finish();
-        Ok(())
+        crate::core::ffi_vec::replace_by_appending(out, |commands| {
+            let mut collector = CollectDebugDraw::appending(commands);
+            self.draw_frame_queries(&mut collector, options, query_index, selected_index)?;
+            collector.finish();
+            Ok(())
+        })
     }
 
     /// Draws recorded frame queries with a custom debug draw sink.
@@ -690,7 +744,7 @@ fn destroy_rec_player(owner: RecPlayerOwner) -> Result<()> {
     let owner_call_frame = callback_state::OwnerCallFrame::enter();
     let result = {
         let _slot_guard = crate::core::foundation::world_slot_mutation_lock();
-        unsafe { ffi::b3RecPlayer_Destroy(owner.raw.as_ptr()) };
+        unsafe { ffi::b3DestroyPlayer(owner.raw.as_ptr()) };
         units::restore_foundation_scale(&owner.foundation_lease)
     };
     drop(owner_call_frame);
@@ -699,27 +753,85 @@ fn destroy_rec_player(owner: RecPlayerOwner) -> Result<()> {
     result
 }
 
-const RECORDING_HEADER_BYTES: usize = 48;
-const RECORDING_LENGTH_SCALE_OFFSET: usize = 12;
+fn malformed_stream() -> Error {
+    validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
+}
 
 fn validate_replay_input(bytes: &[u8], worker_count: i32) -> Result<f32> {
     validate_replay_worker_count(worker_count)?;
     validation::count_i32("recording.replay_bytes", bytes.len())?;
-    let header = bytes.get(..RECORDING_HEADER_BYTES).ok_or_else(|| {
-        validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
-    })?;
-    let scale_bytes: [u8; std::mem::size_of::<f32>()] = header
-        .get(
-            RECORDING_LENGTH_SCALE_OFFSET
-                ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>(),
-        )
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| {
-            validation::invalid("recording.replay_bytes", InvalidValueReason::Malformed)
-        })?;
-    let length_units = f32::from_le_bytes(scale_bytes);
+    validate_stream(bytes, &validation::native_abi())
+}
+
+fn validate_stream(bytes: &[u8], abi: &boxddd_sys::NativeAbi) -> Result<f32> {
+    let header = bytes
+        .get(..abi.recording_header_size)
+        .ok_or_else(malformed_stream)?;
+    let (magic, rest) = header.split_first_chunk().ok_or_else(malformed_stream)?;
+    let (major, rest) = rest.split_first_chunk().ok_or_else(malformed_stream)?;
+    // The minor version precedes the pointer width and endianness flags.
+    let [_, _, width, endian, ..] = *rest else {
+        return Err(malformed_stream());
+    };
+    if u32::from_le_bytes(*magic) != abi.rec_magic
+        || u16::from_le_bytes(*major) != abi.rec_version_major
+        || width != size_of::<*const ()>() as u8
+        || endian != u8::from(cfg!(target_endian = "big"))
+    {
+        return Err(malformed_stream());
+    }
+    let scale = header
+        .get(abi.recording_length_scale_offset..)
+        .and_then(|s| s.first_chunk())
+        .ok_or_else(malformed_stream)?;
+    let length_units = f32::from_le_bytes(*scale);
     validate_length_units("recording.length_scale", length_units)?;
-    Ok(length_units)
+
+    // b3RecHeader ends in three little-endian u64 fields.
+    let mut tail = header.rchunks_exact(size_of::<u64>());
+    let mut read_size = || {
+        let field = tail
+            .next()
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(malformed_stream)?;
+        usize::try_from(u64::from_le_bytes(field)).map_err(|_| malformed_stream())
+    };
+    let registry_bytes = read_size()?;
+    let registry = read_size()?;
+    let snapshot = read_size()?;
+    let start = header
+        .len()
+        .checked_add(snapshot)
+        .ok_or_else(malformed_stream)?;
+    if registry.checked_add(registry_bytes) != Some(bytes.len()) {
+        return Err(malformed_stream());
+    }
+    let mut stream = bytes.get(start..registry).ok_or_else(malformed_stream)?;
+    while let Some((&[op, a, b, c], rest)) = stream.split_first_chunk() {
+        let len = u32::from_le_bytes([a, b, c, 0]) as usize;
+        let (payload, remaining) = rest.split_at_checked(len).ok_or_else(malformed_stream)?;
+        if op == abi.rec_op_destroy_world {
+            return if payload.len() == size_of::<u32>() && remaining.is_empty() {
+                Ok(length_units)
+            } else {
+                Err(malformed_stream())
+            };
+        }
+        if op == abi.rec_op_step {
+            // WORLDID is stored as u32, followed by F32 and I32.
+            let ([_, dt, steps], []) = payload.as_chunks::<4>() else {
+                return Err(malformed_stream());
+            };
+            let dt = f32::from_le_bytes(*dt);
+            let steps = i32::from_le_bytes(*steps);
+            if !dt.is_finite() || dt < 0.0 || !(1..=1024).contains(&steps) {
+                return Err(malformed_stream());
+            }
+        }
+        stream = remaining;
+    }
+    // StopRecording always emits a final DestroyWorld before the registry.
+    Err(malformed_stream())
 }
 
 fn validate_replay_worker_count(worker_count: i32) -> Result<()> {
@@ -752,6 +864,7 @@ mod tests {
 
     #[test]
     fn replay_input_errors_are_typed() {
+        Foundation::initialize_default().unwrap();
         assert_eq!(
             validate_replay_input(&[], 1),
             Err(Error::InvalidValue {
@@ -770,15 +883,21 @@ mod tests {
 
     #[test]
     fn replay_input_reads_a_positive_little_endian_header_scale() {
-        let mut header = [0_u8; RECORDING_HEADER_BYTES];
-        header[RECORDING_LENGTH_SCALE_OFFSET
-            ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>()]
-            .copy_from_slice(&2.5_f32.to_le_bytes());
+        Foundation::initialize_default().unwrap();
+        let abi = validation::native_abi();
+        let size = abi.recording_header_size;
+        let mut header = vec![0; size];
+        header[..4].copy_from_slice(&abi.rec_magic.to_le_bytes());
+        header[4..6].copy_from_slice(&abi.rec_version_major.to_le_bytes());
+        header[8] = size_of::<*const ()>() as u8;
+        header[9] = u8::from(cfg!(target_endian = "big"));
+        header.extend_from_slice(&[abi.rec_op_destroy_world, 4, 0, 0, 0, 0, 0, 0]);
+        let registry = header.len() as u64;
+        header[size - 16..size - 8].copy_from_slice(&registry.to_le_bytes());
+        let offset = abi.recording_length_scale_offset;
+        header[offset..offset + 4].copy_from_slice(&2.5_f32.to_le_bytes());
         assert_eq!(validate_replay_input(&header, 1), Ok(2.5));
-
-        header[RECORDING_LENGTH_SCALE_OFFSET
-            ..RECORDING_LENGTH_SCALE_OFFSET + std::mem::size_of::<f32>()]
-            .copy_from_slice(&f32::INFINITY.to_le_bytes());
+        header[offset..offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert_eq!(
             validate_replay_input(&header, 1),
             Err(Error::InvalidValue {
@@ -798,4 +917,49 @@ mod tests {
             })
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_accessors_respect_callback_guard() {
+    const KEY: &str = "BOXDDD_REPLAY_GUARD_CASE";
+    if std::env::var_os(KEY).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recording::replay::replay_accessors_respect_callback_guard"
+                ])
+                .env(KEY, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let f = crate::Foundation::initialize_default().unwrap();
+    let mut recording = crate::Recording::new().unwrap();
+    let mut world = f.create_world(f.world_def()).unwrap();
+    let mut session = world.record(&mut recording).unwrap();
+    session
+        .world()
+        .step(0.02, 1)
+        .unwrap()
+        .into_result()
+        .unwrap();
+    session.finish().unwrap();
+    drop(world);
+    let player = f.create_replay_player(&recording, 1).unwrap();
+    let frame = callback_state::OwnerCallFrame::enter();
+    let guard = callback_state::CallbackGuard::enter();
+    assert_eq!(recording.len().unwrap_err(), Error::InCallback);
+    assert_eq!(recording.is_empty().unwrap_err(), Error::InCallback);
+    assert_eq!(player.frame().unwrap_err(), Error::InCallback);
+    assert_eq!(player.info().unwrap_err(), Error::InCallback);
+    assert_eq!(player.body_id(0).unwrap_err(), Error::InCallback);
+    drop(player);
+    drop(guard);
+    assert!(f.activity().replay_active);
+    drop(frame);
+    assert!(!f.activity().replay_active);
 }

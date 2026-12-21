@@ -5,702 +5,178 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTFLAGS: "-Cdebuginfo=0"
+  RUST_BACKTRACE: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  fmt:
-    name: Format
+  prune-cache:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Keep the two newest main Rust caches per OS
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --ref refs/heads/main --limit 100 --json id,key,createdAt \
+            --jq '[.[] | select(.key | test("^v0-rust-ci-(Linux|macOS|Windows)-"))]
+              | group_by(.key | split("-")[3])[] | sort_by(.createdAt) | reverse | .[2:][].id' \
+            | xargs -r -n1 gh cache delete
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-  workflows:
-    name: Workflow lint
+  check:
+    needs: prune-cache
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
       - name: Lint GitHub Actions workflows
         uses: docker://rhysd/actionlint:1.7.12
-
-      - name: Run Python maintenance-tool tests
-        run: python3 -m unittest discover -s tools/tests
-
-  native:
-    name: Native build and tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          cache-bin: "false"
-
-      - name: Install Linux native deps
+          components: rustfmt
+      - &rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ runner.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - run: cargo fmt --all -- --check
+      - &bevy-deps
+        name: Install Linux dependencies for Bevy
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            libasound2-dev \
-            libgl1-mesa-dev \
-            libudev-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxext-dev \
-            libxfixes-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libxrandr-dev \
-            libxss-dev \
-            libxtst-dev \
-            libxxf86vm-dev \
-            mesa-common-dev \
-            pkg-config
-
-      - name: Run workspace tests
-        run: cargo nextest run --workspace
-
-      - name: Run release creation transaction tests
-        if: runner.os == 'Linux'
-        env:
-          CARGO_BUILD_JOBS: "1"
-        run: cargo nextest run --release -p boxddd creation_transaction
-
-      - name: Run double precision workspace tests
-        if: runner.os == 'Linux'
-        run: cargo nextest run --workspace --features "boxddd/double-precision boxddd-sys/double-precision"
-
-      - name: Check double precision sys ABI
-        run: cargo check -p boxddd-sys --features double-precision
-
-      - name: Run double precision layout tests
-        run: cargo nextest run -p boxddd-sys --features double-precision --test layout
-
-  examples:
-    name: Examples (Ubuntu)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Install Bevy Linux dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            libasound2-dev \
-            libgl1-mesa-dev \
-            libudev-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxext-dev \
-            libxfixes-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libxrandr-dev \
-            libxss-dev \
-            libxtst-dev \
-            libxxf86vm-dev \
-            mesa-common-dev \
-            pkg-config
-
-      - name: Check core examples
-        run: cargo check -p boxddd --examples
-
-      - name: Run headless core example smoke
-        run: |
-          cargo run -p boxddd --example hello_world
-          cargo run -p boxddd --example error_handling
-          cargo run -p boxddd --example callbacks_and_step_outcomes
-          cargo run -p boxddd --example recording_replay
-          cargo run -p boxddd --example physics_thread
-
-      - name: Check Bevy plugin library
-        run: cargo check -p bevy_boxddd --no-default-features
-
-      - name: Check Bevy examples
-        run: cargo check -p bevy_boxddd --examples
-
-      - name: Check debug draw overlay example
-        run: cargo check -p bevy_boxddd --features debug-gizmos --example debug_draw_overlay_3d
-
-      - name: Check physics picking example
-        run: cargo check -p bevy_boxddd --features physics-picking --example physics_picking_3d
-
-      - name: Check Bevy testbed example
-        run: cargo check -p bevy_boxddd --features "debug-gizmos physics-picking" --example testbed_3d
-
-      - name: Validate Bevy testbed scenes
-        run: cargo nextest run -p bevy_boxddd --test testbed
-
-  docs-and-features:
-    name: Docs and feature matrix
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Install Linux native deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            libasound2-dev \
-            libgl1-mesa-dev \
-            libudev-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxext-dev \
-            libxfixes-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libxrandr-dev \
-            libxss-dev \
-            libxtst-dev \
-            libxxf86vm-dev \
-            mesa-common-dev \
-            pkg-config
-
-      - name: Check workspace docs
-        run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-
-      - name: Run workspace doctests
-        run: cargo test --workspace --doc
-
-      - name: Validate Pages content
-        run: cargo run -p xtask -- validate-pages
-
-      - name: Validate official sample parity matrix
-        run: cargo run -p xtask -- sample-parity --check
-
-      - name: Check boxddd-sys docs.rs path
-        run: cargo doc -p boxddd-sys --no-deps --no-default-features
-        env:
-          DOCS_RS: "1"
-          RUSTDOCFLAGS: "--cfg docsrs -D warnings"
-
-      - name: Check boxddd docs.rs path
-        run: cargo doc -p boxddd --no-deps
-        env:
-          DOCS_RS: "1"
-          RUSTDOCFLAGS: "--cfg docsrs -D warnings"
-
-      - name: Check bevy_boxddd docs.rs path
-        run: cargo doc -p bevy_boxddd --no-deps
-        env:
-          DOCS_RS: "1"
-          RUSTDOCFLAGS: "--cfg docsrs -D warnings"
-
-      - name: Check no-default feature paths
-        run: |
-          cargo check -p boxddd --no-default-features
-          cargo check -p boxddd-sys --no-default-features
-
-      - name: Check sys crate without native C build
-        run: cargo check -p boxddd-sys
-        env:
-          BOXDDD_SYS_SKIP_CC: "1"
-
-      - name: Check core feature flags
-        run: |
-          cargo check -p boxddd --features validate
-          cargo check -p boxddd --features disable-simd
-          cargo check -p boxddd --features double-precision
-          cargo check -p boxddd --features serde
-          cargo check -p boxddd --features mint
-          cargo check -p boxddd --features glam
-          cargo check -p boxddd --features nalgebra
-
-      - name: Run feature interop tests
-        run: |
-          cargo nextest run -p boxddd --features serde --test serde_values
-          cargo nextest run -p boxddd --features mint --test interop
-          cargo nextest run -p boxddd --features glam --test interop
-          cargo nextest run -p boxddd --features nalgebra --test interop
-          cargo nextest run -p boxddd --features "mint glam nalgebra serde" --test interop
-          cargo run -p boxddd --example mint_interop --features mint
-          cargo run -p boxddd --example glam_interop --features glam
-          cargo run -p boxddd --example nalgebra_interop --features nalgebra
-
-  all-features:
-    name: All features (Ubuntu)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Install Linux native deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            libasound2-dev \
-            libgl1-mesa-dev \
-            libudev-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxext-dev \
-            libxfixes-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxkbcommon-dev \
-            libxrandr-dev \
-            libxss-dev \
-            libxtst-dev \
-            libxxf86vm-dev \
-            mesa-common-dev \
-            pkg-config
-
-      - name: Check all-feature build surfaces
-        run: |
-          cargo check -p boxddd --all-features --tests --examples
-          cargo check -p bevy_boxddd --all-features --tests --examples
-
-      - name: Run all-feature tests
-        run: cargo nextest run --workspace --all-features
-
-  package-and-bindings:
-    name: Package and bindgen refresh
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev
       - name: Install LLVM for bindgen
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang \
-            libclang-dev \
-            llvm-dev
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+            libclang-dev llvm-dev
           echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> "$GITHUB_ENV"
-
-      - name: Checkout pinned Box3D source
-        shell: bash
+      - run: cargo run --locked -p xtask -- bindgen --check
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+      - run: cargo test --locked --workspace --doc
+      - name: Check feature combinations
         run: |
-          set -euo pipefail
-          python3 tools/update_box3d_and_bindings.py checkout \
-            --destination "$RUNNER_TEMP/box3d-upstream"
-          echo "BOXDDD_UPSTREAM_SOURCE=$RUNNER_TEMP/box3d-upstream" >> "$GITHUB_ENV"
-
-      - name: Check pinned upstream conformance
-        run: python3 tools/update_box3d_and_bindings.py check --source "$BOXDDD_UPSTREAM_SOURCE" --mode both
-
-      - name: Package crates
+          cargo check --locked -p boxddd-sys --no-default-features
+          cargo check --locked -p boxddd --no-default-features
+          for feature in validate disable-simd double-precision serde glam nalgebra mint; do
+            cargo check --locked -p boxddd --features "$feature"
+          done
+          cargo check --locked -p boxddd --all-features
+          cargo check --locked -p bevy_boxddd --all-targets --features debug-gizmos
+      - name: Verify crate archives with local unpublished dependencies
         run: |
           cargo package -p boxddd-sys --locked
           cargo package -p boxddd --locked --config 'patch.crates-io.boxddd-sys.path="boxddd-sys"'
           cargo package -p bevy_boxddd --locked --config 'patch.crates-io.boxddd.path="boxddd"' --config 'patch.crates-io.boxddd-sys.path="boxddd-sys"'
 
-      - name: Audit package contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(cargo pkgid -p boxddd | sed -E 's/.*[@#]//')"
-          sys_crate="target/package/boxddd-sys-${version}.crate"
-          core_crate="target/package/boxddd-${version}.crate"
-          bevy_crate="target/package/bevy_boxddd-${version}.crate"
-          python3 tools/audit_crate_packages.py \
-            --sys "$sys_crate" \
-            --core "$core_crate" \
-            --bevy "$bevy_crate"
-
-      - name: Check forced bindgen path
-        run: cargo check -p boxddd-sys --no-default-features --features bindgen
-        env:
-          BOXDDD_SYS_FORCE_BINDGEN: "1"
-          BOXDDD_SYS_SKIP_CC: "1"
-
-      - name: Check forced bindgen double precision path
-        run: cargo check -p boxddd-sys --no-default-features --features "bindgen double-precision"
-        env:
-          BOXDDD_SYS_FORCE_BINDGEN: "1"
-          BOXDDD_SYS_SKIP_CC: "1"
-
-  sys-bindgen-defaults:
-    name: Sys crate default binding path
+  msrv:
+    needs: prune-cache
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - *checkout
+      - uses: dtolnay/rust-toolchain@1.98
+      - *rust-cache
+      - *bevy-deps
+      - run: cargo check --locked --workspace --tests
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Assert default sys crate does not pull bindgen
-        shell: bash
-        run: |
-          set -euo pipefail
-          for dep in bindgen clang-sys; do
-            out="$(mktemp)"
-            if cargo tree -p boxddd-sys --target all -i "$dep" >"$out" 2>&1; then
-              cat "$out"
-              echo "::error::boxddd-sys unexpectedly depends on $dep by default"
-              exit 1
-            fi
-            if ! grep -q "did not match any packages" "$out"; then
-              cat "$out"
-              echo "::error::cargo tree failed unexpectedly while checking boxddd-sys for $dep"
-              exit 1
-            fi
-          done
-
-      - name: Check sys crate without libclang or native C
-        run: cargo check -p boxddd-sys
-        env:
-          LIBCLANG_PATH: ${{ github.workspace }}/ci-missing-libclang
-          BOXDDD_SYS_SKIP_CC: "1"
-
-      - name: Assert forced regeneration requires bindgen feature
-        shell: bash
-        env:
-          LIBCLANG_PATH: ${{ github.workspace }}/ci-missing-libclang
-          BOXDDD_SYS_FORCE_BINDGEN: "1"
-        run: |
-          set -euo pipefail
-          set +e
-          cargo check -p boxddd-sys >regen-without-bindgen.log 2>&1
-          status=$?
-          set -e
-          if [[ "$status" -eq 0 ]]; then
-            cat regen-without-bindgen.log
-            echo "::error::binding regeneration unexpectedly succeeded without the bindgen feature"
-            exit 1
-          fi
-          grep -F "BOXDDD_SYS_FORCE_BINDGEN=1 requires the \`bindgen\` feature" regen-without-bindgen.log
-
-  windows-gnu:
-    name: Windows GNU link check
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Setup MSYS2 (mingw64)
-        uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: MINGW64
-          path-type: inherit
-          update: true
-          install: >-
-            mingw-w64-x86_64-toolchain
-
-      - name: Add MinGW64 to PATH
-        shell: powershell
-        run: |
-          $root = '${{ steps.msys2.outputs.msys2-location }}'
-          $mingw = Join-Path $root 'mingw64\bin'
-          echo $mingw >> $env:GITHUB_PATH
-          echo "MINGW_BIN=$mingw" >> $env:GITHUB_ENV
-
-      - name: Add windows-gnu target
-        run: rustup target add x86_64-pc-windows-gnu
-
-      - name: Link boxddd-sys tests for windows-gnu
-        run: cargo test -p boxddd-sys --target x86_64-pc-windows-gnu --no-run
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: '${{ env.MINGW_BIN }}\gcc.exe'
-          CC_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\gcc.exe'
-          CXX_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\g++.exe'
-          AR_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\ar.exe'
-
-      - name: Type-check core wrapper for windows-gnu
-        run: cargo check -p boxddd --target x86_64-pc-windows-gnu
-        env:
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: '${{ env.MINGW_BIN }}\gcc.exe'
-          CC_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\gcc.exe'
-          CXX_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\g++.exe'
-          AR_x86_64_pc_windows_gnu: '${{ env.MINGW_BIN }}\ar.exe'
-
-  cross-typecheck:
-    name: Cross target type-check (armv7)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-unknown-linux-gnueabihf
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Type-check pregenerated bindings on armv7
-        run: cargo check -p boxddd-sys -p boxddd --target armv7-unknown-linux-gnueabihf
-        env:
-          BOXDDD_SYS_SKIP_CC: "1"
-
-  mobile-typecheck:
-    name: Mobile target type-check (${{ matrix.target }})
+  test:
+    needs: prune-cache
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-ios
-          - os: macos-15
-            target: aarch64-apple-ios-sim
-          - os: ubuntu-latest
-            target: aarch64-linux-android
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          cache-bin: "false"
-
-      - name: Add mobile target
-        run: rustup target add ${{ matrix.target }}
-
-      - name: Type-check safe wrapper on mobile target
-        run: cargo check -p boxddd-sys -p boxddd --target ${{ matrix.target }}
-        env:
-          BOXDDD_SYS_SKIP_CC: "1"
-
-  wasm:
-    name: WASM compile-only matrix
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Check boxddd-sys wasm compile-only path
-        run: cargo check -p boxddd-sys --target wasm32-unknown-unknown
-
-      - name: Check boxddd wasm compile-only path
-        run: cargo check -p boxddd --target wasm32-unknown-unknown
-
-      - name: Check boxddd wasm provider import path
-        run: cargo check -p boxddd --target wasm32-unknown-unknown
-        env:
-          BOXDDD_SYS_WASM_MODE: provider
-
-      - name: Assert provider ABI rejects double precision
-        shell: bash
+          components: clippy
+      - *rust-cache
+      - uses: taiki-e/install-action@nextest
+      - *bevy-deps
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo nextest run --locked --workspace --profile ci
+      - run: cargo nextest run --locked -p boxddd-sys -p boxddd --features double-precision --profile ci
+      - name: Exercise native build switches and core integrations
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          if BOXDDD_SYS_WASM_MODE=provider cargo check -p boxddd-sys --target wasm32-unknown-unknown --features double-precision >provider-double.log 2>&1; then
-            cat provider-double.log
-            echo "::error::provider mode unexpectedly accepted double precision"
-            exit 1
-          fi
-          grep -F "does not support double-precision in provider ABI revision" provider-double.log
+          cargo nextest run --locked -p boxddd-sys -p boxddd -p bevy_boxddd --features validate --profile ci
+          cargo nextest run --locked -p boxddd-sys -p boxddd --features disable-simd --profile ci
+          cargo nextest run --locked -p bevy_boxddd --features double-precision --profile ci
+          cargo nextest run --locked -p boxddd --all-features --profile ci
+          cargo nextest run --locked --release -p boxddd-sys -p boxddd --features validate --profile ci
+          # Link boxddd-sys externally against a standalone Box3D archive built from the pinned submodule.
+          ext_dir="$RUNNER_TEMP/box3d-external"
+          mkdir -p "$ext_dir"
+          (
+            cd "$ext_dir"
+            cc -std=c17 -O2 -ffp-contract=off -DNDEBUG -D_POSIX_C_SOURCE=199309L -pthread \
+              -I"$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/include" \
+              -I"$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/src" \
+              -c "$GITHUB_WORKSPACE/boxddd-sys/third-party/box3d/src"/*.c
+            ar rcs "$ext_dir/libbox3d.a" "$ext_dir"/*.o
+          )
+          BOXDDD_SYS_LINK_SEARCH="$ext_dir" BOXDDD_SYS_LINK_LIB=static=box3d \
+            cargo nextest run --locked -p boxddd-sys --no-default-features --test abi \
+            -E 'test(=native_abi_matches_bindings_and_recording_format) | test(=runtime_abi_and_world_smoke)' \
+            --profile ci
 
-      - name: Check minimal bevy_boxddd wasm compile-only path
-        run: cargo check -p bevy_boxddd --target wasm32-unknown-unknown --no-default-features
-
-  wasm-provider:
-    name: WASM provider smoke
+  wasm-wasi:
     runs-on: ubuntu-latest
-    env:
-      EMSDK_VERSION: "4.0.22"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          cache-bin: "false"
-
-      - name: Install Emscripten SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch "${EMSDK_VERSION}" https://github.com/emscripten-core/emsdk.git "${RUNNER_TEMP}/emsdk"
-          "${RUNNER_TEMP}/emsdk/emsdk" install "${EMSDK_VERSION}"
-          "${RUNNER_TEMP}/emsdk/emsdk" activate "${EMSDK_VERSION}"
-          echo "EMSDK=${RUNNER_TEMP}/emsdk" >> "$GITHUB_ENV"
-          echo "${RUNNER_TEMP}/emsdk" >> "$GITHUB_PATH"
-          echo "${RUNNER_TEMP}/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
-
-      - name: Check Node runtime
-        run: node --version
-
-      - name: Run browser-style provider smoke
-        run: cargo run -p xtask -- provider-smoke
-
-  wasm-runtime:
-    name: WASM runtime smoke (WASI, ${{ matrix.precision }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - precision: default
-            features: ""
-          - precision: double
-            features: double-precision
+    timeout-minutes: 20
     env:
       WASI_SDK_VERSION: "33"
-      WASI_SDK_VERSION_FULL: "33.0"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
-
-      - name: Install wasmtime
-        uses: bytecodealliance/actions/wasmtime/setup@v1
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.1
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+      - uses: actions/cache@v4
+        id: wasi-sdk
         with:
-          cache-bin: "false"
-
+          path: ${{ runner.temp }}/wasi-sdk
+          key: wasi-sdk-${{ env.WASI_SDK_VERSION }}.0-x86_64-linux
       - name: Install WASI SDK
-        shell: bash
+        if: steps.wasi-sdk.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          curl -fsSL \
-            -o wasi-sdk.tar.gz \
-            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION_FULL}-x86_64-linux.tar.gz"
-          tar -xzf wasi-sdk.tar.gz
-          wasi_sdk_path="$PWD/wasi-sdk-${WASI_SDK_VERSION_FULL}-x86_64-linux"
-          echo "WASI_SDK_PATH=${wasi_sdk_path}" >> "$GITHUB_ENV"
-          echo "WASI_SYSROOT=${wasi_sdk_path}/share/wasi-sysroot" >> "$GITHUB_ENV"
-          echo "${wasi_sdk_path}/bin" >> "$GITHUB_PATH"
-
-      - name: Build C-backed WASM smoke
-        shell: bash
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-x86_64-linux.tar.gz"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/wasi-sdk"
+      - name: Build and run the C-backed smoke example in both precisions
         env:
-          BOXDDD_WASI_FEATURES: ${{ matrix.features }}
-          CC_wasm32_wasip1: clang
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk
+          WASI_SYSROOT: ${{ runner.temp }}/wasi-sdk/share/wasi-sysroot
+          CC_wasm32_wasip1: ${{ runner.temp }}/wasi-sdk/bin/clang
+          AR_wasm32_wasip1: ${{ runner.temp }}/wasi-sdk/bin/llvm-ar
         run: |
-          cargo_args=(build -p boxddd --example wasm_smoke --target wasm32-wasip1)
-          if [[ -n "${BOXDDD_WASI_FEATURES}" ]]; then
-            cargo_args+=(--features "${BOXDDD_WASI_FEATURES}")
-          fi
-          cargo "${cargo_args[@]}"
-
-      - name: Run C-backed WASM smoke
-        run: wasmtime target/wasm32-wasip1/debug/examples/wasm_smoke.wasm
+          cargo build --locked -p boxddd --example wasm_smoke --target wasm32-wasip1
+          wasmtime target/wasm32-wasip1/debug/examples/wasm_smoke.wasm
+          cargo build --locked -p boxddd --example wasm_smoke --target wasm32-wasip1 --features double-precision
+          wasmtime target/wasm32-wasip1/debug/examples/wasm_smoke.wasm

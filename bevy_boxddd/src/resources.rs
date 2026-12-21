@@ -1,10 +1,16 @@
 //! Bevy resources that own the native physics world and plugin settings.
 
-use crate::components::{Collider, Joint, PhysicsMaterial};
-use bevy_ecs::prelude::{Entity, Resource};
+use crate::components::{
+    BodySettings, BoxdddJoint, BoxdddShape, Collider, Joint, PhysicsMaterial, RigidBody,
+};
+use crate::systems::PendingRemovals;
+use bevy_ecs::prelude::{Commands, Entity, Resource};
 use bevy_math::{Quat, Vec3};
 use boxddd::{BodyId, Foundation, JointId, ShapeId, World};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How the plugin reports recoverable errors from fixed-update systems.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -53,17 +59,12 @@ struct FoundationWorld {
 /// threads when needed.
 #[derive(Debug)]
 pub struct BoxdddPhysicsContext {
+    pub(crate) context_id: u64,
     runtime: Option<FoundationWorld>,
-    pub(crate) entity_to_body: HashMap<Entity, BodyId>,
-    pub(crate) body_to_entity: HashMap<BodyId, Entity>,
-    pub(crate) entity_to_shape: HashMap<Entity, ShapeId>,
-    pub(crate) shape_to_entity: HashMap<ShapeId, Entity>,
-    pub(crate) shape_to_body_entity: HashMap<Entity, Entity>,
-    pub(crate) shape_descriptors: HashMap<Entity, ShapeDescriptor>,
-    pub(crate) entity_to_joint: HashMap<Entity, JointId>,
-    pub(crate) joint_to_entity: HashMap<JointId, Entity>,
-    pub(crate) joint_to_body_entities: HashMap<Entity, (Entity, Entity)>,
-    pub(crate) joint_descriptors: HashMap<Entity, Joint>,
+    pub(crate) registry: PhysicsRegistry,
+    pub(crate) pending_removals: PendingRemovals,
+    pub(crate) needs_shape_resync: bool,
+    pub(crate) needs_joint_resync: bool,
     pub(crate) last_step_failed: bool,
     pub(crate) pending_step_error: Option<boxddd::Error>,
 }
@@ -76,7 +77,7 @@ impl BoxdddPhysicsContext {
     ) -> boxddd::Result<Self> {
         let gravity = boxddd::Vec3::new(settings.gravity.x, settings.gravity.y, settings.gravity.z);
         let world =
-            foundation.create_world(foundation.world_def_builder().gravity(gravity).build()?)?;
+            foundation.create_world(foundation.world_def_builder().gravity(gravity).build())?;
         Ok(Self::from_runtime(foundation, world))
     }
 
@@ -86,17 +87,12 @@ impl BoxdddPhysicsContext {
     /// running while reporting the failure through the configured error policy.
     pub fn disabled() -> Self {
         Self {
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime: None,
-            entity_to_body: HashMap::new(),
-            body_to_entity: HashMap::new(),
-            entity_to_shape: HashMap::new(),
-            shape_to_entity: HashMap::new(),
-            shape_to_body_entity: HashMap::new(),
-            shape_descriptors: HashMap::new(),
-            entity_to_joint: HashMap::new(),
-            joint_to_entity: HashMap::new(),
-            joint_to_body_entities: HashMap::new(),
-            joint_descriptors: HashMap::new(),
+            registry: PhysicsRegistry::default(),
+            pending_removals: PendingRemovals::default(),
+            needs_shape_resync: false,
+            needs_joint_resync: false,
             last_step_failed: true,
             pending_step_error: None,
         }
@@ -104,17 +100,12 @@ impl BoxdddPhysicsContext {
 
     fn from_runtime(foundation: &'static Foundation, world: World) -> Self {
         Self {
+            context_id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
             runtime: Some(FoundationWorld { foundation, world }),
-            entity_to_body: HashMap::new(),
-            body_to_entity: HashMap::new(),
-            entity_to_shape: HashMap::new(),
-            shape_to_entity: HashMap::new(),
-            shape_to_body_entity: HashMap::new(),
-            shape_descriptors: HashMap::new(),
-            entity_to_joint: HashMap::new(),
-            joint_to_entity: HashMap::new(),
-            joint_to_body_entities: HashMap::new(),
-            joint_descriptors: HashMap::new(),
+            registry: PhysicsRegistry::default(),
+            pending_removals: PendingRemovals::default(),
+            needs_shape_resync: false,
+            needs_joint_resync: false,
             last_step_failed: false,
             pending_step_error: None,
         }
@@ -130,6 +121,21 @@ impl BoxdddPhysicsContext {
         self.runtime.as_mut().map(|runtime| &mut runtime.world)
     }
 
+    pub(crate) fn world_and_registry_mut(&mut self) -> Option<(&mut World, &mut PhysicsRegistry)> {
+        let (world, registry, _) = self.runtime_parts_mut()?;
+        Some((world, registry))
+    }
+
+    pub(crate) fn runtime_parts_mut(
+        &mut self,
+    ) -> Option<(&mut World, &mut PhysicsRegistry, &mut PendingRemovals)> {
+        Some((
+            &mut self.runtime.as_mut()?.world,
+            &mut self.registry,
+            &mut self.pending_removals,
+        ))
+    }
+
     /// Returns the Foundation paired with the native world, if startup succeeded.
     pub fn foundation(&self) -> Option<&'static Foundation> {
         self.runtime.as_ref().map(|runtime| runtime.foundation)
@@ -137,109 +143,233 @@ impl BoxdddPhysicsContext {
 
     /// Returns the Bevy entity mapped to a native body id.
     pub fn body_entity(&self, body_id: BodyId) -> Option<Entity> {
-        self.body_to_entity.get(&body_id).copied()
+        self.registry.bodies.get(&body_id).map(|body| body.entity)
     }
 
     /// Returns the Bevy entity mapped to a native shape id.
     pub fn shape_entity(&self, shape_id: ShapeId) -> Option<Entity> {
-        self.shape_to_entity.get(&shape_id).copied()
+        self.registry
+            .shapes
+            .get(&shape_id)
+            .map(|shape| shape.entity)
     }
 
     /// Returns the Bevy entity mapped to a native joint id.
     pub fn joint_entity(&self, joint_id: JointId) -> Option<Entity> {
-        self.joint_to_entity.get(&joint_id).copied()
+        self.registry
+            .joints
+            .get(&joint_id)
+            .map(|joint| joint.entity)
+    }
+}
+
+// Handle components are mirrors. Check both directions before retiring an ID,
+// and follow adjacency links when a body takes its attachments with it.
+#[derive(Debug, Default)]
+pub(crate) struct PhysicsRegistry {
+    entity_bodies: HashMap<Entity, BodyId>,
+    entity_shapes: HashMap<Entity, ShapeId>,
+    entity_joints: HashMap<Entity, JointId>,
+    bodies: HashMap<BodyId, BodyEntry>,
+    pub(crate) pending_body_types: BTreeMap<Entity, (BodyId, RigidBody)>,
+    shapes: HashMap<ShapeId, ShapeEntry>,
+    joints: HashMap<JointId, JointEntry>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BodyEntry {
+    pub settings: BodySettings,
+    pub synced_pose: Option<boxddd::WorldTransform>,
+    entity: Entity,
+    shapes: HashSet<ShapeId>,
+    joints: HashSet<JointId>,
+}
+
+#[derive(Debug)]
+struct ShapeEntry {
+    entity: Entity,
+    body: BodyId,
+    descriptor: ShapeDescriptor,
+}
+
+#[derive(Debug)]
+struct JointEntry {
+    entity: Entity,
+    bodies: [BodyId; 2],
+    descriptor: Joint,
+}
+
+impl PhysicsRegistry {
+    pub fn body_mappings(&self) -> impl Iterator<Item = (Entity, BodyId)> + '_ {
+        self.entity_bodies.iter().map(|(&entity, &id)| (entity, id))
     }
 
-    pub(crate) fn insert_body(&mut self, entity: Entity, body_id: BodyId) {
-        self.entity_to_body.insert(entity, body_id);
-        self.body_to_entity.insert(body_id, entity);
+    pub fn shape_mappings(&self) -> impl Iterator<Item = (Entity, ShapeId)> + '_ {
+        self.entity_shapes.iter().map(|(&entity, &id)| (entity, id))
     }
 
-    pub(crate) fn remove_body(&mut self, entity: Entity, body_id: BodyId) {
-        self.entity_to_body.remove(&entity);
-        self.body_to_entity.remove(&body_id);
-        let shapes = self
-            .shape_to_body_entity
-            .iter()
-            .filter_map(|(shape_entity, body_entity)| {
-                (*body_entity == entity).then_some(*shape_entity)
-            })
-            .collect::<Vec<_>>();
-        for shape_entity in shapes {
-            if let Some(shape_id) = self.entity_to_shape.get(&shape_entity).copied() {
-                self.remove_shape(shape_entity, shape_id);
-            }
+    pub fn joint_mappings(&self) -> impl Iterator<Item = (Entity, JointId)> + '_ {
+        self.entity_joints.iter().map(|(&entity, &id)| (entity, id))
+    }
+
+    pub fn body_id(&self, entity: Entity) -> Option<BodyId> {
+        self.entity_bodies.get(&entity).copied()
+    }
+
+    pub fn shape_id(&self, entity: Entity) -> Option<ShapeId> {
+        self.entity_shapes.get(&entity).copied()
+    }
+
+    pub fn joint_id(&self, entity: Entity) -> Option<JointId> {
+        self.entity_joints.get(&entity).copied()
+    }
+
+    pub fn owns_body(&self, entity: Entity, id: BodyId) -> bool {
+        self.body_id(entity) == Some(id)
+            && self
+                .bodies
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn owns_shape(&self, entity: Entity, id: ShapeId) -> bool {
+        self.shape_id(entity) == Some(id)
+            && self
+                .shapes
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn owns_joint(&self, entity: Entity, id: JointId) -> bool {
+        self.joint_id(entity) == Some(id)
+            && self
+                .joints
+                .get(&id)
+                .is_some_and(|entry| entry.entity == entity)
+    }
+
+    pub fn body_mut(&mut self, entity: Entity, id: BodyId) -> Option<&mut BodyEntry> {
+        self.bodies
+            .get_mut(&id)
+            .filter(|entry| entry.entity == entity)
+    }
+
+    pub fn invalidate_synced_pose(&mut self, entity: Entity, id: BodyId) {
+        if let Some(body) = self.body_mut(entity, id) {
+            body.synced_pose = None;
         }
-
-        let joints = self
-            .joint_to_body_entities
-            .iter()
-            .filter_map(|(joint_entity, (body_a, body_b))| {
-                (*body_a == entity || *body_b == entity).then_some(*joint_entity)
-            })
-            .collect::<Vec<_>>();
-        for joint_entity in joints {
-            if let Some(joint_id) = self.entity_to_joint.get(&joint_entity).copied() {
-                self.remove_joint(joint_entity, joint_id);
-            }
-        }
     }
 
-    pub(crate) fn insert_shape(
+    pub fn insert_body(&mut self, entity: Entity, id: BodyId, settings: BodySettings) {
+        self.entity_bodies.insert(entity, id);
+        self.bodies.insert(
+            id,
+            BodyEntry {
+                settings,
+                synced_pose: None,
+                entity,
+                shapes: HashSet::new(),
+                joints: HashSet::new(),
+            },
+        );
+    }
+
+    pub fn insert_shape(
         &mut self,
         entity: Entity,
-        body_entity: Entity,
+        body: BodyId,
         descriptor: ShapeDescriptor,
-        shape_id: ShapeId,
+        id: ShapeId,
     ) {
-        self.entity_to_shape.insert(entity, shape_id);
-        self.shape_to_entity.insert(shape_id, entity);
-        self.shape_to_body_entity.insert(entity, body_entity);
-        self.shape_descriptors.insert(entity, descriptor);
+        self.entity_shapes.insert(entity, id);
+        self.bodies
+            .get_mut(&body)
+            .expect("registered body")
+            .shapes
+            .insert(id);
+        self.shapes.insert(
+            id,
+            ShapeEntry {
+                entity,
+                body,
+                descriptor,
+            },
+        );
     }
 
-    pub(crate) fn remove_shape(&mut self, entity: Entity, shape_id: ShapeId) {
-        self.entity_to_shape.remove(&entity);
-        self.shape_to_entity.remove(&shape_id);
-        self.shape_to_body_entity.remove(&entity);
-        self.shape_descriptors.remove(&entity);
-    }
-
-    pub(crate) fn shape_body_entity(&self, shape_entity: Entity) -> Option<Entity> {
-        self.shape_to_body_entity.get(&shape_entity).copied()
-    }
-
-    pub(crate) fn shape_descriptor(&self, shape_entity: Entity) -> Option<ShapeDescriptor> {
-        self.shape_descriptors.get(&shape_entity).copied()
-    }
-
-    pub(crate) fn insert_joint(
+    pub fn insert_joint(
         &mut self,
         entity: Entity,
-        body_a: Entity,
-        body_b: Entity,
-        joint: Joint,
-        joint_id: JointId,
+        bodies: [BodyId; 2],
+        descriptor: Joint,
+        id: JointId,
     ) {
-        self.entity_to_joint.insert(entity, joint_id);
-        self.joint_to_entity.insert(joint_id, entity);
-        self.joint_to_body_entities.insert(entity, (body_a, body_b));
-        self.joint_descriptors.insert(entity, joint);
+        self.entity_joints.insert(entity, id);
+        for body in bodies {
+            self.bodies
+                .get_mut(&body)
+                .expect("registered endpoint")
+                .joints
+                .insert(id);
+        }
+        self.joints.insert(
+            id,
+            JointEntry {
+                entity,
+                bodies,
+                descriptor,
+            },
+        );
     }
 
-    pub(crate) fn remove_joint(&mut self, entity: Entity, joint_id: JointId) {
-        self.entity_to_joint.remove(&entity);
-        self.joint_to_entity.remove(&joint_id);
-        self.joint_to_body_entities.remove(&entity);
-        self.joint_descriptors.remove(&entity);
+    pub fn matches_shape(&self, id: ShapeId, body: BodyId, descriptor: ShapeDescriptor) -> bool {
+        self.shapes
+            .get(&id)
+            .is_some_and(|entry| entry.body == body && entry.descriptor == descriptor)
     }
 
-    pub(crate) fn joint_body_entities(&self, joint_entity: Entity) -> Option<(Entity, Entity)> {
-        self.joint_to_body_entities.get(&joint_entity).copied()
+    pub fn matches_joint(&self, id: JointId, bodies: [BodyId; 2], descriptor: Joint) -> bool {
+        self.joints
+            .get(&id)
+            .is_some_and(|entry| entry.bodies == bodies && entry.descriptor == descriptor)
     }
 
-    pub(crate) fn joint_descriptor(&self, joint_entity: Entity) -> Option<Joint> {
-        self.joint_descriptors.get(&joint_entity).copied()
+    pub fn remove_shape(&mut self, id: ShapeId) -> Option<Entity> {
+        let shape = self.shapes.remove(&id)?;
+        self.entity_shapes.remove(&shape.entity);
+        if let Some(body) = self.bodies.get_mut(&shape.body) {
+            body.shapes.remove(&id);
+        }
+        Some(shape.entity)
+    }
+
+    pub fn remove_joint(&mut self, id: JointId) -> Option<Entity> {
+        let joint = self.joints.remove(&id)?;
+        self.entity_joints.remove(&joint.entity);
+        for body in joint.bodies {
+            if let Some(endpoint) = self.bodies.get_mut(&body) {
+                endpoint.joints.remove(&id);
+            }
+        }
+        Some(joint.entity)
+    }
+
+    pub fn remove_body(&mut self, id: BodyId, commands: &mut Commands<'_, '_>) {
+        let Some(body) = self.bodies.remove(&id) else {
+            return;
+        };
+        self.entity_bodies.remove(&body.entity);
+        self.pending_body_types.remove(&body.entity);
+        for shape in body.shapes {
+            if let Some(entity) = self.remove_shape(shape) {
+                commands.entity(entity).try_remove::<BoxdddShape>();
+            }
+        }
+        for joint in body.joints {
+            if let Some(entity) = self.remove_joint(joint) {
+                commands.entity(entity).try_remove::<BoxdddJoint>();
+            }
+        }
     }
 }
 

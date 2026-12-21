@@ -1,4 +1,3 @@
-#![allow(rustdoc::broken_intra_doc_links)]
 //! Safe, ergonomic Rust bindings for Box3D.
 //!
 //! The crate wraps the primary Box3D simulation APIs with Rust-owned value types, builders,
@@ -16,7 +15,7 @@
 //!     foundation
 //!         .world_def_builder()
 //!         .gravity(Vec3::new(0.0, -10.0, 0.0))
-//!         .build()?,
+//!         .build(),
 //! )?;
 //! let ground = world.create_body(foundation.body_def())?;
 //! world.create_hull_shape(
@@ -29,22 +28,28 @@
 //!         .body_def_builder()
 //!         .body_type(BodyType::Dynamic)
 //!         .position([0.0, 4.0, 0.0])
-//!         .build()?,
+//!         .build(),
 //! )?;
 //! world.create_hull_shape(
 //!     body,
-//!     &foundation.shape_def_builder().density(1.0).build()?,
+//!     &foundation.shape_def_builder().density(1.0).build(),
 //!     &BoxHull::cube(0.5)?,
 //! )?;
-//! world.step(1.0 / 60.0, 4)?;
-//! assert!(world.body_position(body)?.y < 4.0);
+//! world.step(1.0 / 60.0, 4)?.into_result()?;
+//! assert!(world.body(body)?.position()?.y < 4.0);
 //! # Ok::<(), boxddd::Error>(())
 //! ```
 //!
 //! Task-focused runnable programs are indexed in the
 //! [core example catalog](https://github.com/Latias94/boxddd/blob/main/boxddd/examples/README.md).
 //!
-//! See the repository's `docs/api-coverage.md` for the tested upstream API coverage inventory.
+//! Access live resources with [`World::body`], [`World::shape`] or [`World::joint`].
+//! Their mutable counterparts also expose setters. Definition builders are
+//! infallible. The world validates the final values at creation.
+//!
+//! [`World::step`] uses one worker by default. Set [`WorldDef::worker_count`]
+//! above one for the built-in pool, or dispatch scoped batches with
+//! [`World::step_with_tasks`]. Both return a [`StepOutcome`] after advancement.
 
 #[doc = "Body definitions, body types, and body builder types."]
 pub mod body;
@@ -59,10 +64,9 @@ mod core {
     pub(crate) mod foundation;
     pub(crate) mod material_mix_registry;
     pub(crate) mod provenance;
-    pub(crate) mod task_system;
+
     pub(crate) mod units;
     pub(crate) mod validation;
-    pub(crate) mod wasm;
 }
 #[doc = "Collected debug draw commands and debug draw option types."]
 pub mod debug_draw;
@@ -98,23 +102,24 @@ pub use collision::{
     PlaneSolverResult, RayCastInput, ShapeCastInput, ShapeCastPairInput, ShapeProxy, Sweep,
     TimeOfImpactInput, TimeOfImpactOutput, TimeOfImpactState, clip_vector,
     collide_capsule_and_sphere, collide_capsules, collide_hull_and_capsule,
-    collide_hull_and_sphere, collide_hulls, collide_spheres, collide_triangle_and_capsule,
-    collide_triangle_and_hull, collide_triangle_and_sphere, compute_capsule_aabb,
-    compute_capsule_mass, compute_compound_aabb, compute_height_field_aabb, compute_hull_aabb,
-    compute_hull_mass, compute_mesh_aabb, compute_sphere_aabb, compute_sphere_mass,
-    get_sweep_transform, overlap_capsule, overlap_compound, overlap_height_field, overlap_hull,
-    overlap_mesh, overlap_sphere, ray_cast_capsule, ray_cast_compound, ray_cast_height_field,
-    ray_cast_hollow_sphere, ray_cast_hull, ray_cast_mesh, ray_cast_sphere, shape_cast_capsule,
-    shape_cast_compound, shape_cast_height_field, shape_cast_hull, shape_cast_mesh,
-    shape_cast_pair, shape_cast_sphere, shape_distance, solve_planes, sweep_transform,
-    time_of_impact,
+    collide_hull_and_sphere, collide_hulls, collide_mesh_and_hull, collide_mesh_and_sphere,
+    collide_spheres, collide_triangle_and_capsule, collide_triangle_and_hull,
+    collide_triangle_and_sphere, compute_capsule_aabb, compute_capsule_mass, compute_compound_aabb,
+    compute_height_field_aabb, compute_hull_aabb, compute_hull_mass, compute_mesh_aabb,
+    compute_sphere_aabb, compute_sphere_mass, get_sweep_transform, overlap_capsule,
+    overlap_compound, overlap_height_field, overlap_hull, overlap_mesh, overlap_sphere,
+    ray_cast_capsule, ray_cast_compound, ray_cast_height_field, ray_cast_hollow_sphere,
+    ray_cast_hull, ray_cast_mesh, ray_cast_sphere, shape_cast_capsule, shape_cast_compound,
+    shape_cast_height_field, shape_cast_hull, shape_cast_mesh, shape_cast_pair, shape_cast_sphere,
+    shape_distance, solve_planes, sweep_transform, time_of_impact,
 };
-pub use core::foundation::{Foundation, FoundationActivity, FoundationConfig, StallThreshold};
-pub use core::task_system::{TaskSystem, TaskSystemStats};
+pub use core::foundation::{Foundation, FoundationActivity, FoundationConfig};
+
 pub use debug_draw::{
-    DebugCompoundChild, DebugDraw, DebugDrawCommand, DebugDrawDiagnostic, DebugDrawFrame,
-    DebugDrawOptions, DebugHullFace, DebugMesh, DebugMeshTriangle, DebugShapeAsset,
-    DebugShapeEvent, DebugShapeGeometry, DebugShapeHandle, HexColor,
+    DebugAssetSnapshot, DebugAssetStore, DebugCompoundChild, DebugDraw, DebugDrawCommand,
+    DebugDrawDiagnostic, DebugDrawFrame, DebugDrawOptions, DebugGeometry, DebugHullFace, DebugMesh,
+    DebugMeshTriangle, DebugShapeAsset, DebugShapeEvent, DebugShapeGeometry, DebugShapeHandle,
+    HexColor,
 };
 pub use dynamic_tree::{
     DynamicTree, DynamicTreeBoxCastHit, DynamicTreeCastControl, DynamicTreeClosestHit,
@@ -129,8 +134,10 @@ pub use events::{
     SensorBeginTouchEvent, SensorEndIter, SensorEndTouch, SensorEndTouchEvent, SensorEvents,
 };
 pub use joints::{
-    DistanceJointDef, FilterJointDef, JointTuning, JointType, MotorJointDef, ParallelJointDef,
-    PrismaticJointDef, RevoluteJointDef, SphericalJointDef, WeldJointDef, WheelJointDef,
+    Axis, DistanceJointDef, FilterJointDef, JointCommon, JointDef, JointTuning, JointType,
+    MotionLockJointDef, MotorJointDef, MoverJointDef, ParallelJointDef, PogoJointDef,
+    PrismaticJointDef, RevoluteJointDef, SphericalJointDef, TireJointDef, WeldJointDef,
+    WheelJointDef,
 };
 pub use query::{
     BodyCastHit, BodyClosestPoint, MoverPlane, QueryFilter, QueryHit, RayHit, ShapeRayHit,
@@ -141,7 +148,7 @@ pub use recording::{
     ReplayWorldId,
 };
 pub use shapes::{
-    BoxHull, Capsule, Compound, CompoundBuilder, CompoundBytes, CompoundCapsule, CompoundChild,
+    BoxHull, Capsule, Compound, CompoundBuilder, CompoundCapsule, CompoundChild,
     CompoundChildShape, CompoundHull, CompoundMesh, CompoundQueryHit, CompoundSphere,
     HEIGHT_FIELD_HOLE, HeightField, HeightFieldBuilder, Hull, MAX_COMPOUND_MESH_MATERIALS,
     MeshData, MeshDataBuilder, MeshDataOptions, MeshTriangleHit, ScaledBox, ShapeDef,
@@ -149,61 +156,15 @@ pub use shapes::{
 };
 pub use types::{
     Aabb, BodyId, Capacity, ContactData, ContactId, CosSin, Counters, Filter, JointId, Manifold,
-    ManifoldPoint, MassData, Matrix3, MotionLocks, Plane, Pos, Profile, Quat,
-    SegmentDistanceResult, ShapeId, Transform, Vec2, Vec3, Version, WorldTransform,
-    closest_point_on_segment, compute_cos_sin, deterministic_atan2, is_valid_float, line_distance,
-    segment_distance, steiner_inertia,
+    ManifoldPoint, MassData, Matrix3, Plane, Pos, Profile, Quat, SegmentDistanceResult, ShapeId,
+    Transform, Vec2, Vec3, Version, WorldTransform, closest_point_on_segment, compute_cos_sin,
+    is_valid_float, line_distance, segment_distance, steiner_inertia,
 };
 pub use world::{
-    ExplosionDef, ExplosionDefBuilder, StepOutcome, World, WorldDef, WorldDefBuilder,
-    allocated_byte_count, is_double_precision, version,
+    BodyMut, BodyRef, BodyToiHit, ExplosionDef, ExplosionDefBuilder, JointMut, JointRef, ShapeMut,
+    ShapeRef, StepOutcome, Task, TaskBatch, TaskType, World, WorldDef, WorldDefBuilder,
+    allocated_byte_count, is_avx2_available, is_double_precision, version,
 };
 
-#[doc(hidden)]
-pub mod __private {
-    pub struct CallbackGuard {
-        _guard: crate::core::callback_state::CallbackGuard,
-    }
-
-    pub fn enter_callback_guard_for_test() -> CallbackGuard {
-        CallbackGuard {
-            _guard: crate::core::callback_state::CallbackGuard::enter(),
-        }
-    }
-
-    pub fn task_system_panic_on_enqueue_for_test() -> crate::TaskSystem {
-        crate::TaskSystem::__panic_on_enqueue_for_test()
-    }
-
-    pub fn task_system_panic_on_task_for_test() -> crate::TaskSystem {
-        crate::TaskSystem::__panic_on_task_for_test()
-    }
-
-    pub fn task_system_panic_on_finish_for_test() -> crate::TaskSystem {
-        crate::TaskSystem::__panic_on_finish_for_test()
-    }
-
-    pub fn task_system_check_callback_guard_for_test() -> crate::TaskSystem {
-        crate::TaskSystem::__check_callback_guard_for_test()
-    }
-
-    pub fn task_system_guard_rejections_for_test(task_system: &crate::TaskSystem) -> usize {
-        task_system.__guard_rejections_for_test()
-    }
-
-    pub fn force_next_replay_restore_mismatch_for_test() {
-        crate::core::units::force_next_restore_mismatch_for_test();
-    }
-
-    pub fn defer_replay_drop_for_test(player: crate::RecPlayer) -> crate::FoundationActivity {
-        let owner_frame = crate::core::callback_state::OwnerCallFrame::enter();
-        let callback_guard = crate::core::callback_state::CallbackGuard::enter();
-        drop(player);
-        drop(callback_guard);
-        let activity = crate::Foundation::get()
-            .expect("test replay player requires an initialized Foundation")
-            .activity();
-        drop(owner_frame);
-        activity
-    }
-}
+pub use boxddd_sys::COMPILED_DOUBLE_PRECISION;
+const _: () = assert!(cfg!(feature = "double-precision") == boxddd_sys::COMPILED_DOUBLE_PRECISION);

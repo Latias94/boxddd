@@ -9,13 +9,13 @@ fn main() -> boxddd::Result<()> {
         foundation
             .world_def_builder()
             .gravity(Vec3::new(0.0, -10.0, 0.0))
-            .build()?,
+            .build(),
     )?;
 
     spawn_scene(foundation, &mut world)?;
 
     for frame in 1..=120 {
-        world.step(TIME_STEP, SUB_STEPS)?;
+        world.step(TIME_STEP, SUB_STEPS)?.into_result()?;
 
         if frame % 30 == 0 {
             print_snapshot(&world, frame)?;
@@ -36,7 +36,7 @@ fn spawn_scene(foundation: &Foundation, world: &mut World) -> boxddd::Result<()>
         foundation
             .body_def_builder()
             .position([0.0, -0.5, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         ground,
@@ -48,7 +48,7 @@ fn spawn_scene(foundation: &Foundation, world: &mut World) -> boxddd::Result<()>
         .shape_def_builder()
         .density(1.0)
         .friction(0.55)
-        .build()?;
+        .build();
     let cube = BoxHull::cube(0.35)?;
     for layer in 0..6 {
         for column in 0..6 {
@@ -60,7 +60,7 @@ fn spawn_scene(foundation: &Foundation, world: &mut World) -> boxddd::Result<()>
                     .body_def_builder()
                     .body_type(BodyType::Dynamic)
                     .position([x, y, z])
-                    .build()?,
+                    .build(),
             )?;
             world.create_hull_shape(body, &shape_def, &cube)?;
         }

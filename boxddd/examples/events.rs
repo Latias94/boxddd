@@ -15,7 +15,7 @@ fn sensor_events(foundation: &'static Foundation) -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Static)
             .position([1.5, 0.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     let sensor_shape = world.create_hull_shape(
         sensor_body,
@@ -23,7 +23,7 @@ fn sensor_events(foundation: &'static Foundation) -> boxddd::Result<()> {
             .shape_def_builder()
             .sensor(true)
             .enable_sensor_events(true)
-            .build()?,
+            .build(),
         &BoxHull::new(0.5, 4.0, 4.0)?,
     )?;
 
@@ -35,7 +35,7 @@ fn sensor_events(foundation: &'static Foundation) -> boxddd::Result<()> {
             .linear_velocity([-20.0, 0.0, 0.0])
             .gravity_scale(0.0)
             .bullet(true)
-            .build()?,
+            .build(),
     )?;
     let visitor_shape = world.create_sphere_shape(
         visitor_body,
@@ -43,7 +43,7 @@ fn sensor_events(foundation: &'static Foundation) -> boxddd::Result<()> {
             .shape_def_builder()
             .density(1.0)
             .enable_sensor_events(true)
-            .build()?,
+            .build(),
         &Sphere::new(Vec3::ZERO, 0.2),
     )?;
 
@@ -52,7 +52,7 @@ fn sensor_events(foundation: &'static Foundation) -> boxddd::Result<()> {
     let mut reusable = SensorEvents::default();
 
     for _ in 0..120 {
-        world.step(1.0 / 60.0, 4)?;
+        world.step(1.0 / 60.0, 4)?.into_result()?;
         world.sensor_events_into(&mut reusable)?;
 
         begin_seen |= reusable.begin.iter().any(|event| {
@@ -84,7 +84,7 @@ fn contact_and_body_events(foundation: &'static Foundation) -> boxddd::Result<()
         foundation
             .world_def_builder()
             .gravity(Vec3::new(0.0, -10.0, 0.0))
-            .build()?,
+            .build(),
     )?;
     world.set_hit_event_threshold(1.0)?;
 
@@ -92,14 +92,11 @@ fn contact_and_body_events(foundation: &'static Foundation) -> boxddd::Result<()
         foundation
             .body_def_builder()
             .position([0.0, -0.5, 0.0])
-            .build()?,
+            .build(),
     )?;
     let ground_shape = world.create_hull_shape(
         ground,
-        &foundation
-            .shape_def_builder()
-            .user_material_id(11)
-            .build()?,
+        &foundation.shape_def_builder().user_material_id(11).build(),
         &BoxHull::new(8.0, 0.5, 8.0)?,
     )?;
 
@@ -108,7 +105,7 @@ fn contact_and_body_events(foundation: &'static Foundation) -> boxddd::Result<()
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 4.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     let falling_shape = world.create_sphere_shape(
         falling_body,
@@ -119,7 +116,7 @@ fn contact_and_body_events(foundation: &'static Foundation) -> boxddd::Result<()
             .user_material_id(7)
             .enable_contact_events(true)
             .enable_hit_events(true)
-            .build()?,
+            .build(),
         &Sphere::new(Vec3::ZERO, 0.5),
     )?;
 
@@ -130,7 +127,7 @@ fn contact_and_body_events(foundation: &'static Foundation) -> boxddd::Result<()
     let mut moved_seen = false;
 
     for _ in 0..180 {
-        world.step(1.0 / 60.0, 4)?;
+        world.step(1.0 / 60.0, 4)?.into_result()?;
         world.contact_events_into(&mut contact_events)?;
         world.body_events_into(&mut body_moves)?;
 

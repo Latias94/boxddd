@@ -1,0 +1,11 @@
+# Nextest runs each test in its own process. Foundation and recording state
+# stays local to that process, so these tests need no cross-process lock.
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.ci]
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+retries = 0
+status-level = "fail"
+final-status-level = "slow"

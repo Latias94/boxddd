@@ -1,6 +1,6 @@
-use boxddd::{Aabb, BodyType, BoxHull, QueryFilter, Vec3};
 #[cfg(target_arch = "wasm32")]
-use boxddd::{Error, TaskSystem};
+use boxddd::Error;
+use boxddd::{Aabb, BodyType, BoxHull, QueryFilter, Vec3};
 
 fn main() -> boxddd::Result<()> {
     assert_wasm_thread_guardrails()?;
@@ -11,14 +11,14 @@ fn main() -> boxddd::Result<()> {
             .world_def_builder()
             .gravity(Vec3::new(0.0, -10.0, 0.0))
             .worker_count(1)
-            .build()?,
+            .build(),
     )?;
 
     let ground = world.create_body(
         foundation
             .body_def_builder()
             .position([0.0, -1.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         ground,
@@ -31,7 +31,7 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 4.0, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         body,
@@ -39,13 +39,13 @@ fn main() -> boxddd::Result<()> {
             .shape_def_builder()
             .density(1.0)
             .friction(0.3)
-            .build()?,
+            .build(),
         &BoxHull::cube(0.5)?,
     )?;
 
     let start_y = world.body_position(body)?.y;
     for _ in 0..60 {
-        world.step(1.0 / 60.0, 4)?;
+        world.step(1.0 / 60.0, 4)?.into_result()?;
     }
     let end_y = world.body_position(body)?.y;
 
@@ -82,26 +82,24 @@ fn main() -> boxddd::Result<()> {
 
 #[cfg(target_arch = "wasm32")]
 fn assert_wasm_thread_guardrails() -> boxddd::Result<()> {
-    assert_eq!(
-        TaskSystem::blocking_threads().unwrap_err(),
-        Error::UnsupportedOnWasm
-    );
     let foundation = boxddd::Foundation::initialize_default()?;
     assert_eq!(
         foundation
-            .create_world(foundation.world_def_builder().worker_count(2).build()?)
+            .create_world(foundation.world_def_builder().worker_count(2).build())
             .unwrap_err(),
         Error::UnsupportedOnWasm
     );
 
     let mut world =
-        foundation.create_world(foundation.world_def_builder().worker_count(1).build()?)?;
+        foundation.create_world(foundation.world_def_builder().worker_count(1).build())?;
     assert_eq!(
         world.set_worker_count(2).unwrap_err(),
         Error::UnsupportedOnWasm
     );
     assert_eq!(
-        foundation.validate_replay(&[0], 2).unwrap_err(),
+        foundation
+            .validate_replay(&boxddd::Recording::new()?, 2)
+            .unwrap_err(),
         Error::UnsupportedOnWasm
     );
     Ok(())

@@ -1,5 +1,3 @@
-#![cfg_attr(all(target_arch = "wasm32", boxddd_wasm_provider), allow(dead_code))]
-
 use crate::collision::{BoxCastInput, RayCastInput};
 use crate::core::{
     callback_state,
@@ -12,13 +10,14 @@ use crate::query::TreeStats;
 use crate::types::Aabb;
 #[cfg(test)]
 use crate::types::Vec3;
+use crate::world::creation_transaction::{CreationGuard, CreationPhase};
+#[cfg(test)]
 use crate::world::creation_transaction::{
     CreationStage, force_compensation_mismatch, inject_creation_failure,
 };
 use boxddd_sys::ffi;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -166,6 +165,7 @@ pub enum DynamicTreeCastControl {
     /// Continue traversal without changing the current maximum fraction.
     Continue,
     /// Clip future traversal to the supplied fraction.
+    /// `Clip(0.0)` stops traversal immediately, just like [`Self::Terminate`].
     ///
     /// The fraction must be finite and within the current cast interval. An
     /// invalid clip fraction makes the visit method return
@@ -180,6 +180,8 @@ pub enum DynamicTreeCastControl {
 impl DynamicTreeCastControl {
     fn into_raw(self, max_fraction: f32) -> Result<f32> {
         match self {
+            // Native zero terminates even when the cast started at zero length.
+            Self::Continue if max_fraction == 0.0 => Ok(-1.0),
             Self::Continue => Ok(max_fraction),
             Self::Clip(fraction) => {
                 validation::finite("dynamic_tree.cast.clip_fraction", fraction)?;
@@ -217,10 +219,57 @@ struct DynamicTreeInner {
     raw: ffi::b3DynamicTree,
     owner: OwnerToken,
     proxies: HashMap<i32, ProxyEntry>,
-    has_enlarged_nodes: bool,
     poisoned: Cell<bool>,
     _foundation_lease: OrdinaryLease,
     _not_send_sync: PhantomData<Rc<()>>,
+}
+
+fn check_tree_storage(nodes: usize, proxies: usize) -> Result<()> {
+    const CONTEXT: &str = "dynamic_tree.proxy_capacity";
+    // The spare rebuild array uses the same capacity as nodes. Rebuild scratch
+    // holds at most 1.5 entries per proxy, below the two nodes per proxy here.
+    crate::shapes::allocation(CONTEXT, nodes, validation::native_abi().tree_node_size)?;
+    crate::shapes::allocation(CONTEXT, nodes, size_of::<i32>())?;
+    crate::shapes::allocation(CONTEXT, proxies, size_of::<ffi::b3TreeProxy>())?;
+    Ok(())
+}
+
+fn check_insert_capacity(tree: &ffi::b3DynamicTree) -> Result<()> {
+    // b3AllocatePair and b3AllocateProxy grow independently. A recycled pair
+    // never advances nodeEnd, and only the node pool rounds up to even.
+    let mut nodes = tree.nodeCapacity as usize;
+    let mut proxies = tree.proxyCapacity as usize;
+    if tree.pairFreeList < 0 && tree.nodeEnd as usize + 2 > nodes {
+        nodes = (nodes + nodes / 2).next_multiple_of(2);
+    }
+    if tree.proxyFreeList < 0 {
+        proxies += (proxies / 2).max(1);
+    }
+    if nodes != tree.nodeCapacity as usize || proxies != tree.proxyCapacity as usize {
+        check_tree_storage(nodes, proxies)?;
+    }
+    Ok(())
+}
+
+// A depth-first walk can have one pending sibling per level plus the
+// current node. Leave room for the native two-child pushes and edits.
+fn check_traversal(tree: &ffi::b3DynamicTree) -> Result<i32> {
+    let height = unsafe { ffi::b3DynamicTree_GetHeight(tree) };
+    let remaining = validation::native_abi().tree_stack_size as i32 - height;
+    if remaining <= 2 {
+        return Err(Error::NativeFailure);
+    }
+    Ok(remaining)
+}
+
+fn prepare_tree_edit(tree: &mut ffi::b3DynamicTree) -> Result<()> {
+    if check_traversal(tree)? <= 4 {
+        unsafe { ffi::b3DynamicTree_Rebuild(tree, true) };
+        if check_traversal(tree)? <= 4 {
+            return Err(Error::NativeFailure);
+        }
+    }
+    Ok(())
 }
 
 impl DynamicTree {
@@ -232,18 +281,11 @@ impl DynamicTree {
     /// Creates an empty dynamic tree with an initial proxy capacity hint.
     pub fn with_capacity(proxy_capacity: usize) -> Result<Self> {
         callback_state::check_not_in_callback()?;
-        if proxy_capacity > i32::MAX as usize / 2 {
-            return Err(validation::invalid(
-                "dynamic_tree.proxy_capacity",
-                InvalidValueReason::OutOfRange,
-            ));
-        }
-        let proxy_capacity = i32::try_from(proxy_capacity).map_err(|_| {
-            validation::invalid(
-                "dynamic_tree.proxy_capacity",
-                InvalidValueReason::OutOfRange,
-            )
-        })?;
+        const CONTEXT: &str = "dynamic_tree.proxy_capacity";
+        let proxy_capacity = validation::count_i32(CONTEXT, proxy_capacity)?;
+        validation::tree_capacity(CONTEXT, proxy_capacity)?;
+        let capacity = proxy_capacity.max(16) as usize;
+        check_tree_storage(2 * capacity, capacity)?;
         let foundation_lease = Foundation::get()?.acquire_ordinary()?;
         let owner = allocate_owner_token()?;
         let raw = unsafe { ffi::b3DynamicTree_Create(proxy_capacity) };
@@ -255,7 +297,6 @@ impl DynamicTree {
                 raw,
                 owner,
                 proxies: HashMap::new(),
-                has_enlarged_nodes: false,
                 poisoned: Cell::new(false),
                 _foundation_lease: foundation_lease,
                 _not_send_sync: PhantomData,
@@ -277,7 +318,7 @@ impl DynamicTree {
     ) -> Result<DynamicTreeProxyId> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         self.inner_mut()
             .proxies
             .try_reserve(1)
@@ -305,6 +346,8 @@ impl DynamicTree {
             return Err(Error::OwnerPoisoned);
         }
 
+        check_insert_capacity(raw)?;
+        prepare_tree_edit(raw)?;
         let proxy_id = unsafe {
             ffi::b3DynamicTree_CreateProxy(raw, aabb.into_raw(), category_bits, user_data)
         };
@@ -332,16 +375,43 @@ impl DynamicTree {
             return Err(Error::OwnerPoisoned);
         }
 
-        let candidate = ClaimedProxyCreation::new(raw, proxy_id, baseline_proxy_count, poisoned);
+        let mut candidate = CreationGuard::new(
+            (raw, proxy_id, baseline_proxy_count, poisoned),
+            |(tree, id, count, poison), phase| {
+                unsafe { ffi::b3DynamicTree_DestroyProxy(*tree, *id) };
+                #[cfg(test)]
+                if force_compensation_mismatch() {
+                    poison.set(true);
+                }
+                if phase == CreationPhase::Publishing
+                    || !proxy_compensation_is_verified(tree, *id, *count)
+                {
+                    poison.set(true);
+                }
+            },
+        );
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterClaim)?;
-        let candidate = candidate.bind(entry);
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterBind)?;
-        if !candidate.verify_postflight(aabb, category_bits, user_data) {
+        let tree = &*candidate.value.0;
+        let node = trusted_proxy_node(tree, proxy_id).ok_or(Error::NativeFailure)?;
+        let proxy = unsafe { &*tree.proxies.add(proxy_id as usize) };
+        if proxy.categoryBits != category_bits
+            || proxy.userData != user_data
+            || Aabb::from_raw(node.aabb) != aabb
+        {
             return Err(Error::NativeFailure);
         }
+        #[cfg(test)]
         inject_creation_failure(CreationStage::AfterPostflight)?;
+        #[cfg(test)]
         inject_creation_failure(CreationStage::BeforePublish)?;
-        candidate.commit(proxies, *owner)
+        candidate.commit(|_| {
+            let resource = entry.resource;
+            proxies.insert(proxy_id, entry);
+            DynamicTreeProxyId::new(proxy_id, *owner, resource)
+        })
     }
 
     /// Removes a proxy from the tree.
@@ -353,9 +423,7 @@ impl DynamicTree {
         let inner = self.inner_mut();
         unsafe { ffi::b3DynamicTree_DestroyProxy(&mut inner.raw, proxy_index) };
         inner.proxies.remove(&proxy_index);
-        if inner.proxies.is_empty() {
-            inner.has_enlarged_nodes = false;
-        }
+
         Ok(())
     }
 
@@ -364,9 +432,10 @@ impl DynamicTree {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let proxy_index = self.proxy_index(proxy_id)?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
+        prepare_tree_edit(&mut inner.raw)?;
         unsafe { ffi::b3DynamicTree_MoveProxy(&mut inner.raw, proxy_index, aabb.into_raw()) };
         inner
             .proxies
@@ -379,13 +448,12 @@ impl DynamicTree {
 
     /// Enlarges an existing proxy AABB without rebuilding the tree.
     ///
-    /// The new AABB must strictly contain the current one; call [`Self::rebuild`] before
-    /// [`Self::validate_no_enlarged`] if enlarged nodes should be eliminated.
+    /// The new AABB must strictly contain the current one.
     pub fn enlarge_proxy(&mut self, proxy_id: DynamicTreeProxyId, aabb: Aabb) -> Result<()> {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let proxy_index = self.proxy_index(proxy_id)?;
-        let aabb = aabb.validate()?;
+        let aabb = aabb.validate_proxy()?;
         let current = self
             .inner()
             .proxies
@@ -408,7 +476,6 @@ impl DynamicTree {
             .expect("proxy index validated")
             .proxy
             .aabb = aabb;
-        inner.has_enlarged_nodes = true;
         Ok(())
     }
 
@@ -520,8 +587,8 @@ impl DynamicTree {
         self.check_owner_healthy()?;
         let _call = self.enter_call()?;
         let inner = self.inner_mut();
+        check_traversal(&inner.raw)?;
         let count = unsafe { ffi::b3DynamicTree_Rebuild(&mut inner.raw, full_build) };
-        inner.has_enlarged_nodes = false;
         usize::try_from(count).map_err(|_| Error::NativeFailure)
     }
 
@@ -531,24 +598,6 @@ impl DynamicTree {
         self.check_owner_healthy()?;
         let _call = self.enter_call()?;
         unsafe { ffi::b3DynamicTree_Validate(&self.inner().raw) };
-        Ok(())
-    }
-
-    /// Runs Box3D validation that asserts no enlarged nodes remain.
-    ///
-    /// This returns [`Error::InvalidValue`] if [`Self::enlarge_proxy`] has been called and the
-    /// tree has not subsequently been rebuilt.
-    pub fn validate_no_enlarged(&self) -> Result<()> {
-        callback_state::check_not_in_callback()?;
-        self.check_owner_healthy()?;
-        if self.inner().has_enlarged_nodes {
-            return Err(validation::invalid(
-                "dynamic_tree.enlarged_nodes",
-                InvalidValueReason::InvalidCombination,
-            ));
-        }
-        let _call = self.enter_call()?;
-        unsafe { ffi::b3DynamicTree_ValidateNoEnlarged(&self.inner().raw) };
         Ok(())
     }
 
@@ -612,111 +661,6 @@ impl DynamicTree {
     }
 }
 
-struct ClaimedProxyCreation<'a> {
-    transaction: ProxyCreationTransaction<'a>,
-}
-
-impl<'a> ClaimedProxyCreation<'a> {
-    fn new(
-        tree: *mut ffi::b3DynamicTree,
-        proxy_id: i32,
-        baseline_proxy_count: i32,
-        poisoned: &'a Cell<bool>,
-    ) -> Self {
-        Self {
-            transaction: ProxyCreationTransaction {
-                tree,
-                proxy_id,
-                baseline_proxy_count,
-                poisoned,
-                armed: true,
-                publishing: false,
-            },
-        }
-    }
-
-    fn bind(self, entry: ProxyEntry) -> BoundProxyCreation<'a> {
-        BoundProxyCreation {
-            transaction: self.transaction,
-            entry,
-        }
-    }
-}
-
-struct BoundProxyCreation<'a> {
-    transaction: ProxyCreationTransaction<'a>,
-    entry: ProxyEntry,
-}
-
-impl BoundProxyCreation<'_> {
-    fn verify_postflight(&self, aabb: Aabb, category_bits: u64, user_data: u64) -> bool {
-        let tree = unsafe { &*self.transaction.tree };
-        let expected_proxy_count = self.transaction.baseline_proxy_count.checked_add(1);
-        if expected_proxy_count != Some(unsafe { ffi::b3DynamicTree_GetProxyCount(tree) }) {
-            return false;
-        }
-
-        let Some(node) = trusted_proxy_node(tree, self.transaction.proxy_id) else {
-            return false;
-        };
-        node.categoryBits == category_bits
-            && unsafe { node.__bindgen_anon_1.userData } == user_data
-            && Aabb::from_raw(node.aabb) == aabb
-    }
-
-    fn commit(
-        mut self,
-        proxies: &mut HashMap<i32, ProxyEntry>,
-        owner: OwnerToken,
-    ) -> Result<DynamicTreeProxyId> {
-        let proxy_id = self.transaction.proxy_id;
-        let resource = self.entry.resource;
-        self.transaction.publishing = true;
-        match proxies.entry(proxy_id) {
-            Entry::Vacant(slot) => {
-                slot.insert(self.entry);
-            }
-            Entry::Occupied(_) => {
-                self.transaction.poisoned.set(true);
-                return Err(Error::OwnerPoisoned);
-            }
-        }
-        inject_creation_failure(CreationStage::BeforeCommitDisarm)?;
-        self.transaction.armed = false;
-        self.transaction.publishing = false;
-        Ok(DynamicTreeProxyId::new(proxy_id, owner, resource))
-    }
-}
-
-struct ProxyCreationTransaction<'a> {
-    tree: *mut ffi::b3DynamicTree,
-    proxy_id: i32,
-    baseline_proxy_count: i32,
-    poisoned: &'a Cell<bool>,
-    armed: bool,
-    publishing: bool,
-}
-
-impl Drop for ProxyCreationTransaction<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if self.publishing {
-            self.poisoned.set(true);
-        }
-
-        let tree = unsafe { &mut *self.tree };
-        unsafe { ffi::b3DynamicTree_DestroyProxy(tree, self.proxy_id) };
-        let forced_mismatch = force_compensation_mismatch();
-        if !proxy_compensation_is_verified(tree, self.proxy_id, self.baseline_proxy_count)
-            || forced_mismatch
-        {
-            self.poisoned.set(true);
-        }
-    }
-}
-
 fn proxy_compensation_is_verified(
     tree: &ffi::b3DynamicTree,
     proxy_id: i32,
@@ -731,13 +675,20 @@ fn proxy_identity_is_compensable(tree: &ffi::b3DynamicTree, proxy_id: i32) -> bo
 }
 
 fn trusted_proxy_node(tree: &ffi::b3DynamicTree, proxy_id: i32) -> Option<&ffi::b3TreeNode> {
-    if proxy_id < 0 || proxy_id >= tree.nodeCapacity || tree.nodes.is_null() {
+    if proxy_id < 0
+        || proxy_id >= tree.proxyCapacity
+        || tree.proxies.is_null()
+        || tree.nodes.is_null()
+    {
         return None;
     }
-    let node = unsafe { &*tree.nodes.add(proxy_id as usize) };
-    let required_flags =
-        (ffi::b3TreeNodeFlags_b3_allocatedNode | ffi::b3TreeNodeFlags_b3_leafNode) as u16;
-    (node.flags & required_flags == required_flags && node.height == 0).then_some(node)
+    let index = unsafe { (*tree.proxies.add(proxy_id as usize)).node };
+    if index < 0 || index >= tree.nodeEnd || index >= tree.nodeCapacity {
+        return None;
+    }
+    let node = unsafe { &*tree.nodes.add(index as usize) };
+    (node.flagIndex & (1 << 31) != 0 && node.flagIndex & 0x3fff_ffff == proxy_id as u32)
+        .then_some(node)
 }
 
 impl DynamicTreeInner {
@@ -788,6 +739,29 @@ mod tests {
     }
 
     #[test]
+    fn growth_checks_even_node_pairs_and_recycled_slots_without_allocating() -> Result<()> {
+        Foundation::initialize_default()?;
+        let tree = DynamicTree::new()?;
+        let mut raw = tree.inner().raw;
+        let max_nodes = i32::MAX as usize / validation::native_abi().tree_node_size;
+        raw.nodeCapacity = (max_nodes & !1) as i32;
+        raw.nodeEnd = raw.nodeCapacity;
+        assert!(matches!(
+            check_insert_capacity(&raw),
+            Err(Error::InvalidValue {
+                reason: InvalidValueReason::OutOfRange,
+                ..
+            })
+        ));
+        raw.pairFreeList = 2;
+        check_insert_capacity(&raw)?;
+        raw.proxyCapacity = i32::MAX / size_of::<ffi::b3TreeProxy>() as i32;
+        raw.proxyFreeList = -1;
+        assert!(check_insert_capacity(&raw).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn recycled_native_proxy_slot_receives_a_new_resource_token() -> Result<()> {
         crate::Foundation::initialize_default()?;
         let mut tree = DynamicTree::new()?;
@@ -826,14 +800,50 @@ mod tests {
     }
 
     #[test]
+    fn proxy_mutations_reject_huge_spans_on_each_axis() -> Result<()> {
+        Foundation::initialize_default()?;
+        let mut tree = DynamicTree::new()?;
+        let original = aabb(0.0, 1.0);
+        let id = tree.create_proxy(original, 0)?;
+        let limit = if cfg!(feature = "double-precision") {
+            1.0e9
+        } else {
+            100_000.0
+        };
+        for upper in [[limit, 1.0, 1.0], [1.0, limit, 1.0], [1.0, 1.0, limit]] {
+            let huge = Aabb {
+                upper_bound: upper.into(),
+                ..original
+            };
+            assert!(matches!(
+                tree.create_proxy(huge, 1),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tree.move_proxy(id, huge),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert!(matches!(
+                tree.enlarge_proxy(id, huge),
+                Err(Error::InvalidValue { .. })
+            ));
+            assert_eq!(tree.proxy(id)?.aabb, original);
+            assert_eq!(tree.proxy_count()?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn excessive_capacity_is_a_caller_input_error() {
-        assert!(matches!(
-            DynamicTree::with_capacity(usize::MAX),
-            Err(Error::InvalidValue {
-                context: "dynamic_tree.proxy_capacity",
-                reason: InvalidValueReason::OutOfRange,
-            })
-        ));
+        for capacity in [1 << 30, usize::MAX] {
+            assert!(matches!(
+                DynamicTree::with_capacity(capacity),
+                Err(Error::InvalidValue {
+                    context: "dynamic_tree.proxy_capacity",
+                    reason: InvalidValueReason::OutOfRange,
+                })
+            ));
+        }
     }
 
     #[test]

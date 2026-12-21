@@ -51,20 +51,6 @@ impl CosSin {
     }
 }
 
-/// Computes Box3D's deterministic `atan2` for valid scalar inputs.
-pub fn deterministic_atan2(y: f32, x: f32) -> Result<f32> {
-    callback_state::check_not_in_callback()?;
-    validation::finite("deterministic_atan2.y", y)?;
-    validation::finite("deterministic_atan2.x", x)?;
-    let _call = Foundation::enter_transient_call()?;
-    let value = unsafe { ffi::b3Atan2(y, x) };
-    if is_valid_float(value) {
-        Ok(value)
-    } else {
-        Err(Error::NativeFailure)
-    }
-}
-
 /// Computes Box3D's deterministic cosine and sine for an angle in radians.
 pub fn compute_cos_sin(radians: f32) -> Result<CosSin> {
     callback_state::check_not_in_callback()?;
@@ -151,6 +137,18 @@ impl Vec3 {
     #[inline]
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
+    }
+
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+
+    pub(crate) fn minus(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y, self.z - other.z)
+    }
+
+    pub(crate) fn scaled(self, factor: f32) -> Self {
+        Self::new(self.x * factor, self.y * factor, self.z * factor)
     }
 
     /// Converts a raw Box3D vector into the Rust value type.
@@ -370,12 +368,12 @@ fn validate_rotation_matrix(matrix: Matrix3) -> Result<Matrix3> {
 }
 
 #[inline]
-fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+pub(crate) fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
 
 #[inline]
-fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+pub(crate) fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(
         a.y * b.z - a.z * b.y,
         a.z * b.x - a.x * b.z,
@@ -526,6 +524,14 @@ impl Transform {
             p: self.p.into_raw(),
             q: self.q.into_raw(),
         }
+    }
+
+    /// Box3D's b3InvTransformPoint using the conjugate quaternion rotation.
+    pub(crate) fn inverse_point(self, point: Vec3) -> Vec3 {
+        let delta = point.minus(self.p);
+        let axis = self.q.v;
+        let inner = vec3_cross(axis, delta).minus(delta.scaled(self.q.s));
+        delta.plus(vec3_cross(axis, inner).scaled(2.0))
     }
 
     /// Returns whether this transform is valid according to Box3D.
@@ -806,6 +812,20 @@ impl Aabb {
         Ok(self)
     }
 
+    pub(crate) fn validate_proxy(self) -> Result<Self> {
+        self.validate()?;
+        let limit = aabb_huge_limit()?;
+        let lo = self.lower_bound;
+        let hi = self.upper_bound;
+        if hi.x - lo.x >= limit || hi.y - lo.y >= limit || hi.z - lo.z >= limit {
+            return Err(validation::invalid(
+                "dynamic_tree.aabb.span",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+        Ok(self)
+    }
+
     /// Returns whether this AABB is valid and finite-bounded.
     #[inline]
     pub fn is_bounded(self) -> Result<bool> {
@@ -828,12 +848,8 @@ impl Aabb {
 }
 
 fn aabb_huge_limit() -> Result<f32> {
-    #[cfg(feature = "double-precision")]
-    const HUGE_MULTIPLIER: f32 = 1.0e9;
-    #[cfg(not(feature = "double-precision"))]
-    const HUGE_MULTIPLIER: f32 = 1.0e5;
-
-    Ok(HUGE_MULTIPLIER * Foundation::get()?.config().length_units_per_meter)
+    // B3_HUGE depends on the engine precision and configured length units.
+    Ok(validation::native_abi().huge(validation::length_units_per_meter()?))
 }
 
 /// Applies the Steiner theorem to compute inertia for a point mass at `origin`.
@@ -972,73 +988,6 @@ impl MassData {
             mass: self.mass,
             center: self.center.into_raw(),
             inertia: self.inertia.into_raw(),
-        }
-    }
-}
-
-/// Per-axis motion locks for a body.
-#[repr(C)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct MotionLocks {
-    /// Locks linear motion along the X axis.
-    pub linear_x: bool,
-    /// Locks linear motion along the Y axis.
-    pub linear_y: bool,
-    /// Locks linear motion along the Z axis.
-    pub linear_z: bool,
-    /// Locks angular motion around the X axis.
-    pub angular_x: bool,
-    /// Locks angular motion around the Y axis.
-    pub angular_y: bool,
-    /// Locks angular motion around the Z axis.
-    pub angular_z: bool,
-}
-
-impl MotionLocks {
-    /// Creates motion locks from individual axis flags.
-    #[inline]
-    pub const fn new(
-        linear_x: bool,
-        linear_y: bool,
-        linear_z: bool,
-        angular_x: bool,
-        angular_y: bool,
-        angular_z: bool,
-    ) -> Self {
-        Self {
-            linear_x,
-            linear_y,
-            linear_z,
-            angular_x,
-            angular_y,
-            angular_z,
-        }
-    }
-
-    /// Converts raw Box3D motion locks into the Rust value type.
-    #[inline]
-    pub const fn from_raw(raw: ffi::b3MotionLocks) -> Self {
-        Self {
-            linear_x: raw.linearX,
-            linear_y: raw.linearY,
-            linear_z: raw.linearZ,
-            angular_x: raw.angularX,
-            angular_y: raw.angularY,
-            angular_z: raw.angularZ,
-        }
-    }
-
-    /// Converts this value into the raw Box3D representation.
-    #[inline]
-    pub const fn into_raw(self) -> ffi::b3MotionLocks {
-        ffi::b3MotionLocks {
-            linearX: self.linear_x,
-            linearY: self.linear_y,
-            linearZ: self.linear_z,
-            angularX: self.angular_x,
-            angularY: self.angular_y,
-            angularZ: self.angular_z,
         }
     }
 }

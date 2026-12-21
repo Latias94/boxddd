@@ -8,7 +8,7 @@ fn main() -> boxddd::Result<()> {
         foundation
             .body_def_builder()
             .position([0.0, -0.5, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         floor,
@@ -20,7 +20,7 @@ fn main() -> boxddd::Result<()> {
         foundation
             .body_def_builder()
             .position([1.25, 0.4, 0.0])
-            .build()?,
+            .build(),
     )?;
     world.create_hull_shape(
         obstacle,

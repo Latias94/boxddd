@@ -1,245 +1,96 @@
 # boxddd
 
 [![CI](https://github.com/Latias94/boxddd/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/boxddd/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/boxddd.svg)](https://crates.io/crates/boxddd)
-[![Docs.rs](https://docs.rs/boxddd/badge.svg)](https://docs.rs/boxddd)
-[![Demo Hub](https://img.shields.io/badge/demo-hub-2ea44f.svg)](https://frankorz.com/boxddd/)
-[![License](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)](#license)
+[![crates.io](https://img.shields.io/crates/v/boxddd.svg)](https://crates.io/crates/boxddd)
+[![API](https://docs.rs/boxddd/badge.svg)](https://docs.rs/boxddd)
 
-`boxddd` is a Rust binding workspace for [Box3D](https://github.com/erincatto/box3d), Erin Catto's 3D physics engine announced in [Announcing Box3D](https://box2d.org/posts/2026/06/announcing-box3d/).
+`boxddd` brings [Erin Catto's Box3D](https://github.com/erincatto/box3d) rigid-body simulator to Rust.
+Use the safe API to own a simulation loop, or let Bevy drive it from ECS components.
+Version **0.5.0** requires Rust **1.98** and a C17 compiler.
 
-It is the 3D sibling of [`boxdd`](https://github.com/Latias94/boxdd), not a feature flag on the 2D crate.
+| Crate | Use it for |
+| --- | --- |
+| [`boxddd`](https://docs.rs/boxddd) | Worlds, shapes, 13 joint types, spatial queries, events, debug drawing and recording |
+| [`bevy_boxddd`](bevy_boxddd/README.md) | Bevy 0.20 components, fixed-step simulation, messages and optional gizmos |
+| [`boxddd-sys`](boxddd-sys/README.md) | Raw C bindings and the Box3D source build |
 
-## What Is boxddd?
+## Drop a cube
 
-`boxddd` gives Rust projects a safe, engine-agnostic layer over Box3D's C API:
-
-- worlds, bodies, shapes, joints, queries, events, debug draw, and recording/replay
-- owned Rust definitions and value types for vectors, transforms, filters, and debug data
-- opaque, owner-scoped IDs plus fallible safe operations that return `Result`
-- optional conversions for `mint`, `glam`, and `nalgebra`
-- a first-party `bevy_boxddd` plugin for Bevy 0.19 apps and teaching examples
-
-## Status
-
-`boxddd` is an experimental `0.x` binding while Box3D itself is new. The `0.4.0` release makes process configuration explicit through `Foundation`, isolates replay from ordinary native activity, permits independent Worlds to run concurrently, and makes native creation transactional and fail-closed. The native desktop path is the main supported runtime surface today. The safe API covers the primary simulation path and tracks the remaining public Box3D surface in a tested coverage inventory; see [`docs/api-coverage.md`](https://github.com/Latias94/boxddd/blob/main/docs/api-coverage.md).
-
-| Surface | Status |
-|---|---|
-| Core `boxddd` on Windows, Linux, macOS | Supported and tested |
-| `bevy_boxddd` on Windows, Linux, macOS | Supported for native Bevy apps and examples |
-| WASM | Experimental provider-mode support through provider ABI v2; the demo hub exposes direct Bevy + egui Web examples, while native desktop remains the supported runtime commitment |
-| Mobile | Not a supported runtime target yet |
-
-The core crate MSRV is Rust `1.92`. `bevy_boxddd` currently requires Rust `1.95` because it tracks Bevy 0.19.
-
-## Version Compatibility
-
-| `boxddd` release | Box3D API target | Vendored Box3D source | Notes |
-|---|---|---|---|
-| `0.4.0` | Pinned upstream ABI | [`erincatto/box3d@781673be`](https://github.com/erincatto/box3d/commit/781673be801569a94be7942848755fc0baad3653) | Explicit Foundation configuration, exclusive replay, strict creation transactions, independent-World concurrency, and provider consumer leases. |
-| `0.3.0` | Pinned upstream ABI | [`erincatto/box3d@781673be`](https://github.com/erincatto/box3d/commit/781673be801569a94be7942848755fc0baad3653) | Result-first safe API, owned definitions, provenance IDs, and provider ABI v2. |
-| `0.2.0` | [`box3d` `v0.1.0`](https://github.com/erincatto/box3d/tree/v0.1.0) | [`erincatto/box3d@29bf523`](https://github.com/erincatto/box3d/commit/29bf523ce7bc4590aba9f17c9db791cdc5c4397e) | Adds the Bevy example hub, browser provider-mode demos, debug draw frame assets, and release preflight hardening. |
-| `0.1.0` | [`box3d` `v0.1.0`](https://github.com/erincatto/box3d/tree/v0.1.0) | [`erincatto/box3d@29bf523`](https://github.com/erincatto/box3d/commit/29bf523ce7bc4590aba9f17c9db791cdc5c4397e) |
-
-The vendored source includes local WASM timer and continuous-collision callback patches. Provider builds must use the matching `box3d-sys-v2` ABI revision 2 assets. Native desktop remains the supported runtime path for published releases today.
-
-## Migrating To 0.4
-
-Read [the 0.3 to 0.4 migration guide](https://github.com/Latias94/boxddd/blob/main/docs/migrating-0.3-to-0.4.md) before updating. It covers explicit Foundation initialization, Foundation-rooted definitions and Worlds, replay exclusivity, Bevy configuration, new error boundaries, strict creation transactions, and raw/sys responsibilities. No compatibility shim is provided, and the complete guide is also included in the `boxddd` crate archive.
-
-The GitHub Pages examples are real Bevy + egui WASM scenes built through `cargo run -p xtask -- build-pages-wasm`; Pages builds default to the size-focused `wasm-release` profile, use `wasm-opt -Oz` when available, and show download progress while loading the provider and Bevy wasm assets.
-
-## Crates
-
-| Crate | Purpose |
-|---|---|
-| [`boxddd-sys`](https://github.com/Latias94/boxddd/blob/main/boxddd-sys/README.md) | Low-level FFI for the vendored Box3D C API. |
-| [`boxddd`](https://github.com/Latias94/boxddd/tree/main/boxddd) | Safe Rust wrapper for engine-independent physics code. |
-| [`bevy_boxddd`](https://github.com/Latias94/boxddd/blob/main/bevy_boxddd/README.md) | Bevy 0.19 plugin with ECS components, fixed-step systems, messages, queries, debug drawing, and windowed 3D examples. |
-
-## Getting Started
-
-Add the core crate when you want to own the physics loop yourself.
-
-```bash
-cargo add boxddd
+```sh
+cargo add boxddd@0.5.0
 ```
 
+Create a world with default gravity, attach a cube to a dynamic body and simulate half a second.
+Each call to `step` advances one tick with four solver substeps.
+
 ```rust
-use boxddd::prelude::*;
+use boxddd::{BodyType, BoxHull, Foundation};
 
 fn main() -> boxddd::Result<()> {
     let foundation = Foundation::initialize_default()?;
-    let mut world = foundation.create_world(
-        foundation
-            .world_def_builder()
-            .gravity(Vec3::new(0.0, -10.0, 0.0))
-            .build()?,
-    )?;
-
-    let ground = world.create_body(
-        foundation
-            .body_def_builder()
-            .position([0.0, -10.0, 0.0])
-            .build()?,
-    )?;
-    world.create_hull_shape(
-        ground,
-        &foundation.shape_def(),
-        &BoxHull::new(50.0, 10.0, 50.0)?,
-    )?;
-
+    let mut world = foundation.create_world(foundation.world_def())?;
     let body = world.create_body(
         foundation
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position([0.0, 4.0, 0.0])
-            .build()?,
+            .build(),
     )?;
-    world.create_hull_shape(
-        body,
-        &foundation
-            .shape_def_builder()
-            .density(1.0)
-            .friction(0.3)
-            .build()?,
-        &BoxHull::cube(1.0)?,
-    )?;
+    world.create_hull_shape(body, &foundation.shape_def(), &BoxHull::cube(0.5)?)?;
 
-    world.step(1.0 / 60.0, 4)?;
+    for _ in 0..30 {
+        world.step(1.0 / 60.0, 4)?.into_result()?;
+    }
+    println!("height = {}", world.body_position(body)?.y);
     Ok(())
 }
 ```
 
-Run the smallest core example:
+`step` returns a `StepOutcome` once the simulation advances. The example uses `into_result()`
+to propagate any post-step error. Inspect `post_step_error()` first if you need to publish the
+advanced state even when a callback fails.
 
-```bash
-cargo run -p boxddd --example hello_world
-```
-
-## Bevy
-
-Use `bevy_boxddd` when you want Bevy entities and transforms to author the physics scene:
-
-```bash
-cargo add bevy_boxddd
-cargo add bevy@0.19
-```
-
-```rust
-use bevy::prelude::*;
-use bevy_boxddd::prelude::*;
-
-fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins)
-        .add_plugins(BoxdddPhysicsPlugin::new(FoundationConfig::default()))
-        .add_systems(Startup, setup)
-        .run();
-}
-
-fn setup(mut commands: Commands) {
-    commands.spawn((
-        RigidBody::Static,
-        Collider::cuboid(8.0, 0.25, 8.0),
-        Transform::from_xyz(0.0, -0.25, 0.0),
-    ));
-
-    commands.spawn((
-        RigidBody::Dynamic,
-        Collider::cube(0.5),
-        Transform::from_xyz(0.0, 4.0, 0.0),
-    ));
-}
-```
-
-Good first Bevy examples:
-
-```bash
-cargo run -p bevy_boxddd --example falling_stack_3d
-cargo run -p bevy_boxddd --example advanced_colliders_3d
-cargo run -p bevy_boxddd --example joint_gallery_3d
-cargo run -p bevy_boxddd --features "debug-gizmos physics-picking" --example testbed_3d
-```
-
-See [`bevy_boxddd/README.md`](https://github.com/Latias94/boxddd/blob/main/bevy_boxddd/README.md) for components, messages, fixed-step behavior, debug draw, picking, platform notes, and the full example catalog.
-The demo hub at <https://frankorz.com/boxddd/> is the maintained example gallery. Browser entries link directly to individual Bevy + egui Web scenes such as Falling Stack, Query Lab, Debug Draw Inspector, and Stats Dashboard.
-
-## Examples
-
-Start here:
-
-| Example | Command | Teaches |
-|---|---|---|
-| Core hello world | `cargo run -p boxddd --example hello_world` | World creation, ground, dynamic body, stepping |
-| Error handling and ownership | `cargo run -p boxddd --example error_handling` | Result-first validation plus foreign and stale owner-scoped handles |
-| Callbacks and step outcomes | `cargo run -p boxddd --example callbacks_and_step_outcomes` | Callback families, contained post-step failure, recovery, and pre-native rejection |
-| Events | `cargo run -p boxddd --example events` | Sensor, contact, hit, and body-move event snapshots |
-| Physics thread | `cargo run -p boxddd --example physics_thread` | Owning a non-`Send` world on a dedicated thread and publishing plain snapshots |
-| Bevy falling stack | `cargo run -p bevy_boxddd --example falling_stack_3d` | ECS authoring, fixed-step physics, and transform synchronization |
-| Bevy testbed | `cargo run -p bevy_boxddd --features "debug-gizmos physics-picking" --example testbed_3d` | Egui-driven scene browser for official Box3D teaching scenes plus Query Lab, Debug Draw Inspector, Material Lab, and Stats Dashboard showcases |
-
-The full catalog lives in [`boxddd/examples/README.md`](https://github.com/Latias94/boxddd/blob/main/boxddd/examples/README.md) and [`bevy_boxddd/examples/README.md`](https://github.com/Latias94/boxddd/blob/main/bevy_boxddd/examples/README.md). The case-level official Box3D sample support matrix lives in [`docs/upstream-parity/box3d-sample-matrix.md`](https://github.com/Latias94/boxddd/blob/main/docs/upstream-parity/box3d-sample-matrix.md); it labels each upstream case as a faithful port, teaching adaptation, test-only proof, deferred case, or upstream reference.
-
-## Design Goals
-
-- Keep `boxddd` engine-agnostic. Bevy support lives in `bevy_boxddd`.
-- Prefer safe, typed Rust APIs over exposing raw Box3D handles directly.
-- Make invalid ids, stale resources, callback reentry, and unsupported platforms explicit.
-- Keep the default build simple: vendored Box3D C sources plus pregenerated bindings, with no normal-user dependency on LLVM or libclang.
-- Treat examples as teaching material, not just compile smoke tests.
-
-## Platform Notes
-
-Native Windows, Linux, and macOS are the primary runtime targets. WASM support is early and provider-backed through ABI v2: the demo hub can publish direct Bevy + egui Web example pages through the shared `bevy_boxddd/examples/testbed_3d` wasm bundle. Web workers, pthreads, most callback-heavy Box3D APIs beyond debug draw plus AABB/ray world-query visitors, and threaded scheduling are still deferred. Unsupported callback surfaces return `Error::UnsupportedOnWasm`; they do not produce successful empty results.
-
-Normal builds compile the vendored Box3D C sources locally through the Rust `cc` crate and link them into `boxddd-sys`. Users need a working platform C compiler, but they do not need CMake, LLVM, libclang, or bindgen unless they explicitly refresh bindings with `boxddd-sys/bindgen` and `BOXDDD_SYS_FORCE_BINDGEN=1`.
-
-Read more:
-
-- [`docs/platforms/wasm.md`](https://github.com/Latias94/boxddd/blob/main/docs/platforms/wasm.md) for the detailed WASM support matrix
-- [`docs/development/ci.md`](https://github.com/Latias94/boxddd/blob/main/docs/development/ci.md) for CI jobs, target checks, and maintainer build commands
-- [`docs/upstream-parity/box3d-api-matrix.md`](https://github.com/Latias94/boxddd/blob/main/docs/upstream-parity/box3d-api-matrix.md) for upstream Box3D API parity
+`Foundation` fixes the length scale for the process. Keep each `World` on its owning thread.
+Body, shape and joint IDs belong to the world that issued them. Read events after stepping and
+copy any data you need to keep across ticks. See [Architecture](ARCHITECTURE.md) for lifetimes,
+stepping and the C boundary.
 
 ## Features
 
-Core feature flags:
+The safe crate has no default features. Its `boxddd-sys` dependency compiles the bundled C sources
+with pregenerated bindings. Normal builds need neither CMake nor libclang.
 
-- `double-precision`: build and bind Box3D in double-precision position mode.
-- `disable-simd`, `validate`: forward the matching Box3D C build options.
-- `serde`: serialize crate-owned value/id/query/debug/replay metadata types.
-- `mint`, `glam`, `nalgebra`: enable conversions for common math crates.
-- `egui-example`, `tokio-example`: opt into heavier example-only dependencies.
+| `boxddd` feature | Effect |
+| --- | --- |
+| `double-precision` | Use `f64` world positions. Local vectors and rotations still use `f32`. |
+| `disable-simd` | Compile the scalar Box3D implementation. |
+| `validate` | Enable native validation, including in optimized builds. |
+| `serde` | Serialize and deserialize supported Rust value types. |
+| `mint`, `glam`, `nalgebra` | Enable conversions for mint 0.5, glam 0.34 or nalgebra 0.35. |
 
-Math interop is feature-gated and covered by runnable examples: `mint_interop`, `glam_interop`, and `nalgebra_interop`.
+The Bevy plugin has no default features. See the [Bevy guide](bevy_boxddd/README.md) for setup and examples.
 
-`bevy_boxddd` feature flags:
+| `bevy_boxddd` feature | Effect |
+| --- | --- |
+| `debug-gizmos` | Enable Bevy gizmo rendering for physics debug draw commands. |
+| `validate` | Forward `boxddd/validate` to enable native validation in optimized builds. |
+| `double-precision` | Forward `boxddd/double-precision` for `f64` world positions. Bevy transforms still use `f32`. |
 
-- `debug-gizmos`: render collected Box3D debug draw commands through Bevy `Gizmos`.
-- `physics-picking`: enable the physics picking example surface.
+## Run the examples
 
-## Threading, Async, And Errors
+A Git checkout needs the pinned Box3D submodule. The published crate includes the C sources.
 
-`World`, native resources, and replay players are intentionally `!Send`/`!Sync`. A `World` owns its native resources, callback state, and provenance ledger. Keep physics ownership on one thread or in Bevy's `NonSend<BoxdddPhysicsContext>`, then move plain snapshots across thread or async boundaries.
-
-For async apps, use `spawn_blocking`, channels, and snapshots. See `physics_thread.rs` and `tokio_async_bridge.rs`.
-
-All safe operations that can fail use their primary method name and return `Result`; propagate or handle `boxddd::Error` at application boundaries. `World::step` preserves the conventional `Result<()>` projection, while `World::step_outcome` distinguishes failures before native advancement from callback or task failures reported after the world advanced. Match canonical errors such as `InvalidValue`, `ForeignHandle`, `StaleHandle`, `InCallback`, `FoundationBusy`, `RecordingInUse`, and `UnsupportedOnWasm` instead of relying on panics. Recording uses `World::record` to create a scoped `RecordingSession`, which borrows both the world and recording until `finish()` or drop; both owners retain enough attachment state to detach safely if the guard is deliberately forgotten. Replay creation is rooted in `Foundation` and owns exclusive process activity for the complete player lifetime, so ordinary owners, transient helpers, and another player return `FoundationBusy` until `RecPlayer::close` or drop destroys the replay World and verifies restoration of the configured length scale. Unsafe native interop such as raw `void*` user data lives under `boxddd::raw`, outside the prelude.
-
-## Development
-
-Common local checks:
-
-```bash
-cargo fmt --all --check
-cargo nextest run --workspace
-cargo check --workspace --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```sh
+git clone --recurse-submodules https://github.com/Latias94/boxddd.git
+cd boxddd
+cargo run --locked -p boxddd --example hello_world
+cargo run --locked -p boxddd --example events
+cargo run --locked -p boxddd --features glam --example glam_interop
+cargo run --locked -p bevy_boxddd --example falling_stack_3d
 ```
 
-More maintainer commands are documented in [`docs/development/ci.md`](docs/development/ci.md).
+[CI](.github/workflows/ci.yml) runs native tests on Linux, Windows and macOS. It also builds the
+C-backed `wasm32-wasip1` smoke example and runs it under Wasmtime in both precisions.
+For an existing checkout, run `git submodule update --init --recursive` after switching revisions.
 
-## License
-
-`boxddd`, `boxddd-sys`, and `bevy_boxddd` are licensed as MIT OR Apache-2.0. Vendored Box3D is MIT-licensed.
+[Release notes](CHANGELOG.md) · [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)

@@ -12,7 +12,7 @@ fn main() -> boxddd::Result<()> {
         foundation
             .world_def_builder()
             .gravity(glam::Vec3::new(0.0, -9.8, 0.0))
-            .build()?,
+            .build(),
     )?;
 
     let body = world.create_body(
@@ -20,15 +20,15 @@ fn main() -> boxddd::Result<()> {
             .body_def_builder()
             .body_type(BodyType::Dynamic)
             .position(start_position)
-            .build()?,
+            .build(),
     )?;
     world.create_sphere_shape(
         body,
-        &foundation.shape_def_builder().density(1.0).build()?,
+        &foundation.shape_def_builder().density(1.0).build(),
         &Sphere::new(glam::Vec3::ZERO, 0.25),
     )?;
 
-    world.step(1.0 / 60.0, 4)?;
+    world.step(1.0 / 60.0, 4)?.into_result()?;
 
     #[cfg(not(feature = "double-precision"))]
     let body_position: glam::Vec3 = world.body_position(body)?.into();

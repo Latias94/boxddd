@@ -1,6 +1,42 @@
 //! Runtime capacity, profiling, counter, and version snapshots.
 
 use super::*;
+use crate::core::validation;
+
+impl MassData {
+    pub(crate) fn validate(self) -> Result<()> {
+        validation::nonnegative("body.mass", self.mass)?;
+        if self.mass > 0.0 {
+            validation::finite("body.inverse_mass", 1.0 / self.mass)?;
+        }
+        validation::vec3("body.mass_center", self.center)?;
+        let Matrix3 { cx, cy, cz } = self.inertia;
+        for column in [cx, cy, cz] {
+            validation::vec3("body.inertia", column)?;
+        }
+        // Keep b3Det and b3InvertT's operation order and singularity threshold.
+        let cross = |a: Vec3, b: Vec3| {
+            Vec3::new(
+                a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x,
+            )
+        };
+        let first = cross(cy, cz);
+        let det = cx.x * first.x + cx.y * first.y + cx.z * first.z;
+        validation::nonnegative("body.inertia", det)?;
+        if det > 1000.0 * f32::MIN_POSITIVE {
+            let inv_det = 1.0 / det;
+            for c in [first, cross(cz, cx), cross(cx, cy)] {
+                validation::vec3(
+                    "body.inverse_inertia",
+                    Vec3::new(c.x * inv_det, c.y * inv_det, c.z * inv_det),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Native world capacity snapshot.
 #[repr(C)]
@@ -73,8 +109,8 @@ pub struct Profile {
     pub integrate_positions: f32,
     /// Impulse relaxation time.
     pub relax_impulses: f32,
-    /// Restitution application time.
-    pub apply_restitution: f32,
+    /// Restitution solve time.
+    pub restitution: f32,
     /// Impulse storage time.
     pub store_impulses: f32,
     /// Island splitting time.
@@ -114,7 +150,7 @@ impl Profile {
             solve_impulses: raw.solveImpulses,
             integrate_positions: raw.integratePositions,
             relax_impulses: raw.relaxImpulses,
-            apply_restitution: raw.applyRestitution,
+            restitution: raw.restitution,
             store_impulses: raw.storeImpulses,
             split_islands: raw.splitIslands,
             transforms: raw.transforms,
@@ -149,19 +185,20 @@ pub struct Counters {
     pub arena_capacity: i32,
     /// Static broad-phase tree height.
     pub static_tree_height: i32,
-    /// Dynamic broad-phase tree height.
+    /// Maximum height of the dynamic and kinematic broad-phase trees.
     pub tree_height: i32,
     /// Number of separating-axis test calls.
     pub sat_call_count: i32,
     /// Number of separating-axis cache hits.
     pub sat_cache_hit_count: i32,
     /// Native byte count reported by Box3D.
-    pub byte_count: i32,
+    pub byte_count: i64,
     /// Number of native tasks scheduled by the last step.
     pub task_count: i32,
     /// Solver graph color distribution.
     pub color_counts: [i32; 24],
-    /// Contact manifold point-count distribution.
+    /// Contacts grouped by the number of manifolds per contact (`manifoldCount`).
+    /// The last bucket includes all counts at or above its index.
     pub manifold_counts: [i32; 8],
     /// Number of awake contacts.
     pub awake_contact_count: i32,

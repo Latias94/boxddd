@@ -6,49 +6,103 @@ impl World {
     ///
     /// This runs collision detection, integration, and constraint solving. The
     /// `time_step` should normally be fixed, and `sub_step_count` controls solver
-    /// accuracy.
+    /// accuracy and must be in `1..=1024`. An outer error means Box3D did not
+    /// step. After advancement, inspect the outcome or use
+    /// `world.step(dt, 4)?.into_result()?` to
+    /// propagate failures reported by callbacks.
+    ///
+    /// After creating shapes with `update_body_mass = false`, call
+    /// [`Self::apply_mass_from_shapes`] or [`Self::set_body_mass_data`] before
+    /// stepping with the body enabled.
     #[inline]
-    pub fn step(&mut self, time_step: f32, sub_step_count: i32) -> Result<()> {
-        self.step_outcome(time_step, sub_step_count)?.into_result()
+    pub fn step(&mut self, time_step: f32, sub_step_count: i32) -> Result<StepOutcome> {
+        self.drive_step(time_step, sub_step_count, |world, _| unsafe {
+            ffi::b3World_Step(world, time_step, sub_step_count)
+        })
     }
 
-    /// Tries to simulate one fixed time step and preserves post-step failures.
-    ///
-    /// An outer `Err` means validation or admission failed before Box3D was
-    /// called. An `Ok` value proves that native simulation advanced and all
-    /// Rust-side post-step finalizers committed, even when
-    /// [`StepOutcome::post_step_error`] reports a callback or task failure.
-    pub fn step_outcome(&mut self, time_step: f32, sub_step_count: i32) -> Result<StepOutcome> {
+    /// Checks step inputs, world health, deferred mass and recording capacity
+    /// without applying forces, advancing time or consuming events.
+    pub fn check_step_ready(&self, time_step: f32, sub_step_count: i32) -> Result<()> {
         callback_state::check_not_in_callback()?;
         validation::nonnegative("world.step.time_step", time_step)?;
-        if sub_step_count < 0 {
+        // Leave headroom for multiple solver stages per sub-step in Box3D's
+        // 16-bit synchronization indices.
+        if !(1..=1024).contains(&sub_step_count) {
             return Err(validation::invalid(
                 "world.step.sub_step_count",
                 InvalidValueReason::OutOfRange,
             ));
         }
-        let next_contact_epoch = self.state().ledger.prepare_contact_turnover()?;
+        let _call = self.enter_world_call()?;
+        if time_step > 0.0 {
+            let max_linear_speed = unsafe { ffi::b3World_GetMaximumLinearSpeed(self.raw()) };
+            // Match the solver's f32 time scales and reserve room for swept bounds.
+            let sub_steps = sub_step_count as f32;
+            let inv_dt = 1.0_f32 / time_step;
+            let h = time_step / sub_steps;
+            let inv_h = sub_steps * inv_dt;
+            let max_step_displacement = time_step * max_linear_speed;
+            if !(h > 0.0
+                && h.is_finite()
+                && time_step <= f32::MAX / 16.0
+                && inv_dt.is_finite()
+                && inv_h.is_finite()
+                && (std::f32::consts::TAU * inv_h).is_finite()
+                && max_step_displacement.is_finite()
+                && max_step_displacement <= f32::MAX / 16.0)
+            {
+                return Err(validation::invalid(
+                    "world.step.time_step",
+                    InvalidValueReason::OutOfRange,
+                ));
+            }
+        }
+        for body in &self.state().storage.dirty_mass_bodies {
+            if unsafe { ffi::b3Body_IsEnabled(body.into_raw()) } {
+                return Err(validation::invalid(
+                    "world.step.dirty_mass",
+                    InvalidValueReason::InvalidCombination,
+                ));
+            }
+        }
+        if let Some(recording) = self.state().active_recording.as_deref() {
+            recording.check_step_ready()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drive_step(
+        &mut self,
+        time_step: f32,
+        sub_step_count: i32,
+        drive: impl FnOnce(ffi::b3WorldId, &callback_state::SharedCallbackState),
+    ) -> Result<StepOutcome> {
+        self.check_step_ready(time_step, sub_step_count)?;
+        let next_contact_epoch = self.state().storage.prepare_contact_turnover()?;
         let owner_call_frame = callback_state::OwnerCallFrame::enter();
         let invocation = callback_state::SharedCallbackState::default();
         {
-            let _call = self.enter_world_call()?;
+            let _call = self.enter_call()?;
             let _invocation_guard = self
                 .state()
                 .callbacks
                 .install_invocation(invocation.clone())?;
-            unsafe { ffi::b3World_Step(self.raw(), time_step, sub_step_count) };
+            let recording = self.state().active_recording.as_deref();
+            if let Some(recording) = recording {
+                recording.begin_step()?;
+            }
+            drive(self.raw(), &invocation);
+            if let Some(recording) = recording {
+                recording.end_step();
+            }
 
             // Native advancement is irreversible. Commit provenance before
             // projecting any callback or task failure to the caller.
             self.finish_step_provenance(next_contact_epoch);
         }
-        invocation.close_and_drain_cleanup();
         drop(owner_call_frame);
-        let post_step_result = invocation.drain();
-        if matches!(post_step_result, Err(Error::OwnerPoisoned)) {
-            self.state().poisoned.set(true);
-        }
-        Ok(StepOutcome::from_post_step_result(post_step_result))
+        Ok(StepOutcome::from_post_step_result(invocation.drain()))
     }
 
     /// Tries to return the world gravity vector.
@@ -267,10 +321,43 @@ impl World {
         Ok(unsafe { ffi::b3World_GetWorkerCount(self.raw()) })
     }
 
-    /// Tries to rebuild the broad-phase tree for static bodies.
-    pub fn rebuild_static_tree(&mut self) -> Result<()> {
+    pub fn enable_sse2_fallback(&mut self, value: bool) -> Result<()> {
         let _call = self.enter_world_call()?;
-        unsafe { ffi::b3World_RebuildStaticTree(self.raw()) };
+        unsafe { ffi::b3World_EnableSSE2Fallback(self.raw(), value) };
         Ok(())
+    }
+    pub fn enable_restitution_propagation(&mut self, value: bool) -> Result<()> {
+        let _call = self.enter_world_call()?;
+        unsafe { ffi::b3World_EnableRestitutionPropagation(self.raw(), value) };
+        Ok(())
+    }
+    pub fn set_restitution_iterations(&mut self, value: i32) -> Result<()> {
+        let _call = self.enter_world_call()?;
+        if value < 0 {
+            return Err(validation::invalid(
+                "world.restitution_iterations",
+                InvalidValueReason::OutOfRange,
+            ));
+        }
+        unsafe { ffi::b3World_SetRestitutionIterations(self.raw(), value) };
+        Ok(())
+    }
+    pub fn set_isotropic_inertia_tolerance(&mut self, value: f32) -> Result<()> {
+        let _call = self.enter_world_call()?;
+        validation::finite("world.isotropic_inertia_tolerance", value)?;
+        unsafe { ffi::b3World_SetIsotropicInertiaTolerance(self.raw(), value) };
+        Ok(())
+    }
+    pub fn restitution_iterations(&self) -> Result<i32> {
+        let _call = self.enter_world_call()?;
+        Ok(unsafe { ffi::b3World_GetRestitutionIterations(self.raw()) })
+    }
+    pub fn restitution_propagation_enabled(&self) -> Result<bool> {
+        let _call = self.enter_world_call()?;
+        Ok(unsafe { ffi::b3World_IsRestitutionPropagationEnabled(self.raw()) })
+    }
+    pub fn isotropic_inertia_tolerance(&self) -> Result<f32> {
+        let _call = self.enter_world_call()?;
+        Ok(unsafe { ffi::b3World_GetIsotropicInertiaTolerance(self.raw()) })
     }
 }

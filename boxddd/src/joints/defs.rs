@@ -6,6 +6,10 @@ use boxddd_sys::ffi;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 /// Native Box3D joint family reported for a joint handle.
 pub enum JointType {
+    Tire,
+    Pogo,
+    Mover,
+    MotionLock,
     /// Keeps two body frames parallel.
     Parallel,
     /// Constrains the distance between two body frames.
@@ -29,6 +33,10 @@ pub enum JointType {
 impl JointType {
     pub(crate) const fn from_raw(raw: ffi::b3JointType) -> Option<Self> {
         match raw {
+            ffi::b3JointType_b3_tireJoint => Some(Self::Tire),
+            ffi::b3JointType_b3_pogoJoint => Some(Self::Pogo),
+            ffi::b3JointType_b3_moverJoint => Some(Self::Mover),
+            ffi::b3JointType_b3_motionLockJoint => Some(Self::MotionLock),
             ffi::b3JointType_b3_parallelJoint => Some(Self::Parallel),
             ffi::b3JointType_b3_distanceJoint => Some(Self::Distance),
             ffi::b3JointType_b3_filterJoint => Some(Self::Filter),
@@ -68,20 +76,20 @@ impl JointTuning {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct JointCommon {
-    body_a: BodyId,
-    body_b: BodyId,
-    local_frame_a: Transform,
-    local_frame_b: Transform,
-    force_threshold: f32,
-    torque_threshold: f32,
-    constraint_tuning: JointTuning,
-    draw_scale: Option<f32>,
-    collide_connected: bool,
+pub struct JointCommon {
+    pub body_a: BodyId,
+    pub body_b: BodyId,
+    pub local_frame_a: Transform,
+    pub local_frame_b: Transform,
+    pub force_threshold: f32,
+    pub torque_threshold: f32,
+    pub constraint_tuning: JointTuning,
+    pub draw_scale: Option<f32>,
+    pub collide_connected: bool,
 }
 
 impl JointCommon {
-    const fn new(body_a: BodyId, body_b: BodyId) -> Self {
+    pub const fn new(body_a: BodyId, body_b: BodyId) -> Self {
         Self {
             body_a,
             body_b,
@@ -193,6 +201,53 @@ macro_rules! impl_joint_common_api {
     };
 }
 
+pub(super) fn validate_joint_angle_range(
+    context: &'static str,
+    lower: f32,
+    upper: f32,
+) -> Result<()> {
+    const LIMIT: f32 = 0.99 * std::f32::consts::PI;
+    validation::ordered(context, lower, upper)?;
+    bounded(context, lower, -LIMIT, LIMIT)?;
+    bounded(context, upper, -LIMIT, LIMIT)
+}
+
+pub(super) fn validate_distance_length(length: f32) -> Result<()> {
+    let units = validation::length_units_per_meter()?;
+    let abi = validation::native_abi();
+    bounded(
+        "distance_joint.length",
+        length,
+        abi.linear_slop(units),
+        abi.huge(units),
+    )
+}
+
+pub(super) fn validate_distance_range(min: f32, max: f32) -> Result<()> {
+    let context = "distance_joint.length_range";
+    super::validate_length_range(context, min, max)?;
+    let units = validation::length_units_per_meter()?;
+    let abi = validation::native_abi();
+    if min < abi.linear_slop(units) || max > abi.huge(units) {
+        return Err(validation::invalid(context, InvalidValueReason::OutOfRange));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_revolute_target_angle(angle: f32) -> Result<()> {
+    use std::f32::consts::PI;
+    bounded("revolute_joint.target_angle", angle, -PI, PI)
+}
+
+pub(super) fn validate_spherical_cone_angle(angle: f32) -> Result<()> {
+    bounded(
+        "spherical_joint.cone_angle",
+        angle,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    )
+}
+
 fn bounded(context: &'static str, value: f32, lower: f32, upper: f32) -> Result<()> {
     validation::finite(context, value)?;
     if (lower..=upper).contains(&value) {
@@ -205,10 +260,10 @@ fn bounded(context: &'static str, value: f32, lower: f32, upper: f32) -> Result<
 #[derive(Copy, Clone, Debug)]
 /// Definition for a parallel joint.
 pub struct ParallelJointDef {
-    common: JointCommon,
-    hertz: f32,
-    damping_ratio: f32,
-    max_torque: f32,
+    pub common: JointCommon,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub max_torque: f32,
 }
 
 impl ParallelJointDef {
@@ -255,19 +310,19 @@ impl_joint_common_api!(ParallelJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a distance joint.
 pub struct DistanceJointDef {
-    common: JointCommon,
-    length: f32,
-    enable_spring: bool,
-    lower_spring_force: f32,
-    upper_spring_force: f32,
-    hertz: f32,
-    damping_ratio: f32,
-    enable_limit: bool,
-    min_length: f32,
-    max_length: Option<f32>,
-    enable_motor: bool,
-    max_motor_force: f32,
-    motor_speed: f32,
+    pub common: JointCommon,
+    pub length: f32,
+    pub enable_spring: bool,
+    pub lower_spring_force: f32,
+    pub upper_spring_force: f32,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub enable_limit: bool,
+    pub min_length: f32,
+    pub max_length: Option<f32>,
+    pub enable_motor: bool,
+    pub max_motor_force: f32,
+    pub motor_speed: f32,
 }
 
 impl DistanceJointDef {
@@ -332,7 +387,7 @@ impl DistanceJointDef {
 
     pub(super) fn validate(&self) -> Result<()> {
         self.common.validate()?;
-        validation::positive("distance_joint.length", self.length)?;
+        validate_distance_length(self.length)?;
         validation::ordered(
             "distance_joint.spring_force_range",
             self.lower_spring_force,
@@ -343,7 +398,10 @@ impl DistanceJointDef {
         validation::nonnegative("distance_joint.min_length", self.min_length)?;
         if let Some(max_length) = self.max_length {
             validation::nonnegative("distance_joint.max_length", max_length)?;
-            validation::ordered("distance_joint.length_range", self.min_length, max_length)?;
+            validate_distance_range(self.min_length, max_length)?;
+        } else if self.min_length != 0.0 {
+            // Zero with no explicit maximum selects the native default range.
+            validate_distance_length(self.min_length)?;
         }
         validation::nonnegative("distance_joint.max_motor_force", self.max_motor_force)?;
         validation::finite("distance_joint.motor_speed", self.motor_speed)
@@ -375,17 +433,17 @@ impl_joint_common_api!(DistanceJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a motor joint.
 pub struct MotorJointDef {
-    common: JointCommon,
-    linear_velocity: Vec3,
-    angular_velocity: Vec3,
-    max_velocity_force: f32,
-    max_velocity_torque: f32,
-    linear_hertz: f32,
-    linear_damping_ratio: f32,
-    max_spring_force: f32,
-    angular_hertz: f32,
-    angular_damping_ratio: f32,
-    max_spring_torque: f32,
+    pub common: JointCommon,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub max_velocity_force: f32,
+    pub max_velocity_torque: f32,
+    pub linear_hertz: f32,
+    pub linear_damping_ratio: f32,
+    pub max_spring_force: f32,
+    pub angular_hertz: f32,
+    pub angular_damping_ratio: f32,
+    pub max_spring_torque: f32,
 }
 
 impl MotorJointDef {
@@ -490,7 +548,7 @@ impl_joint_common_api!(MotorJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a collision-filter joint.
 pub struct FilterJointDef {
-    common: JointCommon,
+    pub common: JointCommon,
 }
 
 impl FilterJointDef {
@@ -517,17 +575,17 @@ impl_joint_common_api!(FilterJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a prismatic joint.
 pub struct PrismaticJointDef {
-    common: JointCommon,
-    enable_spring: bool,
-    hertz: f32,
-    damping_ratio: f32,
-    target_translation: f32,
-    enable_limit: bool,
-    lower_translation: f32,
-    upper_translation: f32,
-    enable_motor: bool,
-    max_motor_force: f32,
-    motor_speed: f32,
+    pub common: JointCommon,
+    pub enable_spring: bool,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub target_translation: f32,
+    pub enable_limit: bool,
+    pub lower_translation: f32,
+    pub upper_translation: f32,
+    pub enable_motor: bool,
+    pub max_motor_force: f32,
+    pub motor_speed: f32,
 }
 
 impl PrismaticJointDef {
@@ -620,17 +678,19 @@ impl_joint_common_api!(PrismaticJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a revolute joint.
 pub struct RevoluteJointDef {
-    common: JointCommon,
-    target_angle: f32,
-    enable_spring: bool,
-    hertz: f32,
-    damping_ratio: f32,
-    enable_limit: bool,
-    lower_angle: f32,
-    upper_angle: f32,
-    enable_motor: bool,
-    max_motor_torque: f32,
-    motor_speed: f32,
+    pub common: JointCommon,
+    pub target_angle: f32,
+    pub enable_spring: bool,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    /// Maximum torque the spring may apply, in newton-meters.
+    pub max_spring_torque: f32,
+    pub enable_limit: bool,
+    pub lower_angle: f32,
+    pub upper_angle: f32,
+    pub enable_motor: bool,
+    pub max_motor_torque: f32,
+    pub motor_speed: f32,
 }
 
 impl RevoluteJointDef {
@@ -642,6 +702,7 @@ impl RevoluteJointDef {
             enable_spring: false,
             hertz: 0.0,
             damping_ratio: 0.0,
+            max_spring_torque: f32::MAX,
             enable_limit: false,
             lower_angle: 0.0,
             upper_angle: 0.0,
@@ -657,6 +718,12 @@ impl RevoluteJointDef {
         self.enable_spring = enabled;
         self.hertz = hertz;
         self.damping_ratio = damping_ratio;
+        self
+    }
+
+    /// Caps the spring torque in newton-meters.
+    pub fn max_spring_torque(mut self, torque: f32) -> Self {
+        self.max_spring_torque = torque;
         self
     }
 
@@ -686,32 +753,15 @@ impl RevoluteJointDef {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        const LIMIT: f32 = 0.99 * std::f32::consts::PI;
         self.common.validate()?;
-        bounded(
-            "revolute_joint.target_angle",
-            self.target_angle,
-            -std::f32::consts::PI,
-            std::f32::consts::PI,
-        )?;
+        validation::nonnegative("revolute_joint.max_spring_torque", self.max_spring_torque)?;
+        validate_revolute_target_angle(self.target_angle)?;
         validation::nonnegative("revolute_joint.hertz", self.hertz)?;
         validation::nonnegative("revolute_joint.damping_ratio", self.damping_ratio)?;
-        validation::ordered(
+        validate_joint_angle_range(
             "revolute_joint.angle_range",
             self.lower_angle,
             self.upper_angle,
-        )?;
-        bounded(
-            "revolute_joint.lower_angle",
-            self.lower_angle,
-            -LIMIT,
-            LIMIT,
-        )?;
-        bounded(
-            "revolute_joint.upper_angle",
-            self.upper_angle,
-            -LIMIT,
-            LIMIT,
         )?;
         validation::nonnegative("revolute_joint.max_motor_torque", self.max_motor_torque)?;
         validation::finite("revolute_joint.motor_speed", self.motor_speed)
@@ -725,6 +775,7 @@ impl RevoluteJointDef {
         raw.hertz = self.hertz;
         raw.dampingRatio = self.damping_ratio;
         raw.enableLimit = self.enable_limit;
+        raw.maxSpringTorque = self.max_spring_torque;
         raw.lowerAngle = self.lower_angle;
         raw.upperAngle = self.upper_angle;
         raw.enableMotor = self.enable_motor;
@@ -739,19 +790,19 @@ impl_joint_common_api!(RevoluteJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a spherical joint.
 pub struct SphericalJointDef {
-    common: JointCommon,
-    enable_spring: bool,
-    hertz: f32,
-    damping_ratio: f32,
-    target_rotation: Quat,
-    enable_cone_limit: bool,
-    cone_angle: f32,
-    enable_twist_limit: bool,
-    lower_twist_angle: f32,
-    upper_twist_angle: f32,
-    enable_motor: bool,
-    max_motor_torque: f32,
-    motor_velocity: Vec3,
+    pub common: JointCommon,
+    pub enable_spring: bool,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub target_rotation: Quat,
+    pub enable_cone_limit: bool,
+    pub cone_angle: f32,
+    pub enable_twist_limit: bool,
+    pub lower_twist_angle: f32,
+    pub upper_twist_angle: f32,
+    pub enable_motor: bool,
+    pub max_motor_torque: f32,
+    pub motor_velocity: Vec3,
 }
 
 impl SphericalJointDef {
@@ -816,33 +867,15 @@ impl SphericalJointDef {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        const TWIST_LIMIT: f32 = 0.99 * std::f32::consts::PI;
         self.common.validate()?;
         validation::nonnegative("spherical_joint.hertz", self.hertz)?;
         validation::nonnegative("spherical_joint.damping_ratio", self.damping_ratio)?;
         validation::quaternion("spherical_joint.target_rotation", self.target_rotation)?;
-        bounded(
-            "spherical_joint.cone_angle",
-            self.cone_angle,
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        )?;
-        validation::ordered(
+        validate_spherical_cone_angle(self.cone_angle)?;
+        validate_joint_angle_range(
             "spherical_joint.twist_range",
             self.lower_twist_angle,
             self.upper_twist_angle,
-        )?;
-        bounded(
-            "spherical_joint.lower_twist_angle",
-            self.lower_twist_angle,
-            -TWIST_LIMIT,
-            TWIST_LIMIT,
-        )?;
-        bounded(
-            "spherical_joint.upper_twist_angle",
-            self.upper_twist_angle,
-            -TWIST_LIMIT,
-            TWIST_LIMIT,
         )?;
         validation::nonnegative("spherical_joint.max_motor_torque", self.max_motor_torque)?;
         validation::vec3("spherical_joint.motor_velocity", self.motor_velocity)
@@ -872,11 +905,11 @@ impl_joint_common_api!(SphericalJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a weld joint.
 pub struct WeldJointDef {
-    common: JointCommon,
-    linear_hertz: f32,
-    angular_hertz: f32,
-    linear_damping_ratio: f32,
-    angular_damping_ratio: f32,
+    pub common: JointCommon,
+    pub linear_hertz: f32,
+    pub angular_hertz: f32,
+    pub linear_damping_ratio: f32,
+    pub angular_damping_ratio: f32,
 }
 
 impl WeldJointDef {
@@ -934,24 +967,24 @@ impl_joint_common_api!(WeldJointDef);
 #[derive(Copy, Clone, Debug)]
 /// Definition for a wheel joint.
 pub struct WheelJointDef {
-    common: JointCommon,
-    enable_suspension_spring: bool,
-    suspension_hertz: f32,
-    suspension_damping_ratio: f32,
-    enable_suspension_limit: bool,
-    lower_suspension_limit: f32,
-    upper_suspension_limit: f32,
-    enable_spin_motor: bool,
-    max_spin_torque: f32,
-    spin_speed: f32,
-    enable_steering: bool,
-    steering_hertz: f32,
-    steering_damping_ratio: f32,
-    target_steering_angle: f32,
-    max_steering_torque: f32,
-    enable_steering_limit: bool,
-    lower_steering_limit: f32,
-    upper_steering_limit: f32,
+    pub common: JointCommon,
+    pub enable_suspension_spring: bool,
+    pub suspension_hertz: f32,
+    pub suspension_damping_ratio: f32,
+    pub enable_suspension_limit: bool,
+    pub lower_suspension_limit: f32,
+    pub upper_suspension_limit: f32,
+    pub enable_spin_motor: bool,
+    pub max_spin_torque: f32,
+    pub spin_speed: f32,
+    pub enable_steering: bool,
+    pub steering_hertz: f32,
+    pub steering_damping_ratio: f32,
+    pub target_steering_angle: f32,
+    pub max_steering_torque: f32,
+    pub enable_steering_limit: bool,
+    pub lower_steering_limit: f32,
+    pub upper_steering_limit: f32,
 }
 
 impl WheelJointDef {
@@ -1087,180 +1120,278 @@ impl WheelJointDef {
 
 impl_joint_common_api!(WheelJointDef);
 
-pub(super) trait JointDefinition {
-    fn validate_definition(&self) -> Result<()>;
-    fn body_ids(&self) -> (BodyId, BodyId);
-    fn joint_type(&self) -> JointType;
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId;
+#[derive(Copy, Clone, Debug)]
+pub struct MotionLockJointDef {
+    pub common: JointCommon,
+    pub lock_linear_x: bool,
+    pub lock_linear_y: bool,
+    pub lock_linear_z: bool,
+    /// Locks rotation about joint frame A's X and Y axes, leaving Z rotation free.
+    pub lock_angular_xy: bool,
 }
-
-impl JointDefinition for ParallelJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
+impl MotionLockJointDef {
+    pub const fn new(body_a: BodyId, body_b: BodyId) -> Self {
+        Self {
+            common: JointCommon::new(body_a, body_b),
+            lock_linear_x: false,
+            lock_linear_y: false,
+            lock_linear_z: false,
+            lock_angular_xy: false,
+        }
     }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
+    fn validate(&self) -> Result<()> {
+        self.common.validate()
     }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Parallel
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateParallelJoint(world, &raw) }
-    }
-}
-
-impl JointDefinition for DistanceJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
-    }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
-    }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Distance
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateDistanceJoint(world, &raw) }
+    fn lower(&self) -> ffi::b3MotionLockJointDef {
+        let mut raw = unsafe { ffi::b3DefaultMotionLockJointDef() };
+        self.common.lower(&mut raw.base);
+        raw.lockLinearX = self.lock_linear_x;
+        raw.lockLinearY = self.lock_linear_y;
+        raw.lockLinearZ = self.lock_linear_z;
+        raw.lockAngularXY = self.lock_angular_xy;
+        raw
     }
 }
-
-impl JointDefinition for FilterJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
+impl_joint_common_api!(MotionLockJointDef);
+#[derive(Copy, Clone, Debug)]
+pub struct MoverJointDef {
+    pub common: JointCommon,
+    pub linear_velocity: Vec3,
+    pub max_force: f32,
+}
+impl MoverJointDef {
+    pub const fn new(body_a: BodyId, body_b: BodyId) -> Self {
+        Self {
+            common: JointCommon::new(body_a, body_b),
+            linear_velocity: Vec3::new(0.0, 0.0, 0.0),
+            max_force: 0.0,
+        }
     }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        validation::vec3("mover_joint.linear_velocity", self.linear_velocity)?;
+        validation::nonnegative("mover_joint.max_force", self.max_force)?;
+        Ok(())
     }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Filter
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateFilterJoint(world, &raw) }
+    fn lower(&self) -> ffi::b3MoverJointDef {
+        let mut raw = unsafe { ffi::b3DefaultMoverJointDef() };
+        self.common.lower(&mut raw.base);
+        raw.linearVelocity = self.linear_velocity.into_raw();
+        raw.maxForce = self.max_force;
+        raw
     }
 }
-
-impl JointDefinition for MotorJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
+impl_joint_common_api!(MoverJointDef);
+#[derive(Copy, Clone, Debug)]
+pub struct PogoJointDef {
+    pub common: JointCommon,
+    pub normal: Vec3,
+    pub hertz: f32,
+    pub damping_ratio: f32,
+    pub rest_length: f32,
+    pub max_tension_force: f32,
+    pub max_compression_force: f32,
+    pub impulse: f32,
+    pub velocity: f32,
+}
+impl PogoJointDef {
+    pub const fn new(body_a: BodyId, body_b: BodyId) -> Self {
+        Self {
+            common: JointCommon::new(body_a, body_b),
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            hertz: 0.0,
+            damping_ratio: 0.0,
+            rest_length: 0.0,
+            max_tension_force: 0.0,
+            max_compression_force: 0.0,
+            impulse: 0.0,
+            velocity: 0.0,
+        }
     }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        validation::unit_vector("pogo_joint.normal", self.normal)?;
+        validation::nonnegative("pogo_joint.hertz", self.hertz)?;
+        validation::nonnegative("pogo_joint.damping_ratio", self.damping_ratio)?;
+        validation::nonnegative("pogo_joint.rest_length", self.rest_length)?;
+        validation::nonnegative("pogo_joint.max_tension_force", self.max_tension_force)?;
+        validation::nonnegative(
+            "pogo_joint.max_compression_force",
+            self.max_compression_force,
+        )?;
+        validation::finite("pogo_joint.impulse", self.impulse)?;
+        validation::finite("pogo_joint.velocity", self.velocity)?;
+        Ok(())
     }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Motor
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateMotorJoint(world, &raw) }
+    fn lower(&self) -> ffi::b3PogoJointDef {
+        let mut raw = unsafe { ffi::b3DefaultPogoJointDef() };
+        self.common.lower(&mut raw.base);
+        raw.normal = self.normal.into_raw();
+        raw.hertz = self.hertz;
+        raw.dampingRatio = self.damping_ratio;
+        raw.restLength = self.rest_length;
+        raw.maxTensionForce = self.max_tension_force;
+        raw.maxCompressionForce = self.max_compression_force;
+        raw.impulse = self.impulse;
+        raw.velocity = self.velocity;
+        raw
     }
 }
-
-impl JointDefinition for PrismaticJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
+impl_joint_common_api!(PogoJointDef);
+#[derive(Copy, Clone, Debug)]
+pub struct TireJointDef {
+    pub common: JointCommon,
+    pub normal: Vec3,
+    pub radius: f32,
+    pub half_width: f32,
+    pub max_suspension_length: f32,
+    pub rest_length: f32,
+    pub suspension_hertz: f32,
+    pub suspension_damping_ratio: f32,
+    pub bump_damping_ratio: f32,
+    pub max_suspension_force: f32,
+    pub bump_stop_hertz: f32,
+    pub bump_stop_damping_ratio: f32,
+    pub lateral_friction: f32,
+    pub rolling_friction: f32,
+    pub rolling_resistance: f32,
+    pub brake_force: f32,
+    pub tire_force_height: f32,
+    pub suspension_impulse: f32,
+    pub stop_impulse: f32,
+    pub lateral_impulse: f32,
+    pub rolling_impulse: f32,
+}
+impl TireJointDef {
+    /// Uses the process length scale for the default wheel and suspension dimensions.
+    pub fn new(body_a: BodyId, body_b: BodyId) -> Self {
+        let units = crate::Foundation::get().map_or(1.0, |f| f.config().length_units_per_meter);
+        Self {
+            common: JointCommon::new(body_a, body_b),
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            radius: 0.5 * units,
+            half_width: 0.0,
+            max_suspension_length: 0.1 * units,
+            rest_length: 0.1 * units,
+            suspension_hertz: 2.0,
+            suspension_damping_ratio: 0.5,
+            bump_damping_ratio: 0.5,
+            max_suspension_force: f32::MAX,
+            bump_stop_hertz: 0.0,
+            bump_stop_damping_ratio: 1.0,
+            lateral_friction: 0.8,
+            rolling_friction: 0.8,
+            rolling_resistance: 0.02,
+            brake_force: 0.0,
+            tire_force_height: 0.0,
+            suspension_impulse: 0.0,
+            stop_impulse: 0.0,
+            lateral_impulse: 0.0,
+            rolling_impulse: 0.0,
+        }
     }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
+    fn validate(&self) -> Result<()> {
+        self.common.validate()?;
+        validation::unit_vector("tire_joint.normal", self.normal)?;
+        validation::nonnegative("tire_joint.radius", self.radius)?;
+        validation::nonnegative("tire_joint.half_width", self.half_width)?;
+        validation::nonnegative(
+            "tire_joint.max_suspension_length",
+            self.max_suspension_length,
+        )?;
+        validation::nonnegative("tire_joint.rest_length", self.rest_length)?;
+        validation::nonnegative("tire_joint.suspension_hertz", self.suspension_hertz)?;
+        validation::nonnegative(
+            "tire_joint.suspension_damping_ratio",
+            self.suspension_damping_ratio,
+        )?;
+        validation::nonnegative("tire_joint.bump_damping_ratio", self.bump_damping_ratio)?;
+        validation::nonnegative("tire_joint.max_suspension_force", self.max_suspension_force)?;
+        validation::nonnegative("tire_joint.bump_stop_hertz", self.bump_stop_hertz)?;
+        validation::nonnegative(
+            "tire_joint.bump_stop_damping_ratio",
+            self.bump_stop_damping_ratio,
+        )?;
+        validation::nonnegative("tire_joint.lateral_friction", self.lateral_friction)?;
+        validation::nonnegative("tire_joint.rolling_friction", self.rolling_friction)?;
+        validation::nonnegative("tire_joint.rolling_resistance", self.rolling_resistance)?;
+        validation::nonnegative("tire_joint.brake_force", self.brake_force)?;
+        validation::finite("tire_joint.tire_force_height", self.tire_force_height)?;
+        validation::finite("tire_joint.suspension_impulse", self.suspension_impulse)?;
+        validation::finite("tire_joint.stop_impulse", self.stop_impulse)?;
+        validation::finite("tire_joint.lateral_impulse", self.lateral_impulse)?;
+        validation::finite("tire_joint.rolling_impulse", self.rolling_impulse)?;
+        validation::ordered("tire_joint.half_width", self.half_width, self.radius)?;
+        Ok(())
     }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Prismatic
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreatePrismaticJoint(world, &raw) }
+    fn lower(&self) -> ffi::b3TireJointDef {
+        let mut raw = unsafe { ffi::b3DefaultTireJointDef() };
+        self.common.lower(&mut raw.base);
+        raw.normal = self.normal.into_raw();
+        raw.radius = self.radius;
+        raw.halfWidth = self.half_width;
+        raw.maxSuspensionLength = self.max_suspension_length;
+        raw.restLength = self.rest_length;
+        raw.suspensionHertz = self.suspension_hertz;
+        raw.suspensionDampingRatio = self.suspension_damping_ratio;
+        raw.bumpDampingRatio = self.bump_damping_ratio;
+        raw.maxSuspensionForce = self.max_suspension_force;
+        raw.bumpStopHertz = self.bump_stop_hertz;
+        raw.bumpStopDampingRatio = self.bump_stop_damping_ratio;
+        raw.lateralFriction = self.lateral_friction;
+        raw.rollingFriction = self.rolling_friction;
+        raw.rollingResistance = self.rolling_resistance;
+        raw.brakeForce = self.brake_force;
+        raw.tireForceHeight = self.tire_force_height;
+        raw.suspensionImpulse = self.suspension_impulse;
+        raw.stopImpulse = self.stop_impulse;
+        raw.lateralImpulse = self.lateral_impulse;
+        raw.rollingImpulse = self.rolling_impulse;
+        raw
     }
 }
+impl_joint_common_api!(TireJointDef);
 
-impl JointDefinition for RevoluteJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
-    }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
-    }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Revolute
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateRevoluteJoint(world, &raw) }
+mod sealed {
+    use super::*;
+    pub trait Sealed {
+        fn validate_definition(&self) -> Result<()>;
+        fn body_ids(&self) -> (BodyId, BodyId);
+        fn joint_type(&self) -> JointType;
+        unsafe fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId;
     }
 }
-
-impl JointDefinition for SphericalJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
-    }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
-    }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Spherical
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateSphericalJoint(world, &raw) }
-    }
+/// A supported joint definition. Implementations are sealed by the crate.
+pub trait JointDef: sealed::Sealed {}
+macro_rules! joint_def {
+    ($def:ident,$family:ident,$create:ident) => {
+        impl JointDef for $def {}
+        impl sealed::Sealed for $def {
+            fn validate_definition(&self) -> Result<()> {
+                self.validate()
+            }
+            fn body_ids(&self) -> (BodyId, BodyId) {
+                self.bodies()
+            }
+            fn joint_type(&self) -> JointType {
+                JointType::$family
+            }
+            unsafe fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
+                unsafe { ffi::$create(world, &self.lower()) }
+            }
+        }
+    };
 }
-
-impl JointDefinition for WeldJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
-    }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
-    }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Weld
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateWeldJoint(world, &raw) }
-    }
-}
-
-impl JointDefinition for WheelJointDef {
-    fn validate_definition(&self) -> Result<()> {
-        self.validate()
-    }
-
-    fn body_ids(&self) -> (BodyId, BodyId) {
-        self.bodies()
-    }
-
-    fn joint_type(&self) -> JointType {
-        JointType::Wheel
-    }
-
-    fn create_native(&self, world: ffi::b3WorldId) -> ffi::b3JointId {
-        let raw = self.lower();
-        unsafe { ffi::b3CreateWheelJoint(world, &raw) }
-    }
-}
+joint_def!(ParallelJointDef, Parallel, b3CreateParallelJoint);
+joint_def!(DistanceJointDef, Distance, b3CreateDistanceJoint);
+joint_def!(MotorJointDef, Motor, b3CreateMotorJoint);
+joint_def!(FilterJointDef, Filter, b3CreateFilterJoint);
+joint_def!(PrismaticJointDef, Prismatic, b3CreatePrismaticJoint);
+joint_def!(RevoluteJointDef, Revolute, b3CreateRevoluteJoint);
+joint_def!(SphericalJointDef, Spherical, b3CreateSphericalJoint);
+joint_def!(WeldJointDef, Weld, b3CreateWeldJoint);
+joint_def!(WheelJointDef, Wheel, b3CreateWheelJoint);
+joint_def!(MotionLockJointDef, MotionLock, b3CreateMotionLockJoint);
+joint_def!(MoverJointDef, Mover, b3CreateMoverJoint);
+joint_def!(PogoJointDef, Pogo, b3CreatePogoJoint);
+joint_def!(TireJointDef, Tire, b3CreateTireJoint);

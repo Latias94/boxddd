@@ -1,33 +1,50 @@
 //! Fixed-update systems registered by [`crate::BoxdddPhysicsPlugin`].
 
+mod cleanup;
+mod mesh;
+pub(crate) use cleanup::*;
+
 use crate::components::{
     AngularVelocity, BodySettings, BoxdddBody, BoxdddJoint, BoxdddShape, Collider, ExternalForce,
     ExternalImpulse, Joint, JointTarget, LinearVelocity, PhysicsMaterial, RigidBody,
     TransformSyncMode,
 };
 use crate::errors::report_error;
-use crate::math::{apply_boxddd_transform, to_boxddd_pos, to_boxddd_quat, to_boxddd_vec3};
+use crate::math::{
+    to_bevy_transform, to_boxddd_pos, to_boxddd_quat, to_boxddd_vec3, to_boxddd_world_transform,
+};
 use crate::messages::{
     BoxdddBodyMoveMessage, BoxdddContactBeginMessage, BoxdddContactEndMessage,
     BoxdddContactHitMessage, BoxdddErrorMessage, BoxdddOperation, BoxdddSensorBeginMessage,
     BoxdddSensorEndMessage,
 };
 use crate::resources::{
-    BoxdddPhysicsContext, BoxdddPhysicsSettings, ShapeDescriptor, ShapeLocalTransform,
+    BoxdddPhysicsContext, BoxdddPhysicsSettings, PhysicsRegistry, ShapeDescriptor,
+    ShapeLocalTransform,
 };
+use bevy_ecs::entity::EntityHashSet;
+use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::hierarchy::ChildOf;
-use bevy_ecs::message::MessageWriter;
-use bevy_ecs::prelude::{Changed, Commands, Entity, NonSendMut, Query, Res, With, Without};
+use bevy_ecs::message::{Message, MessageWriter};
+use bevy_ecs::prelude::{
+    Changed, Commands, Entity, Has, NonSend, NonSendMut, Or, Query, Res, With, Without,
+};
+use bevy_ecs::query::Allow;
 use bevy_ecs::system::SystemParam;
 use bevy_math::Vec3;
 use bevy_time::{Fixed, Time};
 use bevy_transform::components::Transform;
 use boxddd::{
-    BodyId, BodyType, BoxHull, Capsule as BoxdddCapsule, Compound, DistanceJointDef, HeightField,
-    Hull, JointId, MeshData, PrismaticJointDef, RevoluteJointDef, ShapeDef, ShapeId,
-    Sphere as BoxdddSphere, SphericalJointDef, Transform as BoxdddTransform, WeldJointDef,
-    WheelJointDef,
+    BodyId, BodyType, BoxHull, Capsule as BoxdddCapsule, Compound, DistanceJointDef,
+    FilterJointDef, HeightField, Hull, JointId, MotionLockJointDef, MotorJointDef, MoverJointDef,
+    ParallelJointDef, PogoJointDef, PrismaticJointDef, RevoluteJointDef, ShapeDef, ShapeId,
+    Sphere as BoxdddSphere, SphericalJointDef, TireJointDef, Transform as BoxdddTransform,
+    WeldJointDef, WheelJointDef,
 };
+
+/// Read local transforms directly, including ancestors without a TransformPlugin.
+pub type PoseHierarchy<'w, 's> =
+    Query<'w, 's, (Option<&'static Transform>, Option<&'static ChildOf>), Allow<Disabled>>;
 
 /// Query used by [`create_missing_bodies`] for entities awaiting native bodies.
 pub type MissingBodyQuery<'w, 's> = Query<
@@ -38,6 +55,7 @@ pub type MissingBodyQuery<'w, 's> = Query<
         &'static RigidBody,
         Option<&'static BodySettings>,
         Option<&'static Transform>,
+        Option<&'static ChildOf>,
         Option<&'static LinearVelocity>,
         Option<&'static AngularVelocity>,
     ),
@@ -50,28 +68,13 @@ pub type MissingShapeQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        Option<&'static BoxdddBody>,
+        Has<RigidBody>,
         Option<&'static ChildOf>,
         &'static Collider,
         Option<&'static PhysicsMaterial>,
         Option<&'static Transform>,
     ),
     Without<BoxdddShape>,
->;
-
-/// Query used by [`cleanup_removed_colliders`] for tracked native shapes.
-pub type TrackedShapeQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static BoxdddShape,
-        Option<&'static Collider>,
-        Option<&'static PhysicsMaterial>,
-        Option<&'static Transform>,
-        Option<&'static BoxdddBody>,
-        Option<&'static ChildOf>,
-    ),
 >;
 
 /// Query used by [`apply_body_controls`] for runtime body inputs.
@@ -81,11 +84,18 @@ pub type BodyControlQuery<'w, 's> = Query<
     (
         Entity,
         &'static BoxdddBody,
+        Option<&'static RigidBody>,
         Option<&'static LinearVelocity>,
         Option<&'static AngularVelocity>,
         Option<&'static ExternalForce>,
         Option<&'static ExternalImpulse>,
     ),
+    Or<(
+        With<LinearVelocity>,
+        With<AngularVelocity>,
+        With<ExternalForce>,
+        With<ExternalImpulse>,
+    )>,
 >;
 
 /// Query used by [`sync_bevy_transforms_to_boxddd`] for Bevy-authored transforms.
@@ -95,7 +105,8 @@ pub type BevyToPhysicsBodyQuery<'w, 's> = Query<
     (
         Entity,
         &'static BoxdddBody,
-        &'static Transform,
+        Option<&'static Transform>,
+        Option<&'static ChildOf>,
         Option<&'static TransformSyncMode>,
         Option<&'static RigidBody>,
     ),
@@ -108,10 +119,11 @@ pub type PhysicsToBevyBodyQuery<'w, 's> = Query<
     (
         Entity,
         &'static BoxdddBody,
-        &'static mut Transform,
+        Option<&'static ChildOf>,
         Option<&'static TransformSyncMode>,
         Option<&'static RigidBody>,
     ),
+    With<Transform>,
 >;
 
 /// Message writers used to publish one coherent advanced physics step.
@@ -133,73 +145,49 @@ pub fn create_missing_bodies(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: MissingBodyQuery,
+    hierarchy: PoseHierarchy,
 ) {
-    if context.world().is_none() {
+    let Some(foundation) = context.foundation() else {
         return;
-    }
-    let foundation = context
-        .foundation()
-        .expect("a live physics context pairs its World with a Foundation");
+    };
 
-    for (entity, rigid_body, body_settings, transform, linear_velocity, angular_velocity) in &bodies
+    let mut chain = Vec::new();
+    for (entity, rigid_body, body_settings, transform, parent, linear_velocity, angular_velocity) in
+        &bodies
     {
-        let body_settings = body_settings.copied().unwrap_or_default();
-        if let Err(error) = body_settings.validate() {
-            report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::CreateBody,
-                    entity: Some(entity),
-                    error,
-                },
-            );
+        // A retryable destruction failure can outlive its ECS handle. Never
+        // overwrite the forward mapping while the old object is still owned.
+        if context.registry.body_id(entity).is_some() {
             continue;
         }
-
-        let mut def = foundation
-            .body_def_builder()
-            .body_type((*rigid_body).into());
-        def = def
-            .gravity_scale(body_settings.gravity_scale)
-            .bullet(body_settings.bullet);
-
-        if let Some(transform) = transform {
-            let rotation = match to_boxddd_quat(transform.rotation) {
-                Ok(rotation) => rotation,
-                Err(error) => {
-                    report_error(
-                        &settings,
-                        &mut errors,
-                        BoxdddErrorMessage {
-                            operation: BoxdddOperation::CreateBody,
-                            entity: Some(entity),
-                            error,
-                        },
-                    );
-                    continue;
-                }
-            };
-            def = def
-                .position(to_boxddd_pos(transform.translation))
-                .rotation(rotation);
-        }
-
-        if let Some(linear_velocity) = linear_velocity {
-            def = def.linear_velocity(to_boxddd_vec3(linear_velocity.0));
-        }
-
-        if let Some(angular_velocity) = angular_velocity {
-            def = def.angular_velocity(to_boxddd_vec3(angular_velocity.0));
-        }
-
-        let result = def
-            .build()
-            .and_then(|def| context.world_mut().expect("checked above").create_body(def));
+        let body_settings = body_settings.copied().unwrap_or_default();
+        let result = (|| {
+            let mut def = foundation.body_def();
+            def.body_type = (*rigid_body).into();
+            body_settings.apply_to_definition(&mut def)?;
+            let pose = authored_pose(
+                transform.copied().unwrap_or_default(),
+                parent,
+                &hierarchy,
+                &mut chain,
+            )?;
+            def.rotation = pose.q;
+            def.position = pose.p;
+            if let Some(velocity) = linear_velocity {
+                def.linear_velocity = to_boxddd_vec3(velocity.0);
+            }
+            if let Some(velocity) = angular_velocity {
+                def.angular_velocity = to_boxddd_vec3(velocity.0);
+            }
+            context
+                .world_mut()
+                .expect("live physics context")
+                .create_body(def)
+        })();
 
         match result {
             Ok(body_id) => {
-                context.insert_body(entity, body_id);
+                context.registry.insert_body(entity, body_id, body_settings);
                 commands.entity(entity).insert(BoxdddBody(body_id));
             }
             Err(error) => report_error(
@@ -220,20 +208,112 @@ pub fn apply_body_settings(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    bodies: Query<(Entity, &BoxdddBody, &BodySettings), Changed<BodySettings>>,
+    bodies: Query<(Entity, &BoxdddBody, Option<&BodySettings>), Allow<Disabled>>,
 ) {
-    if context.world().is_none() {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
+        return;
+    };
+    for (entity, body, body_settings) in &bodies {
+        let Some(entry) = registry.body_mut(entity, body.id()) else {
+            continue;
+        };
+        let requested = body_settings.copied().unwrap_or_default();
+        if entry.settings == requested {
+            continue;
+        }
+        let result = world
+            .body_mut(body.id())
+            .and_then(|body| requested.apply_to_existing_body(body));
+        if result.is_ok() {
+            entry.settings = requested;
+        }
+        apply_control_result(&settings, &mut errors, entity, result);
+    }
+}
+
+/// Body type requests, including changes made while the body is disabled.
+pub type ChangedBodyTypes<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static BoxdddBody, &'static RigidBody),
+    (
+        Or<(Changed<RigidBody>, Changed<BoxdddBody>)>,
+        Allow<Disabled>,
+    ),
+>;
+
+/// Collider declarations that constrain body types even during shape rebuilds.
+pub type DeclaredColliders<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Collider,
+        Has<RigidBody>,
+        Option<&'static ChildOf>,
+    ),
+    Allow<Disabled>,
+>;
+
+/// Updates existing native bodies in place before applying inputs or stepping.
+/// Failed requests are retried after collider cleanup on each fixed tick until
+/// the requested type changes, the transition succeeds, or the body is removed.
+pub fn apply_body_types(
+    mut context: NonSendMut<BoxdddPhysicsContext>,
+    settings: Res<BoxdddPhysicsSettings>,
+    mut errors: MessageWriter<BoxdddErrorMessage>,
+    bodies: ChangedBodyTypes,
+    colliders: DeclaredColliders,
+) {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
+        return;
+    };
+    // A newer request supersedes an incompatible one before either is applied.
+    for (entity, body, kind) in &bodies {
+        if registry.body_id(entity) != Some(body.id()) {
+            continue;
+        }
+        if world.body_type(body.id()).ok() != Some((*kind).into()) {
+            registry
+                .pending_body_types
+                .insert(entity, (body.id(), *kind));
+        } else {
+            registry.pending_body_types.remove(&entity);
+        }
+    }
+    if registry.pending_body_types.is_empty() {
         return;
     }
 
-    for (entity, body, body_settings) in &bodies {
-        let result = apply_body_settings_to_world(
-            context.world_mut().expect("checked above"),
-            body.0,
-            *body_settings,
-        );
-        apply_control_result(&settings, &mut errors, entity, result);
+    // Cleanup can detach a shape until create_missing_shapes runs later this tick.
+    // Use the declared owner even when the native body temporarily has no shapes.
+    let mut static_only_bodies = EntityHashSet::default();
+    for (entity, collider, has_own_rigid_body, parent) in &colliders {
+        if !collider.requires_static_body() {
+            continue;
+        }
+        if has_own_rigid_body {
+            static_only_bodies.insert(entity);
+        } else if let Some(parent) = parent {
+            static_only_bodies.insert(parent.parent());
+        }
     }
+
+    let mut pending = std::mem::take(&mut registry.pending_body_types);
+    pending.retain(|&entity, &mut (id, kind)| {
+        let result = if kind != RigidBody::Static && static_only_bodies.contains(&entity) {
+            Err(invalid_combination("body.type"))
+        } else {
+            world.set_body_type(id, kind.into())
+        };
+        if result.is_ok() {
+            registry.invalidate_synced_pose(entity, id);
+            return false;
+        }
+        apply_control_result(&settings, &mut errors, entity, result);
+        true
+    });
+    registry.pending_body_types = pending;
 }
 
 /// Creates native Box3D shapes for entities with [`Collider`] but no [`BoxdddShape`].
@@ -245,57 +325,48 @@ pub fn create_missing_shapes(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     colliders: MissingShapeQuery,
-    bodies: Query<&BoxdddBody>,
 ) {
-    if context.world().is_none() {
+    let Some(foundation) = context.foundation() else {
         return;
-    }
-    let foundation = context
-        .foundation()
-        .expect("a live physics context pairs its World with a Foundation");
+    };
 
-    for (entity, own_body, parent, collider, material, transform) in &colliders {
-        let (body_entity, body) = match resolve_collider_body(entity, own_body, parent, &bodies) {
-            Ok(body) => body,
-            Err(error) => {
-                report_error(
-                    &settings,
-                    &mut errors,
-                    BoxdddErrorMessage {
-                        operation: BoxdddOperation::CreateShape,
-                        entity: Some(entity),
-                        error,
-                    },
-                );
-                continue;
-            }
-        };
-        let local_transform = if own_body.is_some() {
-            ShapeLocalTransform::IDENTITY
-        } else {
-            ShapeLocalTransform::from_transform(transform)
-        };
-        let descriptor = ShapeDescriptor {
-            collider: *collider,
-            material: material.copied().unwrap_or_default(),
-            local_transform,
-        };
-        let result = collider
-            .validate()
-            .and_then(|()| descriptor.material.shape_def(foundation))
-            .and_then(|shape_def| {
-                create_shape(
-                    context.world_mut().expect("checked above"),
-                    body.0,
-                    descriptor.collider,
-                    descriptor.local_transform,
-                    &shape_def,
-                )
-            });
+    for (entity, has_own_rigid_body, parent, collider, material, transform) in &colliders {
+        if context.registry.shape_id(entity).is_some() {
+            continue;
+        }
+        let own_body = context.registry.body_id(entity);
+        let body =
+            match resolve_collider_body(has_own_rigid_body, own_body, parent, &context.registry) {
+                Ok(body) => body,
+                Err(error) => {
+                    report_error(
+                        &settings,
+                        &mut errors,
+                        BoxdddErrorMessage {
+                            operation: BoxdddOperation::CreateShape,
+                            entity: Some(entity),
+                            error,
+                        },
+                    );
+                    continue;
+                }
+            };
+        let descriptor = shape_descriptor(own_body, *collider, material, transform);
+        let result = collider.validate().and_then(|()| {
+            create_shape(
+                context.world_mut().expect("live physics context"),
+                body,
+                descriptor.collider,
+                descriptor.local_transform,
+                &descriptor.material.shape_def(foundation),
+            )
+        });
 
         match result {
             Ok(shape_id) => {
-                context.insert_shape(entity, body_entity, descriptor, shape_id);
+                context
+                    .registry
+                    .insert_shape(entity, body, descriptor, shape_id);
                 commands.entity(entity).insert(BoxdddShape(shape_id));
             }
             Err(error) => report_error(
@@ -318,25 +389,31 @@ pub fn create_missing_joints(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     joints: Query<(Entity, &JointTarget, &Joint), Without<BoxdddJoint>>,
-    bodies: Query<&BoxdddBody>,
 ) {
     if context.world().is_none() {
         return;
     }
 
     for (entity, target, joint) in &joints {
-        let result = resolve_joint_bodies(target, &bodies).and_then(|(body_a, body_b)| {
-            create_joint(
-                context.world_mut().expect("checked above"),
-                body_a,
-                body_b,
-                *joint,
-            )
-        });
+        if context.registry.joint_id(entity).is_some() {
+            continue;
+        }
+        let result =
+            resolve_joint_bodies(target, &context.registry).and_then(|[body_a, body_b]| {
+                create_joint(
+                    context.world_mut().expect("live physics context"),
+                    body_a,
+                    body_b,
+                    *joint,
+                )
+                .map(|id| (id, [body_a, body_b]))
+            });
 
         match result {
-            Ok(joint_id) => {
-                context.insert_joint(entity, target.body_a, target.body_b, *joint, joint_id);
+            Ok((joint_id, endpoints)) => {
+                context
+                    .registry
+                    .insert_joint(entity, endpoints, *joint, joint_id);
                 commands.entity(entity).insert(BoxdddJoint(joint_id));
             }
             Err(error) => report_error(
@@ -352,303 +429,52 @@ pub fn create_missing_joints(
     }
 }
 
-/// Destroys or recreates native shapes when collider entities are removed or changed.
-pub fn cleanup_removed_colliders(
-    mut commands: Commands,
-    mut context: NonSendMut<BoxdddPhysicsContext>,
-    settings: Res<BoxdddPhysicsSettings>,
-    mut errors: MessageWriter<BoxdddErrorMessage>,
-    shapes: TrackedShapeQuery,
-    bodies: Query<&BoxdddBody>,
-) {
-    if context.world().is_none() {
-        return;
-    }
-
-    let stale_shape_entities = context
-        .entity_to_shape
-        .iter()
-        .filter_map(|(entity, shape_id)| {
-            shapes.get(*entity).is_err().then_some((*entity, *shape_id))
-        })
-        .collect::<Vec<_>>();
-
-    for (entity, shape_id) in stale_shape_entities {
-        let result = context
-            .world_mut()
-            .expect("checked above")
-            .destroy_shape(shape_id, true);
-
-        match result {
-            Ok(()) => {
-                context.remove_shape(entity, shape_id);
-            }
-            Err(error) => report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::DestroyShape,
-                    entity: Some(entity),
-                    error,
-                },
-            ),
-        }
-    }
-
-    for (entity, shape, collider, material, transform, own_body, parent) in &shapes {
-        let current_body_entity = collider
-            .is_some()
-            .then(|| {
-                resolve_collider_body(entity, own_body, parent, &bodies)
-                    .ok()
-                    .map(|(entity, _)| entity)
-            })
-            .flatten();
-        let tracked_body_entity = context.shape_body_entity(entity);
-        let local_transform = if own_body.is_some() {
+fn shape_descriptor(
+    own_body: Option<BodyId>,
+    collider: Collider,
+    material: Option<&PhysicsMaterial>,
+    transform: Option<&Transform>,
+) -> ShapeDescriptor {
+    ShapeDescriptor {
+        collider,
+        material: material.copied().unwrap_or_default(),
+        local_transform: if own_body.is_some() {
             ShapeLocalTransform::IDENTITY
         } else {
             ShapeLocalTransform::from_transform(transform)
-        };
-        let current_descriptor = collider.map(|collider| ShapeDescriptor {
-            collider: *collider,
-            material: material.copied().unwrap_or_default(),
-            local_transform,
-        });
-        let tracked_descriptor = context.shape_descriptor(entity);
-
-        if collider.is_some()
-            && current_body_entity.is_some()
-            && current_body_entity == tracked_body_entity
-            && current_descriptor == tracked_descriptor
-        {
-            continue;
-        }
-
-        let result = context
-            .world_mut()
-            .expect("checked above")
-            .destroy_shape(shape.0, true);
-
-        match result {
-            Ok(()) => {
-                context.remove_shape(entity, shape.0);
-                commands.entity(entity).remove::<BoxdddShape>();
-            }
-            Err(error) => report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::DestroyShape,
-                    entity: Some(entity),
-                    error,
-                },
-            ),
-        }
+        },
     }
 }
 
-/// Destroys or recreates native joints when joint entities are removed or changed.
-pub fn cleanup_removed_joints(
-    mut commands: Commands,
-    mut context: NonSendMut<BoxdddPhysicsContext>,
-    settings: Res<BoxdddPhysicsSettings>,
-    mut errors: MessageWriter<BoxdddErrorMessage>,
-    joints: Query<(Entity, &BoxdddJoint, Option<&JointTarget>, Option<&Joint>)>,
-    bodies: Query<&BoxdddBody>,
-) {
-    if context.world().is_none() {
-        return;
-    }
-
-    let stale_joint_entities = context
-        .entity_to_joint
-        .iter()
-        .filter_map(|(entity, joint_id)| {
-            joints.get(*entity).is_err().then_some((*entity, *joint_id))
-        })
-        .collect::<Vec<_>>();
-
-    for (entity, joint_id) in stale_joint_entities {
-        let result = context
-            .world_mut()
-            .expect("checked above")
-            .destroy_joint(joint_id, true);
-
-        match result {
-            Ok(()) => {
-                context.remove_joint(entity, joint_id);
-            }
-            Err(error) => report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::DestroyJoint,
-                    entity: Some(entity),
-                    error,
-                },
-            ),
-        }
-    }
-
-    for (entity, joint_id, target, joint) in &joints {
-        let current_target = target.map(|target| (target.body_a, target.body_b));
-        let tracked_target = context.joint_body_entities(entity);
-        let tracked_joint = context.joint_descriptor(entity);
-        let endpoints_exist = target
-            .map(|target| bodies.get(target.body_a).is_ok() && bodies.get(target.body_b).is_ok())
-            .unwrap_or(false);
-
-        if joint.is_some()
-            && current_target.is_some()
-            && current_target == tracked_target
-            && joint.copied() == tracked_joint
-            && endpoints_exist
-        {
-            continue;
-        }
-
-        let result = context
-            .world_mut()
-            .expect("checked above")
-            .destroy_joint(joint_id.0, true);
-
-        match result {
-            Ok(()) => {
-                context.remove_joint(entity, joint_id.0);
-                commands.entity(entity).remove::<BoxdddJoint>();
-            }
-            Err(error) => report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::DestroyJoint,
-                    entity: Some(entity),
-                    error,
-                },
-            ),
-        }
-    }
-}
-
-/// Destroys native bodies when their Bevy body entities are removed.
-///
-/// Shapes and joints owned by the removed body are detached from their Bevy entities too.
-pub fn cleanup_removed_bodies(
-    mut commands: Commands,
-    mut context: NonSendMut<BoxdddPhysicsContext>,
-    settings: Res<BoxdddPhysicsSettings>,
-    mut errors: MessageWriter<BoxdddErrorMessage>,
-    bodies: Query<(), With<BoxdddBody>>,
-    shapes: Query<Option<&BoxdddShape>>,
-    joints: Query<Option<&BoxdddJoint>>,
-) {
-    if context.world().is_none() {
-        return;
-    }
-
-    let stale = context
-        .entity_to_body
-        .iter()
-        .filter_map(|(entity, body_id)| bodies.get(*entity).is_err().then_some((*entity, *body_id)))
-        .map(|(entity, body_id)| {
-            let shapes = context
-                .shape_to_body_entity
-                .iter()
-                .filter_map(|(shape_entity, body_entity)| {
-                    (*body_entity == entity)
-                        .then(|| {
-                            shapes
-                                .get(*shape_entity)
-                                .ok()
-                                .flatten()
-                                .copied()
-                                .map(|shape| (*shape_entity, shape))
-                        })
-                        .flatten()
-                })
-                .collect::<Vec<_>>();
-            let joints = context
-                .joint_to_body_entities
-                .iter()
-                .filter_map(|(joint_entity, (body_a, body_b))| {
-                    (*body_a == entity || *body_b == entity)
-                        .then(|| {
-                            joints
-                                .get(*joint_entity)
-                                .ok()
-                                .flatten()
-                                .copied()
-                                .map(|joint| (*joint_entity, joint))
-                        })
-                        .flatten()
-                })
-                .collect::<Vec<_>>();
-            (entity, body_id, shapes, joints)
-        })
-        .collect::<Vec<_>>();
-
-    for (entity, body_id, shapes, joints) in stale {
-        let result = context
-            .world_mut()
-            .expect("checked above")
-            .destroy_body(body_id);
-
-        match result {
-            Ok(()) => {
-                context.remove_body(entity, body_id);
-                for (shape_entity, _) in shapes {
-                    commands.entity(shape_entity).remove::<BoxdddShape>();
-                }
-                for (joint_entity, _) in joints {
-                    commands.entity(joint_entity).remove::<BoxdddJoint>();
-                }
-            }
-            Err(error) => report_error(
-                &settings,
-                &mut errors,
-                BoxdddErrorMessage {
-                    operation: BoxdddOperation::DestroyBody,
-                    entity: Some(entity),
-                    error,
-                },
-            ),
-        }
-    }
-}
-
-fn resolve_collider_body<'a>(
-    collider_entity: Entity,
-    own_body: Option<&'a BoxdddBody>,
+fn resolve_collider_body(
+    has_own_rigid_body: bool,
+    own_body: Option<BodyId>,
     parent: Option<&ChildOf>,
-    bodies: &'a Query<'_, '_, &BoxdddBody>,
-) -> boxddd::Result<(Entity, &'a BoxdddBody)> {
-    if let Some(body) = own_body {
-        return Ok((collider_entity, body));
+    registry: &PhysicsRegistry,
+) -> boxddd::Result<BodyId> {
+    if has_own_rigid_body {
+        return own_body.ok_or_else(|| invalid_combination("collider.body"));
     }
-
-    let parent = parent
-        .map(ChildOf::parent)
-        .ok_or_else(|| invalid_combination("collider.parent"))?;
-    let body = bodies
-        .get(parent)
-        .map_err(|_| invalid_combination("collider.parent"))?;
-    Ok((parent, body))
+    parent
+        .and_then(|link| registry.body_id(link.parent()))
+        .ok_or_else(|| invalid_combination("collider.parent"))
 }
 
 fn resolve_joint_bodies(
     target: &JointTarget,
-    bodies: &Query<'_, '_, &BoxdddBody>,
-) -> boxddd::Result<(BodyId, BodyId)> {
-    let body_a = bodies
-        .get(target.body_a)
-        .map_err(|_| invalid_combination("joint.target.body_a"))?
-        .0;
-    let body_b = bodies
-        .get(target.body_b)
-        .map_err(|_| invalid_combination("joint.target.body_b"))?
-        .0;
-    Ok((body_a, body_b))
+    registry: &PhysicsRegistry,
+) -> boxddd::Result<[BodyId; 2]> {
+    let body_a = registry
+        .body_id(target.body_a)
+        .ok_or_else(|| invalid_combination("joint.target.body_a"))?;
+    let body_b = registry
+        .body_id(target.body_b)
+        .ok_or_else(|| invalid_combination("joint.target.body_b"))?;
+    Ok([body_a, body_b])
+}
+
+fn step_inputs_ready(world: &boxddd::World, time_step: f32, sub_step_count: i32) -> bool {
+    world.check_step_ready(time_step, sub_step_count).is_ok()
 }
 
 /// Applies velocity, force, and one-shot impulse components to native bodies.
@@ -658,21 +484,26 @@ pub fn apply_body_controls(
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     controls: BodyControlQuery,
+    time: Res<Time<Fixed>>,
 ) {
-    if context.world().is_none() {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
+        return;
+    };
+    // step_world reports the rejection. Leave all inputs pending for a valid tick.
+    if !step_inputs_ready(world, time.delta_secs(), settings.sub_step_count) {
         return;
     }
 
-    for (entity, body, linear_velocity, angular_velocity, force, impulse) in &controls {
+    for (entity, body, kind, linear_velocity, angular_velocity, force, impulse) in &controls {
+        if registry.body_id(entity) != Some(body.id()) {
+            continue;
+        }
         if let Some(linear_velocity) = linear_velocity {
             apply_control_result(
                 &settings,
                 &mut errors,
                 entity,
-                context
-                    .world_mut()
-                    .expect("checked above")
-                    .set_body_linear_velocity(body.0, to_boxddd_vec3(linear_velocity.0)),
+                world.set_body_linear_velocity(body.id(), to_boxddd_vec3(linear_velocity.0)),
             );
         }
 
@@ -681,79 +512,163 @@ pub fn apply_body_controls(
                 &settings,
                 &mut errors,
                 entity,
-                context
-                    .world_mut()
-                    .expect("checked above")
-                    .set_body_angular_velocity(body.0, to_boxddd_vec3(angular_velocity.0)),
+                world.set_body_angular_velocity(body.id(), to_boxddd_vec3(angular_velocity.0)),
             );
+        }
+
+        // Box3D ignores forces and impulses on non-dynamic bodies even on success.
+        // Also defer when RigidBody switched to Dynamic after Reconcile and the native
+        // body has not transitioned yet.
+        let awaiting_dynamic =
+            registry
+                .pending_body_types
+                .get(&entity)
+                .is_some_and(|&(pending_id, target)| {
+                    pending_id == body.id() && target == RigidBody::Dynamic
+                })
+                || (kind == Some(&RigidBody::Dynamic)
+                    && matches!(world.body_type(body.id()), Ok(ty) if ty != BodyType::Dynamic));
+        if awaiting_dynamic {
+            continue;
         }
 
         if let Some(force) = force {
             let result = match force.point {
-                Some(point) => context.world_mut().expect("checked above").apply_force(
-                    body.0,
+                Some(point) => world.apply_force(
+                    body.id(),
                     to_boxddd_vec3(force.force),
                     to_boxddd_pos(point),
                     force.wake,
                 ),
-                None => context
-                    .world_mut()
-                    .expect("checked above")
-                    .apply_force_to_center(body.0, to_boxddd_vec3(force.force), force.wake),
+                None => {
+                    world.apply_force_to_center(body.id(), to_boxddd_vec3(force.force), force.wake)
+                }
             };
             apply_control_result(&settings, &mut errors, entity, result);
         }
 
         if let Some(impulse) = impulse {
             let result = match impulse.point {
-                Some(point) => context
-                    .world_mut()
-                    .expect("checked above")
-                    .apply_linear_impulse(
-                        body.0,
-                        to_boxddd_vec3(impulse.impulse),
-                        to_boxddd_pos(point),
-                        impulse.wake,
-                    ),
-                None => context
-                    .world_mut()
-                    .expect("checked above")
-                    .apply_linear_impulse_to_center(
-                        body.0,
-                        to_boxddd_vec3(impulse.impulse),
-                        impulse.wake,
-                    ),
+                Some(point) => world.apply_linear_impulse(
+                    body.id(),
+                    to_boxddd_vec3(impulse.impulse),
+                    to_boxddd_pos(point),
+                    impulse.wake,
+                ),
+                None => world.apply_linear_impulse_to_center(
+                    body.id(),
+                    to_boxddd_vec3(impulse.impulse),
+                    impulse.wake,
+                ),
             };
+            if result.is_ok() {
+                commands.entity(entity).remove::<ExternalImpulse>();
+            }
             apply_control_result(&settings, &mut errors, entity, result);
-            commands.entity(entity).remove::<ExternalImpulse>();
         }
     }
 }
 
-/// Writes Bevy transforms into Box3D for bodies using [`TransformSyncMode::BevyToPhysics`].
+// Walk current locals instead of relying on GlobalTransform propagation in
+// PostUpdate. Grouping entities without a Transform contribute the identity.
+fn parent_world(
+    parent: Option<&ChildOf>,
+    hierarchy: &PoseHierarchy,
+    chain: &mut Vec<(Entity, Transform)>,
+    simulated: impl Fn(Entity) -> boxddd::Result<Option<Transform>>,
+) -> boxddd::Result<Transform> {
+    chain.clear();
+    let mut cursor = parent.map(ChildOf::parent);
+    while let Some(entity) = cursor {
+        if chain.iter().any(|&(ancestor, _)| ancestor == entity) {
+            return Err(invalid_combination("body.parent.cycle"));
+        }
+        let (transform, next) = hierarchy
+            .get(entity)
+            .map_err(|_| invalid_combination("body.parent"))?;
+        chain.push((entity, transform.copied().unwrap_or_default()));
+        cursor = next.map(ChildOf::parent);
+    }
+
+    let mut world = Transform::IDENTITY;
+    for &(entity, local) in chain.iter().rev() {
+        let scale = world.scale * local.scale;
+        if !local.scale.is_finite()
+            || local.scale.x <= 0.0
+            || local.scale != Vec3::splat(local.scale.x)
+            || !scale.is_finite()
+            || scale.x <= 0.0
+        {
+            return Err(invalid_combination("body.parent.scale"));
+        }
+        // A simulated ancestor may still have last tick's local transform.
+        world = if let Some(pose) = simulated(entity)? {
+            pose.with_scale(scale)
+        } else {
+            to_boxddd_quat(local.rotation)?;
+            world * local
+        };
+        if !world.translation.is_finite() {
+            return Err(invalid_combination("body.parent.translation"));
+        }
+    }
+    Ok(world)
+}
+
+fn authored_pose(
+    local: Transform,
+    parent: Option<&ChildOf>,
+    hierarchy: &PoseHierarchy,
+    chain: &mut Vec<(Entity, Transform)>,
+) -> boxddd::Result<boxddd::WorldTransform> {
+    if parent.is_none() {
+        return to_boxddd_world_transform(local);
+    }
+    let parent = parent_world(parent, hierarchy, chain, |_| Ok(None))?;
+    to_boxddd_world_transform(parent * local)
+}
+
+/// Writes changed Bevy world poses into Box3D for Bevy-authored bodies.
 pub fn sync_bevy_transforms_to_boxddd(
     mut context: NonSendMut<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
     bodies: BevyToPhysicsBodyQuery,
+    hierarchy: PoseHierarchy,
+    time: Res<Time<Fixed>>,
 ) {
-    if context.world().is_none() {
+    let Some((world, registry)) = context.world_and_registry_mut() else {
+        return;
+    };
+    if !step_inputs_ready(world, time.delta_secs(), settings.sub_step_count) {
         return;
     }
 
-    for (entity, body, transform, sync_mode, rigid_body) in &bodies {
-        if effective_sync_mode(sync_mode, rigid_body) != TransformSyncMode::BevyToPhysics {
+    let mut chain = Vec::new();
+    for (entity, body, transform, parent, sync_mode, rigid_body) in &bodies {
+        let mode = effective_sync_mode(world, registry, entity, sync_mode, rigid_body);
+        let Some(entry) = registry.body_mut(entity, body.id()) else {
+            continue;
+        };
+        if mode != TransformSyncMode::BevyToPhysics || (transform.is_none() && parent.is_none()) {
+            entry.synced_pose = None;
             continue;
         }
-
-        let result = to_boxddd_quat(transform.rotation).and_then(|rotation| {
-            context
-                .world_mut()
-                .expect("checked above")
-                .set_body_transform(body.0, to_boxddd_pos(transform.translation), rotation)
+        let result = authored_pose(
+            transform.copied().unwrap_or_default(),
+            parent,
+            &hierarchy,
+            &mut chain,
+        )
+        .and_then(|pose| {
+            if entry.synced_pose != Some(pose) {
+                world.set_body_transform(body.id(), pose.p, pose.q)?;
+                entry.synced_pose = Some(pose);
+            }
+            Ok(())
         });
-
         if let Err(error) = result {
+            entry.synced_pose = None;
             report_error(
                 &settings,
                 &mut errors,
@@ -778,7 +693,7 @@ pub fn step_world(
         return;
     };
 
-    match world.step_outcome(time.delta_secs(), settings.sub_step_count) {
+    match world.step(time.delta_secs(), settings.sub_step_count) {
         Ok(outcome) => {
             context.last_step_failed = false;
             context.pending_step_error = outcome.into_result().err();
@@ -792,7 +707,7 @@ pub fn step_world(
 
 /// Publishes body, contact, and sensor messages produced by the last advanced step.
 pub fn publish_physics_messages(
-    context: NonSendMut<BoxdddPhysicsContext>,
+    context: NonSend<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut messages: PhysicsMessageWriters,
 ) {
@@ -804,18 +719,8 @@ pub fn publish_physics_messages(
         return;
     };
 
-    match world.body_events() {
-        Ok(events) => {
-            for event in events {
-                messages.body_moves.write(BoxdddBodyMoveMessage {
-                    body_id: event.body_id,
-                    entity: context.body_entity(event.body_id),
-                    transform: event.transform,
-                    fell_asleep: event.fell_asleep,
-                });
-            }
-        }
-        Err(error) => report_error(
+    let mut read_error = |error| {
+        report_error(
             &settings,
             &mut messages.errors,
             BoxdddErrorMessage {
@@ -823,112 +728,192 @@ pub fn publish_physics_messages(
                 entity: None,
                 error,
             },
-        ),
-    }
-
-    match world.contact_events() {
-        Ok(events) => {
-            for event in events.begin {
-                messages.contact_begin.write(BoxdddContactBeginMessage {
-                    shape_a: event.shape_a,
-                    shape_b: event.shape_b,
-                    entity_a: context.shape_entity(event.shape_a),
-                    entity_b: context.shape_entity(event.shape_b),
-                    contact_id: event.contact_id,
-                });
-            }
-
-            for event in events.end {
-                messages.contact_end.write(BoxdddContactEndMessage {
-                    shape_a: event.shape_a,
-                    shape_b: event.shape_b,
-                    entity_a: context.shape_entity(event.shape_a),
-                    entity_b: context.shape_entity(event.shape_b),
-                    contact_id: event.contact_id,
-                });
-            }
-
-            for event in events.hit {
-                messages.contact_hit.write(BoxdddContactHitMessage {
-                    shape_a: event.shape_a,
-                    shape_b: event.shape_b,
-                    entity_a: context.shape_entity(event.shape_a),
-                    entity_b: context.shape_entity(event.shape_b),
-                    contact_id: event.contact_id,
-                    point: event.point,
-                    normal: event.normal,
-                    approach_speed: event.approach_speed,
-                    user_material_id_a: event.user_material_id_a,
-                    user_material_id_b: event.user_material_id_b,
-                });
-            }
-        }
-        Err(error) => report_error(
-            &settings,
-            &mut messages.errors,
-            BoxdddErrorMessage {
-                operation: BoxdddOperation::ReadEvents,
-                entity: None,
-                error,
+        );
+    };
+    let body = world.with_body_events_view(|events| {
+        publish_events(events, &mut messages.body_moves, &mut read_error, |event| {
+            let body_id = event.body_id()?;
+            Ok(BoxdddBodyMoveMessage {
+                body_id,
+                entity: context.body_entity(body_id),
+                transform: event.transform(),
+                fell_asleep: event.fell_asleep(),
+            })
+        });
+    });
+    let contact = world.with_contact_events_view(|begin, end, hit| {
+        publish_events(
+            begin,
+            &mut messages.contact_begin,
+            &mut read_error,
+            |event| {
+                let shape_a = event.shape_a()?;
+                let shape_b = event.shape_b()?;
+                Ok(BoxdddContactBeginMessage {
+                    shape_a,
+                    shape_b,
+                    entity_a: context.shape_entity(shape_a),
+                    entity_b: context.shape_entity(shape_b),
+                    contact_id: event.contact_id()?,
+                })
             },
-        ),
-    }
+        );
 
-    match world.sensor_events() {
-        Ok(events) => {
-            for event in events.begin {
-                messages.sensor_begin.write(BoxdddSensorBeginMessage {
-                    sensor_shape: event.sensor_shape,
-                    visitor_shape: event.visitor_shape,
-                    sensor_entity: context.shape_entity(event.sensor_shape),
-                    visitor_entity: context.shape_entity(event.visitor_shape),
-                });
-            }
+        publish_events(end, &mut messages.contact_end, &mut read_error, |event| {
+            let shape_a = event.shape_a()?;
+            let shape_b = event.shape_b()?;
+            Ok(BoxdddContactEndMessage {
+                shape_a,
+                shape_b,
+                entity_a: context.shape_entity(shape_a),
+                entity_b: context.shape_entity(shape_b),
+                contact_id: event.contact_id()?,
+            })
+        });
 
-            for event in events.end {
-                messages.sensor_end.write(BoxdddSensorEndMessage {
-                    sensor_shape: event.sensor_shape,
-                    visitor_shape: event.visitor_shape,
-                    sensor_entity: context.shape_entity(event.sensor_shape),
-                    visitor_entity: context.shape_entity(event.visitor_shape),
-                });
-            }
-        }
-        Err(error) => report_error(
-            &settings,
-            &mut messages.errors,
-            BoxdddErrorMessage {
-                operation: BoxdddOperation::ReadEvents,
-                entity: None,
-                error,
+        publish_events(hit, &mut messages.contact_hit, &mut read_error, |event| {
+            let shape_a = event.shape_a()?;
+            let shape_b = event.shape_b()?;
+            Ok(BoxdddContactHitMessage {
+                shape_a,
+                shape_b,
+                entity_a: context.shape_entity(shape_a),
+                entity_b: context.shape_entity(shape_b),
+                contact_id: event.contact_id()?,
+                point: event.point(),
+                normal: event.normal(),
+                approach_speed: event.approach_speed(),
+                user_material_id_a: event.user_material_id_a(),
+                user_material_id_b: event.user_material_id_b(),
+            })
+        });
+    });
+    let sensor = world.with_sensor_events_view(|begin, end| {
+        publish_events(
+            begin,
+            &mut messages.sensor_begin,
+            &mut read_error,
+            |event| {
+                let sensor_shape = event.sensor_shape()?;
+                let visitor_shape = event.visitor_shape()?;
+                Ok(BoxdddSensorBeginMessage {
+                    sensor_shape,
+                    visitor_shape,
+                    sensor_entity: context.shape_entity(sensor_shape),
+                    visitor_entity: context.shape_entity(visitor_shape),
+                })
             },
-        ),
+        );
+
+        publish_events(end, &mut messages.sensor_end, &mut read_error, |event| {
+            let sensor_shape = event.sensor_shape()?;
+            let visitor_shape = event.visitor_shape()?;
+            Ok(BoxdddSensorEndMessage {
+                sensor_shape,
+                visitor_shape,
+                sensor_entity: context.shape_entity(sensor_shape),
+                visitor_entity: context.shape_entity(visitor_shape),
+            })
+        });
+    });
+    for result in [body, contact, sensor] {
+        if let Err(error) = result {
+            read_error(error);
+        }
     }
+}
+
+// Resolve each entry independently. An ambiguous retired handle must not
+// discard the rest of the view, including subsequent event kinds.
+fn publish_events<E, M: Message>(
+    events: impl Iterator<Item = E>,
+    writer: &mut MessageWriter<M>,
+    read_error: &mut impl FnMut(boxddd::Error),
+    resolve: impl Fn(E) -> boxddd::Result<M>,
+) {
+    for event in events {
+        match resolve(event) {
+            Ok(message) => {
+                writer.write(message);
+            }
+            Err(error) => read_error(error),
+        }
+    }
+}
+
+fn is_active_physics_body(
+    context: &BoxdddPhysicsContext,
+    entity: Entity,
+    id: BodyId,
+    kind: Option<&RigidBody>,
+) -> bool {
+    kind.is_some()
+        && context.registry.owns_body(entity, id)
+        && !context.pending_removals.has_body(entity, id)
 }
 
 /// Writes Box3D transforms into Bevy for bodies using [`TransformSyncMode::PhysicsToBevy`].
 pub fn sync_boxddd_transforms_to_bevy(
-    context: NonSendMut<BoxdddPhysicsContext>,
+    context: NonSend<BoxdddPhysicsContext>,
     settings: Res<BoxdddPhysicsSettings>,
     mut errors: MessageWriter<BoxdddErrorMessage>,
-    mut bodies: PhysicsToBevyBodyQuery,
+    bodies: PhysicsToBevyBodyQuery,
+    mut hierarchy: Query<
+        (Option<&'static mut Transform>, Option<&'static ChildOf>),
+        Allow<Disabled>,
+    >,
 ) {
-    if context.last_step_failed || context.world().is_none() {
+    if context.last_step_failed {
         return;
     }
+    let Some(world) = context.world() else { return };
+    let mut chain = Vec::new();
+    let simulated = |entity| {
+        let Ok((_, body, _, mode, kind)) = bodies.get(entity) else {
+            return Ok(None);
+        };
+        if !is_active_physics_body(&context, entity, body.id(), kind) {
+            return Ok(None);
+        }
+        if effective_sync_mode(world, &context.registry, entity, mode, kind)
+            != TransformSyncMode::PhysicsToBevy
+        {
+            return Ok(None);
+        }
+        world
+            .body_transform(body.id())
+            .map(to_bevy_transform)
+            .map(Some)
+    };
 
-    for (entity, body, mut transform, sync_mode, rigid_body) in &mut bodies {
-        if effective_sync_mode(sync_mode, rigid_body) != TransformSyncMode::PhysicsToBevy {
+    for (entity, body, parent, mode, kind) in &bodies {
+        if !is_active_physics_body(&context, entity, body.id(), kind) {
             continue;
         }
-
-        let result = context
-            .world()
-            .expect("checked above")
-            .body_transform(body.0);
-
+        if effective_sync_mode(world, &context.registry, entity, mode, kind)
+            != TransformSyncMode::PhysicsToBevy
+        {
+            continue;
+        }
+        let result = world.body_transform(body.id()).and_then(|pose| {
+            let pose = to_bevy_transform(pose);
+            if parent.is_none() {
+                return Ok((pose.translation, pose.rotation));
+            }
+            let parent = parent_world(parent, &hierarchy.as_readonly(), &mut chain, simulated)?;
+            let inverse = parent.rotation.inverse();
+            let translation = (inverse * (pose.translation - parent.translation)) / parent.scale;
+            Ok((translation, inverse * pose.rotation))
+        });
         match result {
-            Ok(boxddd_transform) => apply_boxddd_transform(&mut transform, boxddd_transform),
+            Ok((translation, rotation)) => {
+                if let Ok((Some(mut transform), _)) = hierarchy.get_mut(entity)
+                    && (transform.translation != translation || transform.rotation != rotation)
+                {
+                    transform.translation = translation;
+                    transform.rotation = rotation;
+                }
+            }
             Err(error) => report_error(
                 &settings,
                 &mut errors,
@@ -973,6 +958,9 @@ fn create_shape(
         return Err(invalid_combination("collider.body_type"));
     }
 
+    if local_transform != ShapeLocalTransform::IDENTITY {
+        to_boxddd_quat(local_transform.rotation)?;
+    }
     match collider {
         Collider::Cuboid { half_extents } => {
             let hull = if local_transform == ShapeLocalTransform::IDENTITY {
@@ -990,7 +978,10 @@ fn create_shape(
         Collider::Sphere { radius, center } => world.create_sphere_shape(
             body_id,
             shape_def,
-            &BoxdddSphere::new(to_boxddd_vec3(center + local_transform.translation), radius),
+            &BoxdddSphere::new(
+                to_boxddd_vec3(transform_local_point(local_transform, center)),
+                radius,
+            ),
         ),
         Collider::Capsule {
             point1,
@@ -1010,16 +1001,11 @@ fn create_shape(
             extent,
             scale,
             identify_edges,
-        } => world.create_mesh_shape(
-            body_id,
-            shape_def,
-            MeshData::box_mesh(
-                to_boxddd_vec3(center),
-                to_boxddd_vec3(extent),
-                identify_edges,
-            )?,
-            to_boxddd_vec3(scale),
-        ),
+        } => {
+            let (mesh, scale) =
+                mesh::box_mesh(center, extent, scale, identify_edges, local_transform)?;
+            world.create_mesh_shape(body_id, shape_def, mesh, to_boxddd_vec3(scale))
+        }
         Collider::MeshGrid {
             x_count,
             z_count,
@@ -1027,22 +1013,41 @@ fn create_shape(
             material_count,
             scale,
             identify_edges,
-        } => world.create_mesh_shape(
-            body_id,
-            shape_def,
-            MeshData::grid_mesh(x_count, z_count, cell_width, material_count, identify_edges)?,
-            to_boxddd_vec3(scale),
-        ),
+        } => {
+            let (mesh, scale) = mesh::grid_mesh(
+                x_count,
+                z_count,
+                cell_width,
+                material_count,
+                scale,
+                identify_edges,
+                local_transform,
+            )?;
+            let scale = to_boxddd_vec3(scale);
+            if material_count > 1 {
+                let mut shape_def = shape_def.clone();
+                shape_def.materials = vec![shape_def.base_material; material_count as usize];
+                return world.create_mesh_shape(body_id, &shape_def, mesh, scale);
+            }
+            world.create_mesh_shape(body_id, shape_def, mesh, scale)
+        }
         Collider::HeightFieldGrid {
             row_count,
             column_count,
             scale,
             make_holes,
-        } => world.create_height_field_shape(
-            body_id,
-            shape_def,
-            HeightField::grid(row_count, column_count, to_boxddd_vec3(scale), make_holes)?,
-        ),
+        } => {
+            if local_transform != ShapeLocalTransform::IDENTITY {
+                return Err(invalid_combination(
+                    "collider.height_field_grid.local_transform",
+                ));
+            }
+            world.create_height_field_shape(
+                body_id,
+                shape_def,
+                HeightField::grid(row_count, column_count, to_boxddd_vec3(scale), make_holes)?,
+            )
+        }
         Collider::CompoundSphere {
             center,
             radius,
@@ -1050,7 +1055,13 @@ fn create_shape(
         } => world.create_compound_shape(
             body_id,
             shape_def,
-            Compound::single_sphere(BoxdddSphere::new(to_boxddd_vec3(center), radius), material)?,
+            Compound::single_sphere(
+                BoxdddSphere::new(
+                    to_boxddd_vec3(transform_local_point(local_transform, center)),
+                    radius,
+                ),
+                material,
+            )?,
         ),
         Collider::CreatedHull { hull } => world.create_transformed_hull_shape(
             body_id,
@@ -1108,20 +1119,6 @@ fn apply_control_result(
     }
 }
 
-fn apply_body_settings_to_world(
-    world: &mut boxddd::World,
-    body_id: BodyId,
-    settings: BodySettings,
-) -> boxddd::Result<()> {
-    settings.validate()?;
-    world.set_body_gravity_scale(body_id, settings.gravity_scale)?;
-    world.set_body_linear_damping(body_id, settings.linear_damping)?;
-    world.set_body_angular_damping(body_id, settings.angular_damping)?;
-    world.enable_body_sleep(body_id, settings.sleep_enabled)?;
-    world.set_body_bullet(body_id, settings.bullet)?;
-    world.set_body_motion_locks(body_id, settings.motion_locks)
-}
-
 fn create_joint(
     world: &mut boxddd::World,
     body_a: BodyId,
@@ -1132,24 +1129,58 @@ fn create_joint(
 
     match joint {
         Joint::Distance { length } => {
-            world.create_distance_joint(DistanceJointDef::new(body_a, body_b).length(length))
+            world.create_joint(DistanceJointDef::new(body_a, body_b).length(length))
         }
-        Joint::Revolute => world.create_revolute_joint(RevoluteJointDef::new(body_a, body_b)),
-        Joint::Spherical => world.create_spherical_joint(SphericalJointDef::new(body_a, body_b)),
-        Joint::Weld => world.create_weld_joint(WeldJointDef::new(body_a, body_b)),
-        Joint::Prismatic => world.create_prismatic_joint(PrismaticJointDef::new(body_a, body_b)),
-        Joint::Wheel => world.create_wheel_joint(WheelJointDef::new(body_a, body_b)),
+        Joint::Revolute => world.create_joint(RevoluteJointDef::new(body_a, body_b)),
+        Joint::Spherical => world.create_joint(SphericalJointDef::new(body_a, body_b)),
+        Joint::Weld => world.create_joint(WeldJointDef::new(body_a, body_b)),
+        Joint::Prismatic => world.create_joint(PrismaticJointDef::new(body_a, body_b)),
+        Joint::Wheel => world.create_joint(WheelJointDef::new(body_a, body_b)),
+        Joint::Filter => world.create_joint(FilterJointDef::new(body_a, body_b)),
+        Joint::Motor => world.create_joint(MotorJointDef::new(body_a, body_b)),
+        Joint::Mover => world.create_joint(MoverJointDef::new(body_a, body_b)),
+        Joint::Parallel => world.create_joint(ParallelJointDef::new(body_a, body_b)),
+        Joint::Pogo => world.create_joint(PogoJointDef::new(body_a, body_b)),
+        Joint::Tire => world.create_joint(TireJointDef::new(body_a, body_b)),
+        Joint::MotionLock {
+            lock_linear_x,
+            lock_linear_y,
+            lock_linear_z,
+            lock_angular_xy,
+        } => world.create_joint(MotionLockJointDef {
+            lock_linear_x,
+            lock_linear_y,
+            lock_linear_z,
+            lock_angular_xy,
+            ..MotionLockJointDef::new(body_a, body_b)
+        }),
     }
 }
 
 fn effective_sync_mode(
+    world: &boxddd::World,
+    registry: &PhysicsRegistry,
+    entity: Entity,
     mode: Option<&TransformSyncMode>,
     rigid_body: Option<&RigidBody>,
 ) -> TransformSyncMode {
-    mode.copied().unwrap_or(match rigid_body.copied() {
-        Some(RigidBody::Static | RigidBody::Kinematic) => TransformSyncMode::BevyToPhysics,
-        Some(RigidBody::Dynamic) | None => TransformSyncMode::PhysicsToBevy,
-    })
+    if let Some(mode) = mode {
+        return *mode;
+    }
+    let kind = if let Some(&(id, _)) = registry.pending_body_types.get(&entity) {
+        // A failed type change was already reported. Leave both transforms
+        // untouched if the native body is also unreadable.
+        let Ok(kind) = world.body_type(id) else {
+            return TransformSyncMode::None;
+        };
+        kind
+    } else {
+        rigid_body.copied().unwrap_or_default().into()
+    };
+    match kind {
+        BodyType::Static | BodyType::Kinematic => TransformSyncMode::BevyToPhysics,
+        BodyType::Dynamic => TransformSyncMode::PhysicsToBevy,
+    }
 }
 
 fn to_boxddd_local_transform(value: ShapeLocalTransform) -> boxddd::Result<BoxdddTransform> {

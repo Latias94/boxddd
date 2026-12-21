@@ -1,29 +1,34 @@
-use crate::core::provenance::ResourceToken;
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
-use crate::core::provenance::allocate_resource_token;
+use crate::core::provenance::{ResourceToken, allocate_resource_token};
 use crate::error::{Error, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, RwLock};
 
 thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
     static OWNER_CALL_FRAMES: RefCell<OwnerCallStack> = const {
         RefCell::new(OwnerCallStack::new())
     };
-    static SHARED_INVOCATIONS: RefCell<Vec<Weak<SharedCallbackInner>>> = const {
-        RefCell::new(Vec::new())
-    };
+}
+
+/// Prevent unwinding through C, including when a custom panic payload panics
+/// in its destructor. Only the nested payload must be leaked in that case.
+pub(crate) fn contain_panic<T>(call: impl FnOnce() -> T) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|payload| {
+        let _guard = CallbackGuard::enter();
+        if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(nested);
+        }
+        Error::CallbackPanicked
+    })
 }
 
 type LocalCleanup = Box<dyn FnOnce() + 'static>;
-type SendCleanup = Box<dyn FnOnce() + Send + 'static>;
 
 /// Keeps a complete cleanup owner intact until its cleanup path explicitly finishes.
 pub(crate) struct RetainOnUnwind<T> {
@@ -102,17 +107,19 @@ pub(crate) struct OwnerCallFrame {
 
 impl OwnerCallFrame {
     pub(crate) fn enter() -> Self {
-        let index = OWNER_CALL_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            let index = frames.active;
-            if index == frames.frames.len() {
-                frames.frames.push(LocalCleanupQueue::default());
-            } else {
-                debug_assert!(frames.frames[index].pending.is_empty());
-            }
-            frames.active += 1;
-            index
-        });
+        let index = OWNER_CALL_FRAMES
+            .try_with(|frames| {
+                let mut frames = frames.borrow_mut();
+                let index = frames.active;
+                if index == frames.frames.len() {
+                    frames.frames.push(LocalCleanupQueue::default());
+                } else {
+                    debug_assert!(frames.frames[index].pending.is_empty());
+                }
+                frames.active += 1;
+                index
+            })
+            .unwrap_or(usize::MAX);
         Self {
             index,
             _not_send: PhantomData,
@@ -122,41 +129,49 @@ impl OwnerCallFrame {
 
 impl Drop for OwnerCallFrame {
     fn drop(&mut self) {
-        let merged_into_parent = OWNER_CALL_FRAMES.with(|frames| {
-            let mut frames = frames.borrow_mut();
-            debug_assert_eq!(frames.active, self.index + 1);
-            if self.index == 0 {
-                return false;
-            }
-            let (parents, current) = frames.frames.split_at_mut(self.index);
-            parents[self.index - 1]
-                .pending
-                .append(&mut current[0].pending);
-            frames.active -= 1;
-            true
-        });
+        if self.index == usize::MAX {
+            return;
+        }
+        let merged_into_parent = OWNER_CALL_FRAMES
+            .try_with(|frames| {
+                let mut frames = frames.borrow_mut();
+                debug_assert_eq!(frames.active, self.index + 1);
+                if self.index == 0 {
+                    return false;
+                }
+                let (parents, current) = frames.frames.split_at_mut(self.index);
+                parents[self.index - 1]
+                    .pending
+                    .append(&mut current[0].pending);
+                frames.active -= 1;
+                true
+            })
+            .unwrap_or(true);
 
         if merged_into_parent {
             return;
         }
 
         loop {
-            let cleanup = OWNER_CALL_FRAMES.with(|frames| {
-                let mut frames = frames.borrow_mut();
-                debug_assert_eq!(frames.active, 1);
-                frames.frames[0].pending.pop_front()
-            });
+            let cleanup = OWNER_CALL_FRAMES
+                .try_with(|frames| {
+                    let mut frames = frames.borrow_mut();
+                    debug_assert_eq!(frames.active, 1);
+                    frames.frames[0].pending.pop_front()
+                })
+                .ok()
+                .flatten();
             let Some(cleanup) = cleanup else {
                 break;
             };
-            if catch_unwind(AssertUnwindSafe(cleanup)).is_err()
+            if contain_panic(cleanup).is_err()
                 && let Ok(foundation) = crate::core::foundation::Foundation::get()
             {
                 foundation.poison();
             }
         }
 
-        OWNER_CALL_FRAMES.with(|frames| {
+        let _ = OWNER_CALL_FRAMES.try_with(|frames| {
             let mut frames = frames.borrow_mut();
             debug_assert_eq!(frames.active, 1);
             debug_assert!(frames.frames[0].pending.is_empty());
@@ -174,7 +189,7 @@ where
     C: FnOnce() + 'static,
 {
     let mut cleanup = Some(cleanup);
-    OWNER_CALL_FRAMES.with(|frames| {
+    let _ = OWNER_CALL_FRAMES.try_with(|frames| {
         let mut frames = frames.borrow_mut();
         let active = frames.active;
         if active > 0 {
@@ -189,13 +204,17 @@ where
     }
 }
 
-/// Defers cleanup when possible and otherwise intentionally retains it whole.
+/// Without a frame, run cleanup directly unless a callback is still active.
 pub(crate) fn defer_local_cleanup_or_retain<C>(cleanup: C)
 where
     C: FnOnce() + 'static,
 {
     if let Err(cleanup) = try_defer_local_cleanup(cleanup) {
-        std::mem::forget(cleanup);
+        if in_callback() {
+            std::mem::forget(cleanup);
+        } else {
+            cleanup();
+        }
     }
 }
 
@@ -203,20 +222,20 @@ pub struct CallbackGuard;
 
 impl CallbackGuard {
     pub fn enter() -> Self {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_add(1)));
         Self
     }
 }
 
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
-        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let _ = DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
 #[inline]
 pub(crate) fn in_callback() -> bool {
-    DEPTH.with(|depth| depth.get() > 0)
+    DEPTH.try_with(|depth| depth.get() > 0).unwrap_or(false)
 }
 
 #[inline]
@@ -254,10 +273,10 @@ impl LocalCallbackState {
         if self.has_failed() {
             return fallback;
         }
-        match catch_unwind(AssertUnwindSafe(|| {
+        match contain_panic(|| {
             let _guard = CallbackGuard::enter();
             callback()
-        })) {
+        }) {
             Ok(value) => value,
             Err(_) => self.fail(Error::CallbackPanicked, fallback),
         }
@@ -277,17 +296,13 @@ pub(crate) enum CallbackFailure {
     Panicked = 1,
     InvalidHandle = 2,
     InvalidNativeInput = 3,
-    Provider = 4,
-    DeferredCleanup = 5,
 }
 
 impl CallbackFailure {
-    fn into_error(self) -> Error {
+    pub(crate) fn into_error(self) -> Error {
         match self {
             Self::Panicked => Error::CallbackPanicked,
             Self::InvalidHandle | Self::InvalidNativeInput => Error::NativeFailure,
-            Self::Provider => Error::ProviderCallbackFailed,
-            Self::DeferredCleanup => Error::OwnerPoisoned,
         }
     }
 
@@ -296,8 +311,6 @@ impl CallbackFailure {
             value if value == Self::Panicked as u8 => Some(Self::Panicked),
             value if value == Self::InvalidHandle as u8 => Some(Self::InvalidHandle),
             value if value == Self::InvalidNativeInput as u8 => Some(Self::InvalidNativeInput),
-            value if value == Self::Provider as u8 => Some(Self::Provider),
-            value if value == Self::DeferredCleanup as u8 => Some(Self::DeferredCleanup),
             _ => None,
         }
     }
@@ -305,105 +318,18 @@ impl CallbackFailure {
 
 const NO_SHARED_FAILURE: u8 = 0;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SharedCallbackState {
-    inner: Arc<SharedCallbackInner>,
+    inner: Arc<AtomicU8>,
 }
-
-struct SharedCallbackInner {
-    failure: AtomicU8,
-    cleanup: Mutex<SharedCleanupQueue>,
-}
-
-#[derive(Default)]
-struct SharedCleanupQueue {
-    phase: SharedCleanupPhase,
-    pending: VecDeque<SendCleanup>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum SharedCleanupPhase {
-    #[default]
-    Open,
-    Closing,
-    Closed,
-}
-
-impl Default for SharedCallbackState {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(SharedCallbackInner {
-                failure: AtomicU8::new(NO_SHARED_FAILURE),
-                cleanup: Mutex::new(SharedCleanupQueue::default()),
-            }),
-        }
-    }
-}
-
-impl fmt::Debug for SharedCallbackState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let cleanup = self
-            .inner
-            .cleanup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        formatter
-            .debug_struct("SharedCallbackState")
-            .field("failure", &self.inner.failure.load(Ordering::Acquire))
-            .field("cleanup_phase", &cleanup.phase)
-            .field("pending_cleanup", &cleanup.pending.len())
-            .finish()
-    }
-}
-
-impl Drop for SharedCallbackInner {
-    fn drop(&mut self) {
-        let queue = self
-            .cleanup
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if queue.phase != SharedCleanupPhase::Closed {
-            for cleanup in queue.pending.drain(..) {
-                std::mem::forget(cleanup);
-            }
-        }
-    }
-}
-
-struct SharedInvocationGuard {
-    inner: *const SharedCallbackInner,
-}
-
-impl SharedInvocationGuard {
-    fn enter(inner: &Arc<SharedCallbackInner>) -> Self {
-        SHARED_INVOCATIONS.with(|invocations| {
-            invocations.borrow_mut().push(Arc::downgrade(inner));
-        });
-        Self {
-            inner: Arc::as_ptr(inner),
-        }
-    }
-}
-
-impl Drop for SharedInvocationGuard {
-    fn drop(&mut self) {
-        SHARED_INVOCATIONS.with(|invocations| {
-            let popped = invocations.borrow_mut().pop();
-            debug_assert!(
-                popped.is_some_and(|inner| std::ptr::eq(Weak::as_ptr(&inner), self.inner))
-            );
-        });
-    }
-}
-
 impl SharedCallbackState {
     #[inline]
     pub(crate) fn has_failed(&self) -> bool {
-        self.inner.failure.load(Ordering::Acquire) != NO_SHARED_FAILURE
+        self.inner.load(Ordering::Acquire) != NO_SHARED_FAILURE
     }
 
     pub(crate) fn record(&self, failure: CallbackFailure) {
-        let _ = self.inner.failure.compare_exchange(
+        let _ = self.inner.compare_exchange(
             NO_SHARED_FAILURE,
             failure as u8,
             Ordering::AcqRel,
@@ -412,11 +338,10 @@ impl SharedCallbackState {
     }
 
     pub(crate) fn invoke<R: Copy>(&self, fallback: R, callback: impl FnOnce() -> R) -> R {
-        match catch_unwind(AssertUnwindSafe(|| {
-            let _invocation = SharedInvocationGuard::enter(&self.inner);
+        match contain_panic(|| {
             let _guard = CallbackGuard::enter();
             callback()
-        })) {
+        }) {
             Ok(value) => value,
             Err(_) => {
                 self.record(CallbackFailure::Panicked);
@@ -438,7 +363,7 @@ impl SharedCallbackState {
     }
 
     pub(crate) fn drain(&self) -> Result<()> {
-        let failure = self.inner.failure.swap(NO_SHARED_FAILURE, Ordering::AcqRel);
+        let failure = self.inner.swap(NO_SHARED_FAILURE, Ordering::AcqRel);
         match CallbackFailure::from_raw(failure) {
             Some(failure) => Err(failure.into_error()),
             None => Ok(()),
@@ -447,7 +372,7 @@ impl SharedCallbackState {
 
     #[cfg(test)]
     pub(crate) fn result(&self) -> Result<()> {
-        match CallbackFailure::from_raw(self.inner.failure.load(Ordering::Acquire)) {
+        match CallbackFailure::from_raw(self.inner.load(Ordering::Acquire)) {
             Some(failure) => Err(failure.into_error()),
             None => Ok(()),
         }
@@ -456,83 +381,6 @@ impl SharedCallbackState {
     #[inline]
     fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    /// Closes worker submission and drains every accepted cleanup exactly once.
-    pub(crate) fn close_and_drain_cleanup(&self) {
-        let _owner_call_frame = OwnerCallFrame::enter();
-        {
-            let mut queue = self
-                .inner
-                .cleanup
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if queue.phase == SharedCleanupPhase::Closed {
-                return;
-            }
-            queue.phase = SharedCleanupPhase::Closing;
-        }
-
-        loop {
-            let cleanup = {
-                self.inner
-                    .cleanup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .pending
-                    .pop_front()
-            };
-            let Some(cleanup) = cleanup else {
-                break;
-            };
-            if catch_unwind(AssertUnwindSafe(cleanup)).is_err() {
-                self.record(CallbackFailure::DeferredCleanup);
-                if let Ok(foundation) = crate::core::foundation::Foundation::get() {
-                    foundation.poison();
-                }
-            }
-        }
-
-        self.inner
-            .cleanup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .phase = SharedCleanupPhase::Closed;
-    }
-}
-
-/// Transfers a complete `Send` owner cleanup to the active callback boundary.
-///
-/// Owner-thread frames are preferred so main-thread callbacks preserve local
-/// FIFO ordering. The cleanup is returned unchanged if no accepting boundary
-/// exists.
-#[allow(dead_code)]
-pub(crate) fn try_defer_send_cleanup<C>(cleanup: C) -> std::result::Result<(), C>
-where
-    C: FnOnce() + Send + 'static,
-{
-    let cleanup = match try_defer_local_cleanup(cleanup) {
-        Ok(()) => return Ok(()),
-        Err(cleanup) => cleanup,
-    };
-    let mut cleanup = Some(cleanup);
-    SHARED_INVOCATIONS.with(|invocations| {
-        let Some(inner) = invocations.borrow().iter().rev().find_map(Weak::upgrade) else {
-            return;
-        };
-        let mut queue = inner
-            .cleanup
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if queue.phase == SharedCleanupPhase::Open {
-            queue.pending.push_back(Box::new(
-                cleanup.take().expect("cleanup is queued at most once"),
-            ));
-        }
-    });
-    match cleanup {
-        None => Ok(()),
-        Some(cleanup) => Err(cleanup),
     }
 }
 
@@ -609,13 +457,11 @@ impl Drop for CallbackInvocationGuard {
     }
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 pub(crate) struct PendingCallback<T: ?Sized> {
     token: ResourceToken,
     callback: Arc<T>,
 }
 
-#[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
 impl<T: ?Sized> PendingCallback<T> {
     pub(crate) fn new(callback: Arc<T>) -> Result<Self> {
         Ok(Self {
@@ -646,7 +492,6 @@ impl<T: ?Sized> Default for RegisteredCallback<T> {
 }
 
 impl<T: ?Sized> RegisteredCallback<T> {
-    #[cfg(not(all(target_arch = "wasm32", boxddd_wasm_provider)))]
     pub(crate) fn publish(&self, pending: PendingCallback<T>) -> Option<Arc<T>> {
         let mut registration = self.write();
         registration.token = Some(pending.token);
@@ -685,7 +530,7 @@ impl<T: ?Sized> RegisteredCallback<T> {
 }
 
 pub(crate) fn release_callback_capture<T: ?Sized>(callback: Option<Arc<T>>) -> Result<()> {
-    catch_unwind(AssertUnwindSafe(|| drop(callback))).map_err(|_| Error::CallbackPanicked)
+    contain_panic(|| drop(callback))
 }
 
 pub(crate) struct CallbackSnapshot<T: ?Sized> {
@@ -706,7 +551,7 @@ mod tests {
     use super::*;
     use static_assertions::assert_not_impl_any;
     use std::cell::Cell;
-    use std::sync::{Barrier, Mutex};
+    use std::sync::Barrier;
     use std::thread;
 
     assert_not_impl_any!(OwnerCallFrame: Send, Sync);
@@ -835,23 +680,23 @@ mod tests {
                 state.record(CallbackFailure::Panicked);
             })
         };
-        let provider = {
+        let invalid = {
             let state = state.clone();
             let barrier = Arc::clone(&barrier);
             thread::spawn(move || {
                 barrier.wait();
-                state.record(CallbackFailure::Provider);
+                state.record(CallbackFailure::InvalidHandle);
             })
         };
 
         barrier.wait();
         panicked.join().unwrap();
-        provider.join().unwrap();
+        invalid.join().unwrap();
 
         let winner = state.result();
         assert!(matches!(
             &winner,
-            Err(Error::CallbackPanicked | Error::ProviderCallbackFailed)
+            Err(Error::CallbackPanicked | Error::NativeFailure)
         ));
         assert_eq!(state.result(), winner);
     }
@@ -892,59 +737,19 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_without_a_local_frame_is_retained_whole() {
+    fn cleanup_without_a_local_frame_is_retained_in_callbacks() {
+        let _guard = CallbackGuard::enter();
+        defer_local_cleanup_or_retain(|| panic!("callback-time destruction"));
+    }
+
+    #[test]
+    fn cleanup_without_a_local_frame_runs_outside_callbacks() {
         let dropped = Rc::new(Cell::new(false));
         let captured = Rc::clone(&dropped);
 
         defer_local_cleanup_or_retain(move || captured.set(true));
 
-        assert!(!dropped.get());
-    }
-
-    #[test]
-    fn shared_cleanup_waits_for_close_and_runs_after_worker_join() {
-        let state = SharedCallbackState::default();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let worker = {
-            let state = state.clone();
-            let events = Arc::clone(&events);
-            thread::spawn(move || {
-                state.invoke((), || {
-                    assert!(
-                        try_defer_send_cleanup(move || {
-                            events.lock().unwrap().push("worker");
-                        })
-                        .is_ok()
-                    );
-                });
-            })
-        };
-
-        worker.join().unwrap();
-        assert!(events.lock().unwrap().is_empty());
-        state.close_and_drain_cleanup();
-        assert_eq!(&*events.lock().unwrap(), &["worker"]);
-        state.close_and_drain_cleanup();
-        assert_eq!(&*events.lock().unwrap(), &["worker"]);
-    }
-
-    #[test]
-    fn closed_shared_cleanup_returns_late_ownership() {
-        let state = SharedCallbackState::default();
-        state.close_and_drain_cleanup();
-        let ran = Arc::new(AtomicU8::new(0));
-        let captured = Arc::clone(&ran);
-
-        state.invoke((), || {
-            assert!(
-                try_defer_send_cleanup(move || {
-                    captured.store(1, Ordering::Release);
-                })
-                .is_err()
-            );
-        });
-
-        assert_eq!(ran.load(Ordering::Acquire), 0);
+        assert!(dropped.get());
     }
 
     #[test]

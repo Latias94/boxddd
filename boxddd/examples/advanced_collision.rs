@@ -1,6 +1,7 @@
 use boxddd::prelude::*;
 
 fn main() -> boxddd::Result<()> {
+    Foundation::initialize_default()?;
     let sphere_a = ShapeProxy::sphere(0.5)?;
     let sphere_b = ShapeProxy::sphere(0.5)?;
 

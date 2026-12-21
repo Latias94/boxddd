@@ -1,7 +1,8 @@
+use super::convex::{Convex, MassChange};
 use super::creation_transaction::{
     BodyNative, NativeCreationInput, ShapeNative, finish_native_creation, observed_shape_parent,
 };
-use super::ledger::{BodyResource, PendingResource, PendingShape, WorldLedger};
+use super::storage::{BodyResource, PendingResource, PendingShape, WorldStorage};
 use super::*;
 use crate::types::Transform;
 
@@ -48,7 +49,7 @@ struct ShapeBackingGuard<'a> {
 struct ShapeFinishContext<'a, 'owner> {
     target_world: ffi::b3WorldId,
     poisoned: &'a Cell<bool>,
-    ledger: &'a mut WorldLedger,
+    storage: &'a mut WorldStorage,
     backing: &'a mut ShapeBackingGuard<'owner>,
 }
 
@@ -92,7 +93,7 @@ impl World {
         self.check_owner_healthy()?;
         let expected_type = def.body_type;
         let prepared = def.prepare()?;
-        let pending = self.state_mut().ledger.reserve_body()?;
+        let pending = self.state_mut().storage.reserve_body()?;
         let _call = self.enter_call()?;
         self.check_world_valid()?;
         let raw = prepared.create(self.raw());
@@ -110,13 +111,13 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         sphere.validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Sphere),
+            def.density,
             ShapeCreation::Sphere(sphere),
         )
     }
@@ -131,13 +132,13 @@ impl World {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::BoxHull(hull),
         )
     }
@@ -153,13 +154,13 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         capsule.validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::CapsuleOrSphere,
+            def.density,
             ShapeCreation::Capsule(capsule),
         )
     }
@@ -174,13 +175,13 @@ impl World {
         callback_state::check_not_in_callback()?;
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::Hull(hull),
         )
     }
@@ -198,15 +199,15 @@ impl World {
         self.check_owner_healthy()?;
         let prepared = def.prepare(ShapeMaterialUsage::BaseOnly)?;
         let transform = transform.into();
-        transform.validate()?;
-        let scale = scale.into().validate()?;
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let scale = scale.into();
+        crate::shapes::validate_transformed_hull(hull, transform, scale)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             None,
-            ExpectedShapeType::Exact(ShapeType::Hull),
+            def.density,
             ShapeCreation::TransformedHull {
                 hull,
                 transform,
@@ -233,13 +234,13 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             Some(ShapeResource::Mesh { _data: mesh }),
-            ExpectedShapeType::Exact(ShapeType::Mesh),
+            def.density,
             ShapeCreation::Mesh { scale },
         )
     }
@@ -260,7 +261,7 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
@@ -268,7 +269,7 @@ impl World {
             Some(ShapeResource::HeightField {
                 _data: height_field,
             }),
-            ExpectedShapeType::Exact(ShapeType::HeightField),
+            def.density,
             ShapeCreation::HeightField,
         )
     }
@@ -295,13 +296,13 @@ impl World {
                 crate::error::InvalidValueReason::InvalidCombination,
             ));
         }
-        let pending = self.state_mut().ledger.reserve_shape(body_id)?;
+        let pending = self.state_mut().storage.reserve_shape(body_id)?;
         self.create_shape_from_prepared(
             body_id,
             prepared,
             pending,
             Some(ShapeResource::Compound { _data: compound }),
-            ExpectedShapeType::Exact(ShapeType::Compound),
+            def.density,
             ShapeCreation::Compound,
         )
     }
@@ -312,7 +313,7 @@ impl World {
         prepared: PreparedShapeDef<'_>,
         pending: PendingShape,
         backing: Option<ShapeResource>,
-        expected_type: ExpectedShapeType,
+        density: f32,
         creation: ShapeCreation<'_>,
     ) -> Result<ShapeId> {
         if backing.is_some() {
@@ -323,15 +324,62 @@ impl World {
         }
         let _call = self.enter_body_call(body_id)?;
         let update_body_mass = prepared.update_body_mass();
+        if !update_body_mass {
+            self.state_mut()
+                .storage
+                .dirty_mass_bodies
+                .try_reserve(1)
+                .map_err(|_| Error::AllocationFailed)?;
+        }
+        let raw_body = body_id.into_raw();
+        let validate_convex = |geometry: Convex<'_>| -> Result<()> {
+            geometry.validate_proxy(raw_body)?;
+            if update_body_mass
+                && unsafe { ffi::b3Body_GetType(raw_body) } == BodyType::Dynamic.into_raw()
+            {
+                self.validate_mass_budget(body_id, MassChange::Attach(geometry.mass(density)))?;
+            }
+            Ok(())
+        };
+        let expected_type = match creation {
+            ShapeCreation::Sphere(sphere) => {
+                validate_convex(Convex::Sphere(*sphere.raw()))?;
+                ExpectedShapeType::Exact(ShapeType::Sphere)
+            }
+            ShapeCreation::Capsule(capsule) => {
+                validate_convex(Convex::new_capsule(capsule)?)?;
+                ExpectedShapeType::CapsuleOrSphere
+            }
+            ShapeCreation::BoxHull(hull) => {
+                validate_convex(Convex::Hull(hull.hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::Hull(hull) => {
+                validate_convex(Convex::Hull(hull.as_hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::TransformedHull {
+                hull,
+                transform,
+                scale,
+            } => {
+                let baked = hull.clone_transformed(transform, scale)?;
+                validate_convex(Convex::Hull(baked.as_hull_data()))?;
+                ExpectedShapeType::Exact(ShapeType::Hull)
+            }
+            ShapeCreation::Mesh { .. } => ExpectedShapeType::Exact(ShapeType::Mesh),
+            ShapeCreation::HeightField => ExpectedShapeType::Exact(ShapeType::HeightField),
+            ShapeCreation::Compound => ExpectedShapeType::Exact(ShapeType::Compound),
+        };
         let target_world = self.raw();
         let WorldState {
             poisoned,
-            ledger,
+            storage,
             backing_quarantine,
             ..
         } = self.state_mut();
         let mut backing = ShapeBackingGuard::new(backing, poisoned, backing_quarantine);
-        let raw_body = body_id.into_raw();
+        let body_transform = unsafe { ffi::b3Body_GetTransform(raw_body) };
         let raw = match creation {
             ShapeCreation::Sphere(sphere) => prepared.create_sphere(raw_body, sphere),
             ShapeCreation::BoxHull(hull) => prepared.create_box_hull(raw_body, hull),
@@ -346,6 +394,9 @@ impl World {
                 let Some(ShapeResource::Mesh { _data: mesh }) = backing.resource() else {
                     unreachable!("mesh creation requires mesh backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeMeshAABB(mesh.as_ptr(), xf, scale.into_raw())
+                })?;
                 prepared.create_mesh(raw_body, mesh, scale)
             }
             ShapeCreation::HeightField => {
@@ -355,12 +406,18 @@ impl World {
                 else {
                     unreachable!("height-field creation requires height-field backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeHeightFieldAABB(height_field.as_ptr(), xf)
+                })?;
                 prepared.create_height_field(raw_body, height_field)
             }
             ShapeCreation::Compound => {
                 let Some(ShapeResource::Compound { _data: compound }) = backing.resource() else {
                     unreachable!("compound creation requires compound backing")
                 };
+                shape_api::validate_proxy(body_transform, |xf| unsafe {
+                    ffi::b3ComputeCompoundAABB(compound.as_ptr(), xf)
+                })?;
                 prepared.create_compound(raw_body, compound)
             }
         };
@@ -368,7 +425,7 @@ impl World {
             ShapeFinishContext {
                 target_world,
                 poisoned,
-                ledger,
+                storage,
                 backing: &mut backing,
             },
             raw,
@@ -389,13 +446,13 @@ impl World {
     ) -> Result<BodyId> {
         let target_world = self.raw();
         let WorldState {
-            poisoned, ledger, ..
+            poisoned, storage, ..
         } = self.state_mut();
-        let identity = ledger.classify_body(raw);
+        let identity = storage.classify_body(raw);
         finish_native_creation::<BodyNative, _, _, _>(
             NativeCreationInput::new(raw, (), target_world, poisoned, identity),
-            ledger,
-            |ledger, raw, available| ledger.bind_body(raw, available, pending),
+            storage,
+            |storage, raw, available| storage.bind_body(raw, available, pending),
             |_, raw| {
                 if BodyType::from_raw(unsafe { ffi::b3Body_GetType(raw) }) == Some(expected_type) {
                     Ok(())
@@ -403,7 +460,7 @@ impl World {
                     Err(Error::NativeFailure)
                 }
             },
-            |ledger, _, bound| ledger.publish_body(bound),
+            |storage, _, bound| storage.publish_body(bound),
         )
     }
 }
@@ -418,18 +475,24 @@ fn finish_shape_creation(
     let ShapeFinishContext {
         target_world,
         poisoned,
-        ledger,
+        storage,
         backing,
     } = context;
-    let identity = ledger.classify_shape(raw);
-    let mut context = (ledger, backing);
+    let identity = storage.classify_shape(raw);
+    let body = pending.body;
+    let compensation = creation_transaction::ShapeCompensation {
+        update_mass: update_body_mass,
+        had_custom_mass: storage.explicit_mass_bodies.contains(&body)
+            || storage.dirty_mass_bodies.contains(&body),
+    };
+    let mut context = (storage, backing);
     finish_native_creation::<ShapeNative, _, _, _>(
-        NativeCreationInput::new(raw, update_body_mass, target_world, poisoned, identity),
+        NativeCreationInput::new(raw, compensation, target_world, poisoned, identity),
         &mut context,
         |context, raw, available| {
-            let (ledger, _) = context;
-            ledger.validate_shape_binding(&pending, observed_shape_parent(raw))?;
-            ledger.bind_shape(raw, available, pending)
+            let (storage, _) = context;
+            storage.validate_shape_binding(&pending, observed_shape_parent(raw))?;
+            storage.bind_shape(raw, available, pending)
         },
         |_, raw| {
             if expected_type.accepts(ShapeType::from_raw(unsafe { ffi::b3Shape_GetType(raw) })) {
@@ -439,8 +502,14 @@ fn finish_shape_creation(
             }
         },
         |context, _, bound| {
-            let (ledger, backing) = context;
-            ledger.publish_shape(bound, backing.slot())
+            let (storage, backing) = context;
+            let shape = storage.publish_shape(bound, backing.slot());
+            if update_body_mass {
+                storage.mass_from_shapes(body);
+            } else {
+                storage.dirty_mass_bodies.insert(body);
+            }
+            shape
         },
     )
 }

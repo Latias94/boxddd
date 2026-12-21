@@ -1,10 +1,9 @@
 //! Bevy ECS components used to author and observe Box3D physics objects.
 
-use bevy_ecs::prelude::{Component, Entity};
+use bevy_ecs::entity::{EntityCloner, EntityHashMap};
+use bevy_ecs::prelude::{Children, Component, Entity, World};
 use bevy_math::Vec3;
-use boxddd::{
-    BodyId, BodyType, Filter, Foundation, JointId, MotionLocks, ShapeDef, ShapeId, SurfaceMaterial,
-};
+use boxddd::{BodyId, BodyType, Filter, Foundation, JointId, ShapeDef, ShapeId, SurfaceMaterial};
 
 /// Body type to create for an entity that participates in the physics world.
 #[derive(Component, Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -44,8 +43,6 @@ pub struct BodySettings {
     pub sleep_enabled: bool,
     /// Whether the body uses bullet-style continuous collision handling.
     pub bullet: bool,
-    /// Per-axis translation and rotation locks.
-    pub motion_locks: MotionLocks,
 }
 
 impl BodySettings {
@@ -55,6 +52,28 @@ impl BodySettings {
             bullet: true,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn apply_to_definition(self, def: &mut boxddd::BodyDef) -> boxddd::Result<()> {
+        self.validate()?;
+        def.gravity_scale = self.gravity_scale;
+        def.linear_damping = self.linear_damping;
+        def.angular_damping = self.angular_damping;
+        def.enable_sleep = self.sleep_enabled;
+        def.bullet = self.bullet;
+        Ok(())
+    }
+
+    pub(crate) fn apply_to_existing_body(
+        self,
+        mut body: boxddd::BodyMut<'_>,
+    ) -> boxddd::Result<()> {
+        self.validate()?;
+        body.set_gravity_scale(self.gravity_scale)?;
+        body.set_linear_damping(self.linear_damping)?;
+        body.set_angular_damping(self.angular_damping)?;
+        body.enable_sleep(self.sleep_enabled)?;
+        body.set_bullet(self.bullet)
     }
 
     /// Validates finite tuning values before applying them.
@@ -73,7 +92,6 @@ impl Default for BodySettings {
             angular_damping: 0.0,
             sleep_enabled: true,
             bullet: false,
-            motion_locks: MotionLocks::new(false, false, false, false, false, false),
         }
     }
 }
@@ -81,8 +99,9 @@ impl Default for BodySettings {
 /// Shape descriptor used to create a Box3D shape for a body entity.
 ///
 /// A collider may live on the same entity as [`RigidBody`] or on a child entity.
-/// Child collider transforms are interpreted as local offsets from the parent
-/// body entity.
+/// Child translation and rotation are relative to the parent body. Mesh scale
+/// is applied before this local pose. Bevy transform scale is ignored.
+/// See [`Self::HeightFieldGrid`] for the height-field restriction.
 #[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub enum Collider {
     /// Box hull defined by half extents in local Bevy units.
@@ -94,7 +113,7 @@ pub enum Collider {
     Sphere {
         /// Sphere radius in local Bevy units.
         radius: f32,
-        /// Local-space center relative to the body.
+        /// Center in collider-local space.
         center: Vec3,
     },
     /// Capsule collider between two local-space endpoints.
@@ -112,27 +131,33 @@ pub enum Collider {
         center: Vec3,
         /// Positive mesh extents before scaling.
         extent: Vec3,
-        /// Positive Box3D mesh scale applied at shape creation.
+        /// Each axis must be at least `B3_MIN_SCALE` (`0.01`). Smaller values fail
+        /// validation and produce a [`crate::BoxdddOperation::CreateShape`] error.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
     },
     /// Static grid mesh generated through `boxddd::MeshData`.
     MeshGrid {
-        /// Number of grid vertices along the X axis.
+        /// Number of grid cells along the X axis.
         x_count: i32,
-        /// Number of grid vertices along the Z axis.
+        /// Number of grid cells along the Z axis.
         z_count: i32,
         /// Spacing between adjacent grid vertices.
         cell_width: f32,
         /// Number of surface-material slots in the generated mesh.
         material_count: i32,
-        /// Positive Box3D mesh scale applied at shape creation.
+        /// Each axis must be at least `B3_MIN_SCALE` (`0.01`). Smaller values fail
+        /// validation and produce a [`crate::BoxdddOperation::CreateShape`] error.
         scale: Vec3,
         /// Whether Box3D should identify hard edges for the generated mesh.
         identify_edges: bool,
     },
     /// Static height-field grid generated through `boxddd::HeightField`.
+    ///
+    /// Box3D anchors its sample grid to the body origin and axes. A child
+    /// with non-identity translation or rotation produces a `CreateShape`
+    /// error (`InvalidCombination`). Move or rotate the static body instead.
     HeightFieldGrid {
         /// Number of height-field rows.
         row_count: i32,
@@ -165,7 +190,7 @@ pub enum Collider {
         translation: Vec3,
         /// Additional local rotation before shape creation.
         rotation: bevy_math::Quat,
-        /// Positive local scale passed to Box3D for the hull shape.
+        /// Local hull scale. Each axis must be at least `B3_MIN_SCALE` (`0.01`).
         scale: Vec3,
     },
 }
@@ -366,8 +391,8 @@ impl Collider {
         Self::transformed_hull(HullDescriptor::rock(radius), translation, rotation, scale)
     }
 
-    /// Returns true for native resource shapes that Box3D only supports on static bodies here.
-    pub const fn requires_static_body(self) -> bool {
+    /// Returns whether this collider requires a [`RigidBody::Static`] owner in Box3D.
+    pub const fn requires_static_body(&self) -> bool {
         matches!(
             self,
             Self::MeshBox { .. }
@@ -404,7 +429,7 @@ impl Collider {
             } => {
                 validate_vec3("collider.mesh_box.center", center)?;
                 validate_positive_vec3("collider.mesh_box.extent", extent)?;
-                validate_positive_vec3("collider.mesh_box.scale", scale)
+                validate_shape_scale("collider.mesh_box.scale", scale)
             }
             Self::MeshGrid {
                 x_count,
@@ -412,19 +437,11 @@ impl Collider {
                 cell_width,
                 material_count,
                 scale,
-                ..
+                identify_edges,
             } => {
-                if x_count < 2 {
-                    return Err(out_of_range("collider.mesh_grid.x_count"));
-                }
-                if z_count < 2 {
-                    return Err(out_of_range("collider.mesh_grid.z_count"));
-                }
-                if material_count <= 0 {
-                    return Err(out_of_range("collider.mesh_grid.material_count"));
-                }
+                mesh_grid_counts(x_count, z_count, material_count, identify_edges)?;
                 validate_positive_scalar("collider.mesh_grid.cell_width", cell_width)?;
-                validate_positive_vec3("collider.mesh_grid.scale", scale)
+                validate_shape_scale("collider.mesh_grid.scale", scale)
             }
             Self::HeightFieldGrid {
                 row_count,
@@ -438,6 +455,7 @@ impl Collider {
                 if column_count < 2 {
                     return Err(out_of_range("collider.height_field_grid.column_count"));
                 }
+                boxddd::shapes::validate_height_field_layout(row_count, column_count)?;
                 validate_positive_vec3("collider.height_field_grid.scale", scale)
             }
             Self::CompoundSphere {
@@ -458,14 +476,33 @@ impl Collider {
             } => {
                 hull.validate()?;
                 validate_vec3("collider.transformed_hull.translation", translation)?;
-                if rotation.is_finite() {
-                    validate_positive_vec3("collider.transformed_hull.scale", scale)
-                } else {
-                    Err(non_finite("collider.transformed_hull.rotation"))
+                if !rotation.is_finite() {
+                    return Err(non_finite("collider.transformed_hull.rotation"));
                 }
+                validate_shape_scale("collider.transformed_hull.scale", scale)
             }
         }
     }
+}
+
+pub(crate) fn mesh_grid_counts(
+    x: i32,
+    z: i32,
+    material_count: i32,
+    identify_edges: bool,
+) -> boxddd::Result<(usize, usize)> {
+    if x < 2 {
+        return Err(out_of_range("collider.mesh_grid.x_count"));
+    }
+    if z < 2 {
+        return Err(out_of_range("collider.mesh_grid.z_count"));
+    }
+    if !(1..=i32::from(u8::MAX)).contains(&material_count) {
+        return Err(out_of_range("collider.mesh_grid.material_count"));
+    }
+    boxddd::shapes::validate_grid_mesh_layout_with_options(x, z, material_count, identify_edges)?;
+    let (x, z) = (x as usize, z as usize);
+    Ok(((x + 1) * (z + 1), 6 * x * z))
 }
 
 /// Shape material and event flags used when creating a collider shape.
@@ -491,7 +528,7 @@ pub struct PhysicsMaterial {
 
 impl PhysicsMaterial {
     /// Converts the component into the `boxddd` shape definition used by the plugin.
-    pub fn shape_def(self, foundation: &Foundation) -> boxddd::Result<ShapeDef> {
+    pub fn shape_def(self, foundation: &Foundation) -> ShapeDef {
         foundation
             .shape_def_builder()
             .density(self.density)
@@ -523,7 +560,8 @@ impl Default for PhysicsMaterial {
 
 /// Native Box3D body id inserted after the plugin creates a body.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct BoxdddBody(pub BodyId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddBody(pub(crate) BodyId);
 
 impl BoxdddBody {
     /// Returns the native Box3D body id.
@@ -534,7 +572,8 @@ impl BoxdddBody {
 
 /// Native Box3D shape id inserted after the plugin creates a shape.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct BoxdddShape(pub ShapeId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddShape(pub(crate) ShapeId);
 
 impl BoxdddShape {
     /// Returns the native Box3D shape id.
@@ -547,8 +586,10 @@ impl BoxdddShape {
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct JointTarget {
     /// First Bevy entity containing a [`BoxdddBody`].
+    #[entities]
     pub body_a: Entity,
     /// Second Bevy entity containing a [`BoxdddBody`].
+    #[entities]
     pub body_b: Entity,
 }
 
@@ -557,6 +598,35 @@ impl JointTarget {
     pub const fn new(body_a: Entity, body_b: Entity) -> Self {
         Self { body_a, body_b }
     }
+}
+
+/// Clones `root` and its descendants, preserving child order and remapping
+/// [`JointTarget`] endpoints anywhere in the subtree. References outside the
+/// subtree stay external. Native handles are rebuilt on the next fixed tick.
+/// Returns `None` if the root no longer exists.
+pub fn clone_physics_hierarchy(world: &mut World, root: Entity) -> Option<Entity> {
+    world.get_entity(root).ok()?;
+    let mut stack = vec![root];
+    let mut sources = Vec::new();
+    let mut targets = EntityHashMap::default();
+    while let Some(source) = stack.pop() {
+        if targets.contains_key(&source) {
+            continue;
+        }
+        targets.insert(source, world.spawn_empty().id());
+        sources.push(source);
+        if let Some(children) = world.get::<Children>(source) {
+            stack.extend(children.iter().rev());
+        }
+    }
+
+    // Non-recursive cloning lets ChildOf hooks rebuild Children from the
+    // complete map, even when a joint precedes both of its endpoints.
+    let mut cloner = EntityCloner::default();
+    for source in sources {
+        cloner.clone_entity_mapped(world, source, &mut targets);
+    }
+    Some(targets[&root])
 }
 
 /// Declarative joint descriptor created between the entities in [`JointTarget`].
@@ -577,6 +647,29 @@ pub enum Joint {
     Prismatic,
     /// Wheel joint using Box3D defaults.
     Wheel,
+    /// Suppresses collisions between the two bodies.
+    Filter,
+    /// Motor joint using Box3D defaults.
+    Motor,
+    /// Mover joint using Box3D defaults.
+    Mover,
+    /// Parallel joint using Box3D defaults.
+    Parallel,
+    /// Pogo joint using Box3D defaults.
+    Pogo,
+    /// Tire joint using Box3D defaults.
+    Tire,
+    /// Locks motion relative to the first body in [`JointTarget`].
+    MotionLock {
+        /// Restrict translation along X.
+        lock_linear_x: bool,
+        /// Restrict translation along Y.
+        lock_linear_y: bool,
+        /// Restrict translation along Z.
+        lock_linear_z: bool,
+        /// Restrict rotation about X and Y together.
+        lock_angular_xy: bool,
+    },
 }
 
 impl Joint {
@@ -610,13 +703,26 @@ impl Joint {
         Self::Wheel
     }
 
+    /// Creates a motion lock with independent linear axes and a coupled XY angular lock.
+    pub const fn motion_lock(
+        lock_linear_x: bool,
+        lock_linear_y: bool,
+        lock_linear_z: bool,
+        lock_angular_xy: bool,
+    ) -> Self {
+        Self::MotionLock {
+            lock_linear_x,
+            lock_linear_y,
+            lock_linear_z,
+            lock_angular_xy,
+        }
+    }
+
     /// Validates descriptor parameters before creating the native joint.
     pub fn validate(self) -> boxddd::Result<()> {
         match self {
-            Self::Distance { length } => {
-                validate_nonnegative_scalar("joint.distance.length", length)
-            }
-            Self::Revolute | Self::Spherical | Self::Weld | Self::Prismatic | Self::Wheel => Ok(()),
+            Self::Distance { length } => validate_positive_scalar("joint.distance.length", length),
+            _ => Ok(()),
         }
     }
 }
@@ -629,7 +735,8 @@ impl Default for Joint {
 
 /// Native Box3D joint id inserted after the plugin creates a joint.
 #[derive(Component, Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct BoxdddJoint(pub JointId);
+#[component(immutable, clone_behavior = Ignore)]
+pub struct BoxdddJoint(pub(crate) JointId);
 
 impl BoxdddJoint {
     /// Returns the native Box3D joint id.
@@ -746,6 +853,11 @@ fn validate_nonnegative_scalar(context: &'static str, value: f32) -> boxddd::Res
     } else {
         Err(out_of_range(context))
     }
+}
+
+fn validate_shape_scale(context: &'static str, scale: Vec3) -> boxddd::Result<()> {
+    validate_positive_vec3(context, scale)?;
+    boxddd::shapes::validate_mesh_scale(boxddd::Vec3::new(scale.x, scale.y, scale.z)).map(|_| ())
 }
 
 fn validate_positive_vec3(context: &'static str, value: Vec3) -> boxddd::Result<()> {

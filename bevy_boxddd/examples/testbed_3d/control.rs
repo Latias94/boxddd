@@ -1,4 +1,4 @@
-use bevy::prelude::Resource;
+use bevy::prelude::{Fixed, ResMut, Resource, Time, Virtual};
 
 pub const MIN_HERTZ: f64 = 10.0;
 pub const MAX_HERTZ: f64 = 240.0;
@@ -132,7 +132,6 @@ pub struct TestbedState {
     pub material_lab_friction: f32,
     pub material_lab_restitution: f32,
     pub single_step_pending: bool,
-    pub single_step_active: bool,
 }
 
 impl Default for TestbedState {
@@ -156,7 +155,6 @@ impl Default for TestbedState {
             material_lab_friction: DEFAULT_MATERIAL_FRICTION,
             material_lab_restitution: DEFAULT_MATERIAL_RESTITUTION,
             single_step_pending: false,
-            single_step_active: false,
         }
     }
 }
@@ -208,6 +206,31 @@ impl TestbedState {
 
     pub fn cancel_single_step(&mut self) {
         self.single_step_pending = false;
-        self.single_step_active = false;
+    }
+}
+
+// Run before TimeSystems so a paused render frame contributes zero virtual
+// delta. Feed the fixed accumulator directly, independent of render cadence.
+pub fn prepare_time_control(
+    mut state: ResMut<TestbedState>,
+    mut time: ResMut<Time<Virtual>>,
+    mut fixed: ResMut<Time<Fixed>>,
+) {
+    state.clamp_controls();
+    if !state.paused {
+        state.cancel_single_step();
+        time.unpause();
+        return;
+    }
+    time.pause();
+    let step = fixed.timestep();
+    let remainder = fixed.overstep();
+    // Changing the fixed frequency while paused can make a previously
+    // fractional remainder large enough to run extra steps.
+    if remainder >= step {
+        fixed.discard_overstep(remainder);
+    }
+    if std::mem::take(&mut state.single_step_pending) {
+        fixed.accumulate_overstep(step);
     }
 }
