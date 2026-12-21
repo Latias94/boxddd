@@ -1369,18 +1369,42 @@ void b3Body_ApplyAngularImpulse"#,
     .unwrap()
 }
 
-/// Zero the geometry union on every shape slot and serialize `b3Visitor` arrays through
-/// zeroed byte buffers so uninitialized struct padding never leaks into deterministic recording bytes.
+/// Zero pointer fields, geometry unions, and every interior/trailing struct padding hole
+/// before raw snapshot serialization so deterministic recording bytes never depend on stack/heap residue.
 pub fn prepare_world_snapshot_c(original: &Path, source: &str) -> String {
-    let shape_needle = r#"		// Zero the geometry union so free-slot images have deterministic bytes
-		if ( !isLive )
+    let helpers_needle = "// POD array: count + raw bytes";
+    let helpers_replacement = r#"static void b3ZeroSurfaceMaterialPadding( uint8_t* raw )
+{
+	size_t tail = offsetof( b3SurfaceMaterial, customColor ) + sizeof( ( (const b3SurfaceMaterial*)0 )->customColor );
+	if ( sizeof( b3SurfaceMaterial ) > tail )
+	{
+		memset( raw + tail, 0, sizeof( b3SurfaceMaterial ) - tail );
+	}
+}
+
+static void b3SerBodySimArray( b3RecBuffer* buf, const b3BodySim* data, int count )
+{
+	b3SnapW_I32( buf, count );
+	size_t rotEnd = offsetof( b3BodySim, rotation0 ) + sizeof( ( (const b3BodySim*)0 )->rotation0 );
+	size_t c0Off = offsetof( b3BodySim, center0 );
+	size_t tail = offsetof( b3BodySim, bodyId ) + sizeof( ( (const b3BodySim*)0 )->bodyId );
+	for ( int i = 0; i < count; ++i )
+	{
+		uint8_t raw[sizeof( b3BodySim )];
+		memcpy( raw, data + i, sizeof( raw ) );
+		if ( c0Off > rotEnd )
 		{
-			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
-		}"#;
-    let shape_replacement = r#"		// Zero the geometry union and trailing padding for every slot; live geometry is serialized separately.
-		memset( &shape.capsule, 0, sizeof( b3Shape ) - offsetof( b3Shape, capsule ) );"#;
-    let sensor_helper_needle = "// POD array: count + raw bytes";
-    let sensor_helper_replacement = r#"static void b3SerVisitorArray( b3RecBuffer* buf, const b3Visitor* data, int count )
+			memset( raw + rotEnd, 0, c0Off - rotEnd );
+		}
+		if ( sizeof( raw ) > tail )
+		{
+			memset( raw + tail, 0, sizeof( raw ) - tail );
+		}
+		b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+	}
+}
+
+static void b3SerVisitorArray( b3RecBuffer* buf, const b3Visitor* data, int count )
 {
 	b3SnapW_I32( buf, count );
 	for ( int i = 0; i < count; ++i )
@@ -1394,6 +1418,137 @@ pub fn prepare_world_snapshot_c(original: &Path, source: &str) -> String {
 }
 
 // POD array: count + raw bytes"#;
+    let hashset_needle = r#"	if ( hs->capacity > 0 )
+	{
+		b3SnapW_Bytes( buf, hs->items, (int)( hs->capacity * sizeof( b3SetItem ) ) );
+	}"#;
+    let hashset_replacement = r#"	if ( hs->capacity > 0 )
+	{
+		size_t tail = offsetof( b3SetItem, hash ) + sizeof( ( (const b3SetItem*)0 )->hash );
+		for ( uint32_t i = 0; i < hs->capacity; ++i )
+		{
+			uint8_t raw[sizeof( b3SetItem )];
+			memcpy( raw, hs->items + i, sizeof( raw ) );
+			if ( sizeof( raw ) > tail )
+			{
+				memset( raw + tail, 0, sizeof( raw ) - tail );
+			}
+			b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+		}
+	}"#;
+    let bodysim_needle = "\tb3SerPodArray( buf, set->bodySims );";
+    let bodysim_replacement =
+        "\tb3SerBodySimArray( buf, set->bodySims.data, set->bodySims.count );";
+    let shape_needle = r#"		b3Shape shape = world->shapes.data[i];
+		bool isLive = ( shape.id == i );
+
+		// Null out pointer fields before writing the raw struct
+		shape.materials = NULL;
+		shape.userData = NULL;
+		shape.userShape = NULL;
+		// Zero the geometry union so free-slot images have deterministic bytes
+		if ( !isLive )
+		{
+			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
+		}
+		b3SnapW_Bytes( buf, &shape, sizeof( b3Shape ) );
+
+		if ( !isLive )
+		{
+			// Free slot: no materials or geometry
+			b3SnapW_I32( buf, 0 );	// materialCount
+			b3SnapW_I32( buf, -1 ); // geometry kind sentinel
+			continue;
+		}
+
+		// Owned material array. Only multi material meshes and compounds have one. A single material
+		// already rode along inline in the struct image, so write a zero length for it.
+		const b3Shape* src = world->shapes.data + i;
+		if ( src->materials != NULL )
+		{
+			b3SnapW_I32( buf, src->materialCount );
+			b3SnapW_Bytes( buf, src->materials, src->materialCount * (int)sizeof( b3SurfaceMaterial ) );
+		}"#;
+    let shape_replacement = r#"		const b3Shape* src = world->shapes.data + i;
+		bool isLive = ( src->id == i );
+
+		// Serialize through a byte buffer with pointers, padding holes, and geometry union zeroed.
+		uint8_t raw[sizeof( b3Shape )];
+		memcpy( raw, src, sizeof( raw ) );
+		memset( raw + offsetof( b3Shape, materials ), 0, sizeof( src->materials ) );
+		memset( raw + offsetof( b3Shape, userData ), 0, sizeof( src->userData ) );
+		memset( raw + offsetof( b3Shape, userShape ), 0, sizeof( src->userShape ) );
+		b3ZeroSurfaceMaterialPadding( raw + offsetof( b3Shape, material ) );
+		{
+			size_t filterTail = offsetof( b3Filter, groupIndex ) + sizeof( ( (const b3Filter*)0 )->groupIndex );
+			if ( sizeof( b3Filter ) > filterTail )
+			{
+				memset( raw + offsetof( b3Shape, filter ) + filterTail, 0, sizeof( b3Filter ) - filterTail );
+			}
+		}
+		{
+			size_t afterFlags = offsetof( b3Shape, flags ) + sizeof( src->flags );
+			memset( raw + afterFlags, 0, sizeof( raw ) - afterFlags );
+		}
+		b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+
+		if ( !isLive )
+		{
+			// Free slot: no materials or geometry
+			b3SnapW_I32( buf, 0 );	// materialCount
+			b3SnapW_I32( buf, -1 ); // geometry kind sentinel
+			continue;
+		}
+
+		// Owned material array. Only multi material meshes and compounds have one. A single material
+		// already rode along inline in the struct image, so write a zero length for it.
+		if ( src->materials != NULL )
+		{
+			b3SnapW_I32( buf, src->materialCount );
+			for ( int m = 0; m < src->materialCount; ++m )
+			{
+				uint8_t mraw[sizeof( b3SurfaceMaterial )];
+				memcpy( mraw, src->materials + m, sizeof( mraw ) );
+				b3ZeroSurfaceMaterialPadding( mraw );
+				b3SnapW_Bytes( buf, mraw, (int)sizeof( mraw ) );
+			}
+		}"#;
+    let body_needle = r#"		for ( int i = 0; i < bodyCount; ++i )
+		{
+			b3Body elem = world->bodies.data[i];
+			elem.userData = NULL;
+			b3SnapW_Bytes( buf, &elem, sizeof( b3Body ) );
+		}"#;
+    let body_replacement = r#"		size_t bodyTail = offsetof( b3Body, generation ) + sizeof( ( (const b3Body*)0 )->generation );
+		for ( int i = 0; i < bodyCount; ++i )
+		{
+			uint8_t raw[sizeof( b3Body )];
+			memcpy( raw, world->bodies.data + i, sizeof( raw ) );
+			memset( raw + offsetof( b3Body, userData ), 0, sizeof( ( (const b3Body*)0 )->userData ) );
+			if ( sizeof( raw ) > bodyTail )
+			{
+				memset( raw + bodyTail, 0, sizeof( raw ) - bodyTail );
+			}
+			b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+		}"#;
+    let joint_needle = r#"		for ( int i = 0; i < jointCount; ++i )
+		{
+			b3Joint elem = world->joints.data[i];
+			elem.userData = NULL;
+			b3SnapW_Bytes( buf, &elem, sizeof( b3Joint ) );
+		}"#;
+    let joint_replacement = r#"		size_t jointTail = offsetof( b3Joint, collideConnected ) + sizeof( ( (const b3Joint*)0 )->collideConnected );
+		for ( int i = 0; i < jointCount; ++i )
+		{
+			uint8_t raw[sizeof( b3Joint )];
+			memcpy( raw, world->joints.data + i, sizeof( raw ) );
+			memset( raw + offsetof( b3Joint, userData ), 0, sizeof( ( (const b3Joint*)0 )->userData ) );
+			if ( sizeof( raw ) > jointTail )
+			{
+				memset( raw + jointTail, 0, sizeof( raw ) - jointTail );
+			}
+			b3SnapW_Bytes( buf, raw, (int)sizeof( raw ) );
+		}"#;
     let sensor_arrays_needle = r#"			b3SerPodArray( buf, s->hits );
 			b3SerPodArray( buf, s->overlaps1 );
 			b3SerPodArray( buf, s->overlaps2 );"#;
@@ -1405,8 +1560,12 @@ pub fn prepare_world_snapshot_c(original: &Path, source: &str) -> String {
         source,
         &[shape_replacement, sensor_arrays_replacement],
         &[
+            (helpers_needle, helpers_replacement),
+            (hashset_needle, hashset_replacement),
+            (bodysim_needle, bodysim_replacement),
             (shape_needle, shape_replacement),
-            (sensor_helper_needle, sensor_helper_replacement),
+            (body_needle, body_replacement),
+            (joint_needle, joint_replacement),
             (sensor_arrays_needle, sensor_arrays_replacement),
         ],
     )
